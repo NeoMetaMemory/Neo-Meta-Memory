@@ -16,6 +16,8 @@
     "@nmm/storage-libsql": "workspace:*"
   },
   "devDependencies": {
+    "@nmm/decision-review": "workspace:*",
+    "@nmm/storage-libsql": "workspace:*",
     "@types/semver": "^7.7.1"
   }
 }

@@ -61,7 +61,7 @@
       "milestone": "M1",
       "title": "Decisions, structured conditions, correct, single review",
       "status": "in_progress",
-      "note": "NMM-8a (pure evaluation and review lifecycle) is in review fixes. For M2: aggregation design (additive contributions versus competing measurements); M1 supports only single-value ('latest' or no aggregation)."
+      "note": "NMM-8a merged: pure condition evaluation, the review lifecycle and escalation in packages/decision-review, plus storage integration. That covers normalized condition identity (UTC period canonicalization, omitted aggregation = latest), scoped claim lineage with value-free supersession links, exact timestamp comparison, and supersession triggers in replay history. Four review rounds; the final round was verified by the PM (the storage and host regression tests fail without the fixes). PM rerun: 211 vitest and 21 node tests. Remaining: NMM-8b, a DecisionReviewProvider registered with the host (recordDecision, listReviews, updateReview), so the server stops returning PROVIDER_UNAVAILABLE. For M2: aggregation design (additive contributions versus competing measurements); M1 supports single-value only ('latest' or no aggregation)."
     },
     {
       "id": "NMM-9",
