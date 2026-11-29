@@ -104,7 +104,7 @@ The package bin wrapper launches the dedicated server process with its required 
 
 ## 3. Claude Code MCP Configuration
 
-Example standard stdio config (Claude Code live-agent acceptance has not yet been recorded). Replace the absolute checkout path with yours. Claude Code has no recorded acceptance run yet. Create an MCP config JSON file (e.g. `claude-mcp.json`). Replace `<repo>` with the absolute checkout path; relative paths depend on the client working directory:
+Claude Code has no recorded acceptance run yet. Create an MCP config JSON file (e.g. `claude-mcp.json`). Replace `<repo>` with the absolute checkout path; relative paths depend on the client working directory.
 
 ```json
 {
