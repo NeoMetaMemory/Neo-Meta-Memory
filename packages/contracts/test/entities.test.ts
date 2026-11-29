@@ -29,6 +29,10 @@ describe('contracts', () => {
       units: 'count', period: { start: time, end: time }, aggregation: 'sum',
     };
     expect(conditionSchema.safeParse(condition).success).toBe(true);
+    for (const field of ['metric', 'subject', 'units', 'aggregation']) {
+      expect(conditionSchema.safeParse({ ...condition, [field]: 'free prose' }).success).toBe(false);
+      expect(conditionSchema.safeParse({ ...condition, [field]: 'a'.repeat(129) }).success).toBe(false);
+    }
     expect(conditionSchema.safeParse({ ...condition, value: 'ten' }).success).toBe(false);
     expect(conditionSchema.safeParse({ ...condition, operator: 'between', value: [5, 10] }).success).toBe(true);
     expect(conditionSchema.safeParse({ ...condition, operator: 'between', value: [10, 5] }).success).toBe(false);

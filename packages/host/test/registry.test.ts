@@ -396,7 +396,7 @@ describe('operation grants and scope assertions on the M1 dispatchers', () => {
     trustStatus: 'proposed' as const, conflicted: false, evidence: { id: randomUUID(), revision: 1, locator: '$.value' },
   });
   const decision = (at: Scope) => ({ id: randomUUID(), scope: at, revision: 1, recordedAt: '2026-04-02T00:00:00Z',
-    owner: 'operator', status: 'active', action: 'repeat', evidenceRefs: [], alternatives: ['skip'] });
+    owner: 'operator', status: 'approved' as const, action: 'repeat', evidenceRefs: [], alternatives: ['skip'] });
   const review = (at: Scope) => ({ id: randomUUID(), scope: at, decisionId: randomUUID(), state: 'open' as const,
     entries: [], owner: 'operator', escalationLevel: 0, deadline: '2027-01-01T00:00:00Z' });
   const work = (at: Scope) => ({ id: randomUUID(), assignmentId: context.assignment.id, scope: at,

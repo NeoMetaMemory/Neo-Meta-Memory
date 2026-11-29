@@ -231,22 +231,20 @@ export class MemoryService {
   }
 
   private renderCondition(condition: Condition, wrap: (text: string) => string): Condition {
-    return { ...condition, metric: wrap(condition.metric), subject: wrap(condition.subject), units: wrap(condition.units),
-      value: typeof condition.value === 'string' ? wrap(condition.value) : condition.value,
-      ...(condition.aggregation !== undefined ? { aggregation: wrap(condition.aggregation) } : {}) };
+    return { ...condition, value: typeof condition.value === 'string' ? wrap(condition.value) : condition.value };
   }
 
   private renderDecision(decision: Decision): Decision {
     const wrap = (text: string) => this.formatUntrusted(text, { id: decision.id, revision: decision.revision,
       scope: decision.scope, sourceKind: 'decision', recordedAt: decision.recordedAt });
-    return { ...decision, owner: wrap(decision.owner), action: wrap(decision.action), status: wrap(decision.status),
+    return { ...decision, action: wrap(decision.action),
       alternatives: decision.alternatives.map(wrap),
       ...(decision.condition ? { condition: this.renderCondition(decision.condition, wrap) } : {}) };
   }
 
   private renderReview(review: Review): Review {
     const wrap = (text: string) => this.formatUntrusted(text, { id: review.id, scope: review.scope, sourceKind: 'review' });
-    return { ...review, owner: wrap(review.owner), entries: review.entries.map(entry => ({ ...entry,
+    return { ...review, entries: review.entries.map(entry => ({ ...entry,
       reason: this.formatUntrusted(entry.reason, { ...entry.triggeringRevision, scope: review.scope,
         sourceKind: 'review_trigger', recordedAt: entry.recordedAt }) })),
       ...(review.condition ? { condition: this.renderCondition(review.condition, wrap) } : {}),

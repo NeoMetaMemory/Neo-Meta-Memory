@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  activeClaimSchema, claimSchema, conditionSchema, credentialRecordSchema, decisionSchema, evidenceRefSchema, idSchema, jsonValueSchema,
+  activeClaimSchema, claimSchema, conditionSchema, credentialRecordSchema, decisionSchema, evidenceRefSchema, idSchema, identifierSchema, jsonValueSchema,
   recordRefSchema, reviewOutcomeSchema, reviewSchema, reviewStateSchema, scopeSchema, sourceRevisionSchema, validPeriodSchema, workLogEntrySchema,
 } from './entities.js';
 import type {
@@ -79,7 +79,7 @@ export const workInputSchema = z.object({
 }).strict();
 
 export const decisionInputSchema = z.object({
-  owner: nonEmptyText,
+  owner: identifierSchema,
   evidenceRefs: z.array(recordRefSchema),
   condition: conditionSchema.optional(),
   alternatives: z.array(nonEmptyText),
@@ -88,14 +88,14 @@ export const decisionInputSchema = z.object({
 
 export const reviewFilterSchema = z.object({
   state: reviewStateSchema.optional(),
-  owner: nonEmptyText.optional(),
+  owner: identifierSchema.optional(),
   escalationLevel: z.number().int().nonnegative().optional(),
 }).strict();
 
 export const reviewActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('acknowledge') }).strict(),
   z.object({ type: z.literal('resolve'), outcome: reviewOutcomeSchema }).strict(),
-  z.object({ type: z.literal('reassign'), owner: nonEmptyText }).strict(),
+  z.object({ type: z.literal('reassign'), owner: identifierSchema }).strict(),
 ]);
 
 export const captureRequestSchema = captureInputSchema.extend({

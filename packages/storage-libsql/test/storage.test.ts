@@ -327,7 +327,7 @@ describe('encrypted libSQL storage', () => {
     const decision: Decision = { id: randomUUID(), revision: 1, scope: ctx.scope, recordedAt: now,
       owner: 'owner', status: 'approved', action: text, alternatives: [text],
       evidenceRefs: [{ id: first.claim.id, revision: first.claim.revision }],
-      condition: { metric: 'inquiries', subject: text, operator: '==', value: text, units: 'count', period, aggregation: 'sum' } };
+      condition: { metric: 'inquiries', subject: 'campaign', operator: '==', value: text, units: 'count', period, aggregation: 'sum' } };
     await store.recordDecision(ctx, decision);
     const review: Review = { id: randomUUID(), scope: ctx.scope, decisionId: decision.id,
       condition: decision.condition!, state: 'open', entries: [{ triggeringRevision: first.event.recordRef,

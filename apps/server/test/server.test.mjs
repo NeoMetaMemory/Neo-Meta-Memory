@@ -395,11 +395,15 @@ for (const transport of ['MCP', 'HTTP']) {
       const decisionInput = { owner: 'server-test-a', action: 'Repeat campaign', alternatives: ['Pause campaign'],
         evidenceRefs: [{ id: meta[1], revision: Number(meta[2]) }],
         condition: { metric: 'qualified_inquiries', subject: 'campaign-a', operator: '>=', value: 10,
-          units: 'count', period: aprilFixture.payload.validPeriod } };
+          units: 'count', period: aprilFixture.payload.validPeriod, aggregation: 'latest' } };
       const decision = await ok('record_decision', decisionInput);
       assertWrappedOnly(decision.action, 'Repeat campaign');
-      assertWrappedOnly(decision.owner, 'server-test-a');
-      assertWrappedOnly(decision.condition.metric, 'qualified_inquiries');
+      assert.equal(decision.owner, 'server-test-a');
+      assert.equal(decision.status, 'approved');
+      for (const field of ['metric', 'subject', 'operator', 'units', 'value']) {
+        assert.equal(decision.condition[field], decisionInput.condition[field]);
+      }
+      assert.equal(decision.condition.aggregation, 'latest');
       const work = await ok('record_work', workInput);
       assertWrappedOnly(work.done[0], 'Checked April results');
       assertWrappedOnly(work.author, 'server-test-a');
@@ -422,7 +426,8 @@ for (const transport of ['MCP', 'HTTP']) {
       assert.equal(review.decisionId, decision.id);
       assert.equal(review.entries.length, 1);
       assertWrappedOnly(review.entries[0].reason, 'Condition');
-      assertWrappedOnly(review.owner, 'server-test-a');
+      assert.equal(review.owner, 'server-test-a');
+      assert.deepEqual((await ok('list_reviews', { owner: review.owner })).reviews, [review]);
       const fullHandoff = await ok('handoff', {});
       assert.deepEqual(fullHandoff.openReviews, [review]);
       const readHandoff = (await call('handoff', {}, readOnly)).data;
@@ -438,7 +443,7 @@ for (const transport of ['MCP', 'HTTP']) {
       const notes = await ok('recall', { task: 'seasonal demand' });
       assertWrappedOnly(notes.text, 'interpretation');
       assert.match(notes.text, /"trustStatus":"proposed"/);
-      assertWrappedOnly((await ok('handoff', {})).decisions[0].status, 'approved');
+      assert.equal((await ok('handoff', {})).decisions[0].status, 'approved');
       assert.equal((await ok('update_review', { reviewId: review.id, action: { type: 'acknowledge' } })).state, 'acknowledged');
       assert.equal((await call('record_work', { ...workInput, author: 'spoof' })).error, 'INVALID');
       assert.equal((await call('record_work', { ...workInput, done: ['ghp_' + 'FAKE'.repeat(9)] })).error, 'INVALID');
@@ -461,7 +466,7 @@ for (const transport of ['MCP', 'HTTP']) {
       assert.equal((await ok('update_review', { reviewId: pending.id, action: { type: 'resolve', outcome: 'revise' } })).state, 'resolved');
       const resolvedDecision = (await ok('handoff', {})).decisions[0];
       assert.equal(resolvedDecision.revision, 2);
-      assertWrappedOnly(resolvedDecision.status, 'revision_required');
+      assert.equal(resolvedDecision.status, 'revision_required');
       assertWrappedOnly(resolvedDecision.action, 'Repeat campaign');
       await ok('correct', finalCorrection);
       assert.equal((await ok('list_reviews', {})).reviews.length, 2);

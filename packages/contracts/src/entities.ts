@@ -3,6 +3,7 @@ import { compareTimestamps, formatTimestampUtc, isValidTimestamp } from './times
 
 export const idSchema = z.string().uuid().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, 'Expected UUIDv4').transform(value => value.toLowerCase());
 const text = z.string().min(1);
+export const identifierSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
 const timestamp = z.string().refine(isValidTimestamp, 'Invalid timestamp');
 const revision = z.number().int().positive();
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
@@ -121,13 +122,13 @@ export const claimSchema = z.union([activeClaimSchema, redactedClaimSchema]);
 export type Claim = z.infer<typeof claimSchema>;
 
 export const conditionSchema = z.object({
-  metric: text,
-  subject: text,
+  metric: identifierSchema,
+  subject: identifierSchema,
   operator: z.enum(['>=', '>', '<=', '<', '==', 'between']),
   value: z.union([z.number().finite(), z.string(), z.tuple([z.number().finite(), z.number().finite()])]),
-  units: text,
+  units: identifierSchema,
   period: validPeriodSchema,
-  aggregation: text.optional(),
+  aggregation: identifierSchema.optional(),
 }).strict().superRefine((condition, context) => {
   const value = condition.value;
   const valid = condition.operator === 'between'
@@ -156,8 +157,8 @@ export const decisionSchema = z.object({
   scope: scopeSchema,
   revision,
   recordedAt: timestamp,
-  owner: text,
-  status: text,
+  owner: identifierSchema,
+  status: z.enum(['approved', 'revision_required', 'cancelled']),
   action: text,
   condition: conditionSchema.optional(),
   evidenceRefs: z.array(recordRefSchema),
@@ -182,7 +183,7 @@ export const reviewSchema = z.object({
   supersededBy: recordRefSchema.optional(),
   supersededReason: text.optional(),
   entries: z.array(reviewEntrySchema),
-  owner: text,
+  owner: identifierSchema,
   escalationLevel: z.number().int().nonnegative(),
   deadline: timestamp,
 }).strict().refine(review => (review.state === 'resolved') === (review.outcome !== undefined), 'Only resolved reviews have an outcome')
