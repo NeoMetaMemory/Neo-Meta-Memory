@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import semver from 'semver';
 import { assignmentSchema, captureInputSchema, availabilityResultSchema, credentialExecutorResultSchema, manifestSchema, MemoryError, providerResultSchemas, scopeSchema, sourceRevisionSchema } from '@nmm/contracts';
 import type {
-  ActiveClaim, Assignment, CaptureInput, CaptureResult, CredentialExecutor, Event, Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole, RetrievalMatch,
+  ActiveClaim, Assignment, CaptureInput, CaptureResult, Claim, CredentialExecutor, Event, Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole, RetrievalMatch,
   RetrievalQuery, Scope, SourceRevision,
 } from '@nmm/contracts';
 
@@ -21,13 +21,14 @@ function resultSchemas(role: ProviderRole): Readonly<Record<string, { parse(valu
   return providerResultSchemas[role];
 }
 
-export type MemoryOperation = 'capture' | 'recall' | 'cite' | 'recordWork' | 'correct'
+export type MemoryOperation = 'capture' | 'recall' | 'cite' | 'readClaimLineage' | 'recordWork' | 'correct'
   | 'recordDecision' | 'handoff' | 'listReviews' | 'updateReview';
 
 const requiredRoles: Record<MemoryOperation, readonly ProviderRole[]> = {
   capture: ['storage', 'capture', 'secretScanner'],
   recall: ['storage', 'retrieval'],
   cite: ['storage'],
+  readClaimLineage: ['storage'],
   recordWork: ['storage', 'handoff'],
   correct: ['storage', 'capture', 'secretScanner'],
   recordDecision: ['storage', 'decisionReview'],
@@ -80,6 +81,25 @@ function snapshot<T>(value: T): T {
 function bindingContext(entry: Registration, context: OperationContext): OperationContext {
   if (scopeKey(context.scope) !== entry.scopeKey) throw new MemoryError('INVALID', 'Context scope does not match provider binding');
   return deepFreeze({ assignment: structuredClone(context.assignment), scope: structuredClone(entry.scope) });
+}
+
+function assertReadGrant(context: OperationContext): Scope {
+  const selected = scopeSchema.parse(context.scope);
+  const grant = assignmentSchema.parse(context.assignment);
+  if (selected.companyId !== grant.companyId || !grant.operations.includes('read')) {
+    throw new MemoryError('NOT_FOUND');
+  }
+  const project: Scope = {
+    level: 'project',
+    companyId: grant.companyId,
+    teamId: grant.teamId,
+    projectId: grant.projectId,
+  };
+  const readScopes = [project, ...(grant.readScopes ?? [])];
+  if (!readScopes.some(allowed => scopeKey(allowed) === scopeKey(selected))) {
+    throw new MemoryError('NOT_FOUND');
+  }
+  return selected;
 }
 
 /** Private host composition settings; never sourced from a capture request. */
@@ -310,9 +330,20 @@ export class ProviderRegistry {
       for (const [method, schema] of Object.entries(resultSchemas(role))) {
         const implementation = (Reflect.get(provider, method) as (...args: unknown[]) => unknown).bind(provider);
         facade[method] = async (context: OperationContext, ...args: unknown[]) => {
+          if (role === 'storage' && method === 'readClaimLineage') {
+            assertReadGrant(context);
+          }
           const boundContext = bindingContext(entry, context);
           const inputs = snapshot(args);
-          return this.invoke(entry, role, () => implementation(boundContext, ...inputs), schema);
+          const result = await this.invoke(entry, role, () => implementation(boundContext, ...inputs), schema);
+          if (role === 'storage' && method === 'readClaimLineage') {
+            const claims = result as Claim[];
+            if (claims.some(claim => scopeKey(claim.scope) !== entry.scopeKey)) {
+              throw unavailable(role, entry.manifest.id);
+            }
+            return structuredClone(claims);
+          }
+          return result;
         };
       }
       if (provider.isAvailable) {
@@ -517,5 +548,12 @@ export class ProviderRegistry {
     checkedMatches();
     for (const entry of retrievers.filter(entry => required(entry).length === 0)) await run(entry);
     return checkedMatches();
+  }
+
+  /** Read scoped claim lineage through the storage provider with grant, schema, and scope checks. */
+  async readClaimLineage(context: OperationContext): Promise<Claim[]> {
+    const scope = assertReadGrant(context);
+    return this.runOperation(scope, 'readClaimLineage', () =>
+      this.runRequired(scope, 'storage', provider => provider.readClaimLineage(context)));
   }
 }

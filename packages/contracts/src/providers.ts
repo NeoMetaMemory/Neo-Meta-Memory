@@ -90,6 +90,7 @@ export interface StorageProvider extends Provider {
   /** Look up a receipt in the verified project and caller subject. Both the request and sanitized source must match. */
   findCaptureReceipt(context: OperationContext, request: CaptureInput, source: SourceRevision): Promise<RecordRef | undefined>;
   cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
+  readClaimLineage(context: OperationContext): Promise<Claim[]>;
   correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims: readonly ActiveClaim[], requestKey?: string, attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision>;
   recordWork(context: OperationContext, entry: WorkLogEntry): Promise<WorkLogEntry>;
   recordDecision(context: OperationContext, decision: Decision): Promise<Decision>;
@@ -193,7 +194,8 @@ export const credentialExecutorResultSchema = z.string().optional();
 
 export const providerResultSchemas = {
   storage: {
-    capture: sourceRevisionSchema, findCaptureReceipt: recordRefSchema.optional(), cite: sourceRevisionSchema, correct: sourceRevisionSchema,
+    capture: sourceRevisionSchema, findCaptureReceipt: recordRefSchema.optional(), cite: sourceRevisionSchema,
+    readClaimLineage: z.array(claimSchema), correct: sourceRevisionSchema,
     recordWork: workLogEntrySchema, recordDecision: decisionSchema,
     listReviews: z.array(reviewSchema), updateReview: reviewSchema,
   },

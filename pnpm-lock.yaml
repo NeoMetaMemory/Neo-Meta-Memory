@@ -206,6 +206,12 @@ importers:
         specifier: ^3.25.76
         version: 3.25.76
 
+  packages/decision-review:
+    dependencies:
+      '@nmm/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
   packages/host:
     dependencies:
       '@nmm/capture':
@@ -221,6 +227,9 @@ importers:
         specifier: ^7.7.2
         version: 7.8.6
     devDependencies:
+      '@nmm/decision-review':
+        specifier: workspace:*
+        version: link:../decision-review
       '@types/semver':
         specifier: ^7.7.1
         version: 7.8.0
