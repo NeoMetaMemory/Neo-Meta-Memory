@@ -4,10 +4,11 @@ import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import {
   activeClaimSchema, captureInputSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
-  reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema,
+  reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema, normalizeCondition,
+  compareTimestamps, isValidTimestamp, validPeriodSchema,
 } from '@nmm/contracts';
 import type {
-  AsOf, AuditEvent, CaptureInput, Claim, ClaimQuery, Decision, Event, EvidenceRef, OperationContext, RecordRef,
+  AsOf, AuditEvent, CaptureInput, Claim, ClaimQuery, Condition, Decision, Event, EvidenceRef, OperationContext, RecordRef,
   Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, ValidPeriod, WorkLogEntry,
 } from '@nmm/contracts';
 import { Database, canonical, releaseNativeHandles, sha256, schemaVersion } from './database.js';
@@ -30,7 +31,11 @@ function required<T>(value: T | undefined): T {
 function conflict(): never { throw new MemoryError('CONFLICT'); }
 function invalid(): never { throw new MemoryError('INVALID', 'Invalid storage input'); }
 function overlaps(a: ValidPeriod, b: ValidPeriod): boolean {
-  return Date.parse(a.start) < Date.parse(b.end) && Date.parse(b.start) < Date.parse(a.end);
+  return compareTimestamps(a.start, b.end) < 0 && compareTimestamps(b.start, a.end) < 0;
+}
+function validateAsOf(query: AsOf): void {
+  if (query.recordedAt !== undefined && !isValidTimestamp(query.recordedAt)) invalid();
+  if (query.validPeriod !== undefined) parse(validPeriodSchema, query.validPeriod);
 }
 function auditScope(id: string): Scope { return { level: 'company', companyId: companyId(id) }; }
 function assignmentAuthor(assignment: OperationContext['assignment']): SourceRevision['author'] {
@@ -39,6 +44,9 @@ function assignmentAuthor(assignment: OperationContext['assignment']): SourceRev
   return { kind, subject: assignment.subject, assignmentId: parse(idSchema, assignment.id) };
 }
 function refKey(ref: RecordRef): string { return canonical([ref.id, ref.revision]); }
+function conditionIdentity(condition: Condition | undefined): string {
+  return canonical(condition ? normalizeCondition(condition) : null);
+}
 
 interface Head { revision: number }
 interface CaptureReceipt { fingerprint: string; sourceHash: string; resultHash: string; ref: RecordRef }
@@ -46,7 +54,7 @@ interface StoredReview { decisionId: string; conditionKey: string; review: Revie
 interface RedactionLineage { table: string; id: string; revision: number }
 interface PendingErasure { refs: RecordRef[] }
 interface Checkpoint { consumer: string; eventId: string }
-interface StoredEntry { reviewId: string; decisionId: string; conditionKey: string; entry: ReviewEntry }
+interface StoredEntry { reviewId: string; decisionId: string; conditionKey: string; entry: ReviewEntry; supersession?: true }
 export interface ConsumerCapability { claimCheckpoint(scope: Scope, eventId: string): Promise<boolean>; markProcessed(scope: Scope, eventId: string): Promise<void> }
 export interface StorageOptions {
   /** Company policy supplied by the trusted composition root. */
@@ -245,8 +253,9 @@ export class LibsqlStorage implements StorageProvider {
 
   async cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision> {
     const source = await this.getRevision(context, evidenceRef);
-    if (asOf?.recordedAt && Date.parse(source.recordedAt) > Date.parse(asOf.recordedAt)) throw new MemoryError('NOT_FOUND');
-    if (asOf?.validPeriod || asOf?.recordedAt) {
+    if (asOf) validateAsOf(asOf);
+    if (asOf?.recordedAt !== undefined && compareTimestamps(source.recordedAt, asOf.recordedAt) > 0) throw new MemoryError('NOT_FOUND');
+    if (asOf?.validPeriod || asOf?.recordedAt !== undefined) {
       const refersToEvidence = (claim: ActiveClaim) => claim.evidence.id === source.id &&
         claim.evidence.revision === source.revision && claim.evidence.locator === evidenceRef.locator;
       const claims = await this.queryClaims(context, { ...asOf, history: true });
@@ -305,11 +314,12 @@ export class LibsqlStorage implements StorageProvider {
   /** Current claims by default; history includes all non-redacted revisions matching the filters. */
   async queryClaims(context: OperationContext, query: ClaimQuery = {}): Promise<ActiveClaim[]> {
     const { db, scope } = await this.scoped(context);
+    validateAsOf(query);
     return db.run(async () => {
       const current = new Map<string, number>();
       if (!query.history) {
         for (const source of await db.list<SourceRevision>('source_revisions', scope)) {
-          if (query.recordedAt !== undefined && Date.parse(source.recordedAt) > Date.parse(query.recordedAt)) continue;
+          if (query.recordedAt !== undefined && compareTimestamps(source.recordedAt, query.recordedAt) > 0) continue;
           current.set(source.id, Math.max(current.get(source.id) ?? 0, source.revision));
         }
       }
@@ -319,8 +329,14 @@ export class LibsqlStorage implements StorageProvider {
           && (query.metric === undefined || query.metric === claim.metric)
           && (query.subject === undefined || query.subject === claim.subject)
           && (query.validPeriod === undefined || overlaps(claim.validPeriod, query.validPeriod))
-          && (query.recordedAt === undefined || Date.parse(claim.recordedAt) <= Date.parse(query.recordedAt)));
+          && (query.recordedAt === undefined || compareTimestamps(claim.recordedAt, query.recordedAt) <= 0));
     });
+  }
+
+  /** Read all scoped revisions, including value-free tombstones, for lineage-aware evaluation. */
+  async readClaimLineage(context: OperationContext): Promise<Claim[]> {
+    const { db, scope } = await this.scoped(context);
+    return db.run(() => db.list<StoredClaim>('claims', scope));
   }
 
   async recordWork(context: OperationContext, input: WorkLogEntry): Promise<WorkLogEntry> {
@@ -361,21 +377,26 @@ export class LibsqlStorage implements StorageProvider {
     return db.run(() => db.list<Decision>('decisions', scope));
   }
 
-  private conditionKey(review: Review): string { return sha256(canonical(review.condition ?? null)); }
+  private conditionKey(review: Review): string { return sha256(conditionIdentity(review.condition)); }
+
+  private async assertTriggerExists(db: Database, scope: string, ref: RecordRef): Promise<{ recordedAt: string }> {
+    const claim = await db.get<StoredClaim>('claims', scope, ref.id, ref.revision);
+    const source = await db.get<SourceRevision>('source_revisions', scope, ref.id, ref.revision);
+    if ((!claim || isRedacted(claim)) && (!source || source.tombstone)) throw new MemoryError('NOT_FOUND');
+    return { recordedAt: claim && !isRedacted(claim) ? claim.recordedAt : (source as SourceRevision).recordedAt };
+  }
 
   private async appendEntries(db: Database, scope: string, reviewId: string, decisionId: string, conditionKey: string, entries: readonly ReviewEntry[]): Promise<ReviewEntry[]> {
     for (const entry of entries) {
       const ref = entry.triggeringRevision;
       const key = reviewId + ':' + ref.id;
       if (!await db.get('review_entries', scope, key, ref.revision)) {
-        const claim = await db.get<StoredClaim>('claims', scope, ref.id, ref.revision);
-        const source = await db.get<SourceRevision>('source_revisions', scope, ref.id, ref.revision);
-        if ((!claim || isRedacted(claim)) && (!source || source.tombstone)) throw new MemoryError('NOT_FOUND');
+        await this.assertTriggerExists(db, scope, ref);
         await db.put('review_entries', scope, key, ref.revision, { reviewId, decisionId, conditionKey, entry });
       }
     }
-    return (await db.list<{ reviewId: string; entry: ReviewEntry }>('review_entries', scope))
-      .filter(row => row.reviewId === reviewId).map(row => row.entry);
+    return (await db.list<StoredEntry>('review_entries', scope))
+      .filter(row => row.reviewId === reviewId && !row.supersession).map(row => row.entry);
   }
 
   async createReview(context: OperationContext, input: Review): Promise<Review> {
@@ -391,18 +412,25 @@ export class LibsqlStorage implements StorageProvider {
       if (lineage.some(row => row.table === 'decisions' && row.id === latest.id && row.revision === latest.revision)) {
         throw new MemoryError('NOT_FOUND');
       }
-      if (canonical(latest.condition ?? null) !== canonical(review.condition ?? null)) invalid();
+      if (conditionIdentity(latest.condition) !== conditionIdentity(review.condition)) invalid();
       const conditionKey = this.conditionKey(review);
       const matching = (await db.list<StoredReview>('reviews', scope)).filter(row =>
         row.decisionId === review.decisionId && row.conditionKey === conditionKey);
       const existing = matching.find(row => ['open', 'acknowledged'].includes(row.review.state));
-      const recorded = (entry: ReviewEntry) => matching.some(row => row.review.entries.some(previous =>
-        previous.triggeringRevision.id === entry.triggeringRevision.id &&
-        previous.triggeringRevision.revision === entry.triggeringRevision.revision));
+      const allTriggerRows = (await db.list<StoredEntry>('review_entries', scope))
+        .filter(row => row.decisionId === review.decisionId && row.conditionKey === conditionKey);
+      const recorded = (entry: ReviewEntry) =>
+        allTriggerRows.some(row => refKey(row.entry.triggeringRevision) === refKey(entry.triggeringRevision))
+        || matching.some(row =>
+          (row.review.supersededBy !== undefined && refKey(row.review.supersededBy) === refKey(entry.triggeringRevision))
+          || row.review.entries.some(previous => refKey(previous.triggeringRevision) === refKey(entry.triggeringRevision)));
       const fresh = review.entries.filter(entry => !recorded(entry));
       if (!existing && review.entries.length && !fresh.length) {
-        return matching.find(row => row.review.entries.some(entry =>
-          review.entries.some(candidate => canonical(candidate.triggeringRevision) === canonical(entry.triggeringRevision))))!.review;
+        return matching.find(row =>
+          (row.review.supersededBy !== undefined && review.entries.some(candidate =>
+            refKey(candidate.triggeringRevision) === refKey(row.review.supersededBy!)))
+          || row.review.entries.some(entry =>
+            review.entries.some(candidate => refKey(candidate.triggeringRevision) === refKey(entry.triggeringRevision))))!.review;
       }
       const target = existing?.review ?? review;
       const entries = await this.appendEntries(db, scope, target.id, target.decisionId, conditionKey, fresh);
@@ -420,6 +448,28 @@ export class LibsqlStorage implements StorageProvider {
         && (filter.escalationLevel === undefined || review.escalationLevel === filter.escalationLevel)));
   }
 
+  /** Return the authoritative replay history (entries and supersession triggers) for a decision and condition. */
+  async readReplayHistory(context: OperationContext, decisionId: string, condition?: Condition): Promise<RecordRef[]> {
+    const { db, scope } = await this.scoped(context);
+    const normalizedDecisionId = parse(idSchema, decisionId);
+    const key = sha256(conditionIdentity(condition));
+    return db.run(async () => {
+      const seen = new Map<string, RecordRef>();
+      const add = (ref: RecordRef) => { seen.set(refKey(ref), ref); };
+      for (const row of await db.list<StoredEntry>('review_entries', scope)) {
+        if (row.decisionId === normalizedDecisionId && row.conditionKey === key) {
+          add(row.entry.triggeringRevision);
+        }
+      }
+      for (const row of await db.list<StoredReview>('reviews', scope)) {
+        if (row.decisionId !== normalizedDecisionId || row.conditionKey !== key) continue;
+        for (const entry of row.review.entries) add(entry.triggeringRevision);
+        if (row.review.supersededBy) add(row.review.supersededBy);
+      }
+      return [...seen.values()];
+    });
+  }
+
   async updateReview(context: OperationContext, input: Review, expectedState: Review['state']): Promise<Review> {
     const review = parse(reviewSchema, input);
     sameScope(context.scope, review.scope);
@@ -427,10 +477,25 @@ export class LibsqlStorage implements StorageProvider {
     return db.transaction(async () => {
       const existing = required(await db.get<StoredReview>('reviews', scope, review.id, 1));
       if (existing.review.state !== expectedState) conflict();
-      if (existing.decisionId !== review.decisionId || canonical(existing.review.condition ?? null) !== canonical(review.condition ?? null)) invalid();
+      if (existing.decisionId !== review.decisionId || conditionIdentity(existing.review.condition) !== conditionIdentity(review.condition)) invalid();
       if (['resolved','superseded'].includes(expectedState)) conflict();
       if (expectedState === 'acknowledged' && review.state === 'open') conflict();
       const entries = await this.appendEntries(db, scope, review.id, existing.decisionId, existing.conditionKey, review.entries);
+      if (review.state === 'superseded' && review.supersededBy) {
+        const ref = review.supersededBy;
+        const { recordedAt } = await this.assertTriggerExists(db, scope, ref);
+        const key = review.id + ':superseded:' + ref.id;
+        if (!await db.get('review_entries', scope, key, ref.revision)) {
+          const entry: ReviewEntry = {
+            triggeringRevision: ref,
+            reason: review.supersededReason ?? 'Premise returned within condition',
+            recordedAt,
+          };
+          await db.put('review_entries', scope, key, ref.revision, {
+            reviewId: review.id, decisionId: existing.decisionId, conditionKey: existing.conditionKey, entry, supersession: true,
+          });
+        }
+      }
       const updated = { ...review, entries };
       await db.put('reviews', scope, review.id, 1, { ...existing, review: updated }, true);
       return updated;
@@ -487,6 +552,7 @@ export class LibsqlStorage implements StorageProvider {
     const matches = (candidate: RecordRef, target: RecordRef) => candidate.id === target.id && candidate.revision === target.revision;
     const claimTombstone = (claim: ActiveClaim) => parse(redactedClaimSchema, {
       id: claim.id, revision: claim.revision, scope: claim.scope, hash: sha256(JSON.stringify(claim)), ...tombstone,
+      ...(claim.supersedes ? { supersedes: claim.supersedes } : {}),
     });
     await db.run(async () => {
       if (!await db.get('source_revisions', scope, ref.id, ref.revision)
@@ -541,7 +607,8 @@ export class LibsqlStorage implements StorageProvider {
       }
       for (const row of await db.list<StoredReview>('reviews', scope)) {
         const review = row.review;
-        if (!affectedDecisions.has(row.decisionId) && !review.entries.some(entry => depends(entry.triggeringRevision))) continue;
+        if (!affectedDecisions.has(row.decisionId) && !review.entries.some(entry => depends(entry.triggeringRevision))
+          && !(review.supersededBy && depends(review.supersededBy))) continue;
         markAffected({ id: review.id, revision: 1 });
         const { condition, ...rest } = review;
         const entries = review.entries.map(entry => ({ ...entry, reason: notice }));
@@ -550,7 +617,13 @@ export class LibsqlStorage implements StorageProvider {
         const supersede = ['open', 'acknowledged'].includes(review.state);
         const updated: StoredReview = {
           ...row, ...(supersede ? { supersededReason: 'redacted' as const } : {}),
-          review: { ...rest, owner: notice, entries, state: supersede ? 'superseded' : review.state },
+          review: {
+            ...rest,
+            ...(review.supersededReason !== undefined ? { supersededReason: notice } : {}),
+            owner: notice,
+            entries,
+            state: supersede ? 'superseded' : review.state,
+          },
         };
         await retainLineage('reviews', review.id, 1, row, updated);
 
@@ -558,6 +631,16 @@ export class LibsqlStorage implements StorageProvider {
           const key = review.id + ':' + entry.triggeringRevision.id;
           const prior = required(await db.get<StoredEntry>('review_entries', scope, key, entry.triggeringRevision.revision));
           await retainLineage('review_entries', key, entry.triggeringRevision.revision, prior, { ...prior, entry });
+        }
+        if (review.supersededBy) {
+          const supKey = review.id + ':superseded:' + review.supersededBy.id;
+          const priorSup = await db.get<StoredEntry>('review_entries', scope, supKey, review.supersededBy.revision);
+          if (priorSup) {
+            await retainLineage('review_entries', supKey, review.supersededBy.revision, priorSup, {
+              ...priorSup,
+              entry: { ...priorSup.entry, reason: notice },
+            });
+          }
         }
       }
       // Work logs can reference other work logs, in either insertion order and even in cycles.

@@ -1,8 +1,9 @@
 import { z } from 'zod';
+import { compareTimestamps, formatTimestampUtc, isValidTimestamp } from './timestamps.js';
 
 export const idSchema = z.string().uuid().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, 'Expected UUIDv4').transform(value => value.toLowerCase());
 const text = z.string().min(1);
-const timestamp = z.string().datetime({ offset: true });
+const timestamp = z.string().refine(isValidTimestamp, 'Invalid timestamp');
 const revision = z.number().int().positive();
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 // Validate record keys before Zod builds the parsed object and drops __proto__.
@@ -49,7 +50,8 @@ export const evidenceRefSchema = recordRefSchema.extend({ locator: text });
 export type EvidenceRef = z.infer<typeof evidenceRefSchema>;
 
 export const validPeriodSchema = z.object({ start: timestamp, end: timestamp }).strict()
-  .refine(period => Date.parse(period.start) <= Date.parse(period.end), 'Period end must not precede start');
+  .refine(period => !isValidTimestamp(period.start) || !isValidTimestamp(period.end)
+    || compareTimestamps(period.start, period.end) <= 0, 'Period end must not precede start');
 export type ValidPeriod = z.infer<typeof validPeriodSchema>;
 
 export const authorSchema = z.object({
@@ -113,6 +115,7 @@ export const redactedClaimSchema = tombstoneSchema.extend({
   scope: scopeSchema,
   revision,
   hash: text,
+  supersedes: recordRefSchema.optional(),
 }).strict();
 export const claimSchema = z.union([activeClaimSchema, redactedClaimSchema]);
 export type Claim = z.infer<typeof claimSchema>;
@@ -124,7 +127,7 @@ export const conditionSchema = z.object({
   value: z.union([z.number().finite(), z.string(), z.tuple([z.number().finite(), z.number().finite()])]),
   units: text,
   period: validPeriodSchema,
-  aggregation: text,
+  aggregation: text.optional(),
 }).strict().superRefine((condition, context) => {
   const value = condition.value;
   const valid = condition.operator === 'between'
@@ -135,6 +138,18 @@ export const conditionSchema = z.object({
   }
 });
 export type Condition = z.infer<typeof conditionSchema>;
+
+/** Canonical condition identity: UTC period bounds at full precision and explicit M1 aggregation. */
+export function normalizeCondition(condition: Readonly<Condition>): Condition & { aggregation: string } {
+  return {
+    ...condition,
+    period: {
+      start: formatTimestampUtc(condition.period.start),
+      end: formatTimestampUtc(condition.period.end),
+    },
+    aggregation: condition.aggregation ?? 'latest',
+  };
+}
 
 export const decisionSchema = z.object({
   id: idSchema,
@@ -164,11 +179,15 @@ export const reviewSchema = z.object({
   condition: conditionSchema.optional(),
   state: reviewStateSchema,
   outcome: reviewOutcomeSchema.optional(),
+  supersededBy: recordRefSchema.optional(),
+  supersededReason: text.optional(),
   entries: z.array(reviewEntrySchema),
   owner: text,
   escalationLevel: z.number().int().nonnegative(),
   deadline: timestamp,
-}).strict().refine(review => (review.state === 'resolved') === (review.outcome !== undefined), 'Only resolved reviews have an outcome')  .refine(review => new Set(review.entries.map(entry => JSON.stringify([
+}).strict().refine(review => (review.state === 'resolved') === (review.outcome !== undefined), 'Only resolved reviews have an outcome')
+  .refine(review => review.state === 'superseded' || (review.supersededBy === undefined && review.supersededReason === undefined), 'Only superseded reviews carry supersession metadata')
+  .refine(review => new Set(review.entries.map(entry => JSON.stringify([
     entry.triggeringRevision.id, entry.triggeringRevision.revision,
   ]))).size === review.entries.length, 'Duplicate triggering revision');
 export type Review = z.infer<typeof reviewSchema>;
@@ -179,6 +198,7 @@ export const workLogEntrySchema = z.object({
   assignmentId: idSchema,
   scope: scopeSchema,
   projectId: idSchema,
+  author: text.optional(),
   recordedAt: timestamp,
   done: z.array(text),
   open: z.array(text),

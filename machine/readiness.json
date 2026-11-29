@@ -54,20 +54,22 @@
       "id": "NMM-7",
       "milestone": "M1",
       "title": "Keyword recall, cards, token budget, cite",
-      "status": "in_progress"
+      "status": "in_progress",
+      "note": "NMM-7a merged: scoped keyword ranking with a runtime WeakMap authorization brand (packages/retrieval-keyword), and budgeted recall rendering (apps/recall) whose full response fits the budget exactly (o200k_base x 1.10; 650 randomized probes, no overruns). Secret scanning covers every emitted field, and provider locators are confined to the untrusted wrapper. Untrusted escaping in packages/capture is now lossless: reversible numeric references, NFKC-based neutralization of delimiter confusables, and a new unescapeContent(). Three review rounds; final round verified by the PM (regression tests fail without the fixes). PM rerun: 262 vitest and 21 node tests. Remaining: NMM-7b, retrieval and wiki providers registered with the host so the server's recall stops returning PROVIDER_UNAVAILABLE. The server must pass the margin-adjusted budget (floor(budget / 1.10)) and render with safetyFactor 1, so records aren't excluded twice."
     },
     {
       "id": "NMM-8",
       "milestone": "M1",
       "title": "Decisions, structured conditions, correct, single review",
       "status": "in_progress",
-      "note": "NMM-8a (pure evaluation and review lifecycle) is in review fixes. For M2: aggregation design (additive contributions versus competing measurements); M1 supports only single-value ('latest' or no aggregation)."
+      "note": "NMM-8a merged: pure condition evaluation, the review lifecycle and escalation in packages/decision-review, plus storage integration. That covers normalized condition identity (UTC period canonicalization, omitted aggregation = latest), scoped claim lineage with value-free supersession links, exact timestamp comparison, and supersession triggers in replay history. Four review rounds; the final round was verified by the PM (the storage and host regression tests fail without the fixes). PM rerun: 211 vitest and 21 node tests. Remaining: NMM-8b, a DecisionReviewProvider registered with the host (recordDecision, listReviews, updateReview), so the server stops returning PROVIDER_UNAVAILABLE. For M2: aggregation design (additive contributions versus competing measurements); M1 supports single-value only ('latest' or no aggregation)."
     },
     {
       "id": "NMM-9",
       "milestone": "M1",
       "title": "Handoff and recordWork",
-      "status": "in_progress"
+      "status": "in_progress",
+      "note": "NMM-9a merged: pure buildHandoff, plain-text rendering and validateWorkLogEntry in packages/handoff (depends only on @nmm/contracts). Runtime scope checks: broader team or company items need explicit allowedScopes, and the view takes the narrowest covering scope. Tombstones are per revision. Same-key conflicting input gives INVALID. Work-log id and time come from injected now/newId. Uses the shared contracts timestamp comparator. Three review rounds; final round verified by the PM. PM rerun: 234 vitest and 21 node tests. Remaining: NMM-9b, a HandoffProvider registered with the host (handoff, recordWork) that reads canonical records from storage, so the server stops returning PROVIDER_UNAVAILABLE."
     },
     {
       "id": "NMM-10",

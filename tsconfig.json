@@ -17,6 +17,18 @@
       "path": "./packages/storage-libsql"
     },
     {
+      "path": "./packages/decision-review"
+    },
+    {
+      "path": "./packages/handoff"
+    },
+    {
+      "path": "./packages/retrieval-keyword"
+    },
+    {
+      "path": "./apps/recall"
+    },
+    {
       "path": "./apps/cli"
     },
     {

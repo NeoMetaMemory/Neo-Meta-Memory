@@ -185,6 +185,18 @@ importers:
         specifier: workspace:*
         version: link:../../packages/contracts
 
+  apps/recall:
+    dependencies:
+      '@nmm/capture':
+        specifier: workspace:*
+        version: link:../../packages/capture
+      '@nmm/retrieval-keyword':
+        specifier: workspace:*
+        version: link:../../packages/retrieval-keyword
+      js-tiktoken:
+        specifier: 1.0.21
+        version: 1.0.21
+
   apps/server:
     dependencies:
       '@modelcontextprotocol/sdk':
@@ -230,6 +242,18 @@ importers:
         specifier: ^3.25.76
         version: 3.25.76
 
+  packages/decision-review:
+    dependencies:
+      '@nmm/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+  packages/handoff:
+    dependencies:
+      '@nmm/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
   packages/host:
     dependencies:
       '@nmm/capture':
@@ -245,9 +269,18 @@ importers:
         specifier: ^7.7.2
         version: 7.8.6
     devDependencies:
+      '@nmm/decision-review':
+        specifier: workspace:*
+        version: link:../decision-review
       '@types/semver':
         specifier: ^7.7.1
         version: 7.8.0
+
+  packages/retrieval-keyword:
+    dependencies:
+      '@nmm/contracts':
+        specifier: workspace:*
+        version: link:../contracts
 
   packages/storage-libsql:
     dependencies:

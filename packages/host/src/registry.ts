@@ -6,7 +6,7 @@ import {
   retrievalQuerySchema, reviewActionSchema, reviewFilterSchema, scopeSchema, sourceRevisionSchema, workInputSchema,
 } from '@nmm/contracts';
 import type {
-  ActiveClaim, AsOf, Assignment, CaptureInput, CaptureResult, CredentialExecutor, Decision, DecisionInput, Event,
+  ActiveClaim, AsOf, Assignment, CaptureInput, CaptureResult, Claim, CredentialExecutor, Decision, DecisionInput, Event,
   EvidenceRef, HandoffResult, Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole,
   RecallResult, RetrievalMatch, RetrievalQuery, Review, ReviewAction, ReviewFilter, Scope, SourceRevision, WorkInput, WorkLogEntry,
 } from '@nmm/contracts';
@@ -26,13 +26,14 @@ function resultSchemas(role: ProviderRole): Readonly<Record<string, { parse(valu
   return providerResultSchemas[role];
 }
 
-export type MemoryOperation = 'capture' | 'recall' | 'cite' | 'recordWork' | 'correct'
+export type MemoryOperation = 'capture' | 'recall' | 'cite' | 'readClaimLineage' | 'recordWork' | 'correct'
   | 'recordDecision' | 'handoff' | 'listReviews' | 'updateReview';
 
 const requiredRoles: Record<MemoryOperation, readonly ProviderRole[]> = {
   capture: ['storage', 'capture', 'secretScanner'],
   recall: ['storage', 'retrieval'],
   cite: ['storage'],
+  readClaimLineage: ['storage'],
   recordWork: ['storage', 'handoff'],
   correct: ['storage', 'capture', 'secretScanner'],
   recordDecision: ['storage', 'decisionReview'],
@@ -124,6 +125,25 @@ function authorizeContext(
     throw new MemoryError('NOT_FOUND');
   }
   return { grant, scope: target, requestContext: snapshot({ assignment: grant, scope: target }) };
+}
+
+function assertReadGrant(context: OperationContext): Scope {
+  const selected = scopeSchema.parse(context.scope);
+  const grant = assignmentSchema.parse(context.assignment);
+  if (selected.companyId !== grant.companyId || !grant.operations.includes('read')) {
+    throw new MemoryError('NOT_FOUND');
+  }
+  const project: Scope = {
+    level: 'project',
+    companyId: grant.companyId,
+    teamId: grant.teamId,
+    projectId: grant.projectId,
+  };
+  const readScopes = [project, ...(grant.readScopes ?? [])];
+  if (!readScopes.some(allowed => scopeKey(allowed) === scopeKey(selected))) {
+    throw new MemoryError('NOT_FOUND');
+  }
+  return selected;
 }
 
 /** Private host composition settings; never sourced from a capture request. */
@@ -354,9 +374,20 @@ export class ProviderRegistry {
       for (const [method, schema] of Object.entries(resultSchemas(role))) {
         const implementation = (Reflect.get(provider, method) as (...args: unknown[]) => unknown).bind(provider);
         facade[method] = async (context: OperationContext, ...args: unknown[]) => {
+          if (role === 'storage' && method === 'readClaimLineage') {
+            assertReadGrant(context);
+          }
           const boundContext = bindingContext(entry, context);
           const inputs = snapshot(args);
-          return this.invoke(entry, role, () => implementation(boundContext, ...inputs), schema);
+          const result = await this.invoke(entry, role, () => implementation(boundContext, ...inputs), schema);
+          if (role === 'storage' && method === 'readClaimLineage') {
+            const claims = result as Claim[];
+            if (claims.some(claim => scopeKey(claim.scope) !== entry.scopeKey)) {
+              throw unavailable(role, entry.manifest.id);
+            }
+            return structuredClone(claims);
+          }
+          return result;
         };
       }
       if (provider.isAvailable) {
@@ -667,6 +698,16 @@ export class ProviderRegistry {
       const review = await this.runRequired(scope, 'decisionReview', dr => dr.updateReview(requestContext, parsedId.data, snapshot(parsedAction.data)));
       requireWithinScope(scope, [review]);
       return review;
+    });
+  }
+
+  /** Read scoped claim lineage through the storage provider with grant, schema, and scope checks. */
+  async readClaimLineage(context: OperationContext): Promise<Claim[]> {
+    const { scope, requestContext } = authorizeContext(context, 'read', true);
+    return this.runOperation(scope, 'readClaimLineage', async () => {
+      const claims = await this.runRequired(scope, 'storage', provider => provider.readClaimLineage(requestContext));
+      requireWithinScope(scope, claims);
+      return claims;
     });
   }
 }
