@@ -1,13 +1,15 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createClient } from '@libsql/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { Assignment, Claim, Decision, Event, OperationContext, Review, SourceRevision, WorkLogEntry } from '@nmm/contracts';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest';
+import { redactedClaimSchema } from '@nmm/contracts';
+import type { ActiveClaim, Assignment, Decision, Event, OperationContext, Review, SourceRevision, StorageProvider, WorkLogEntry } from '@nmm/contracts';
 import { LibsqlStorage } from '../src/index.js';
-import { Database, sha256 } from '../src/database.js';
+import { Database, canonical, schemaVersion, sha256 } from '../src/database.js';
 import { KeyStore } from '../src/keys.js';
 
 const now = '2026-11-29T08:00:00Z';
@@ -35,7 +37,7 @@ function record(ctx: OperationContext, value = 12, previous?: SourceRevision) {
   };
   const event: Event = { id: randomUUID(), scope: ctx.scope, type: previous ? 'source.corrected' : 'source.captured',
     version: 1, recordRef: { id: source.id, revision: source.revision } };
-  const claim: Claim = {
+  const claim: ActiveClaim = {
     id: randomUUID(), scope: ctx.scope, revision: 1, type: 'outcome', metric: 'inquiries',
     subject: 'campaign', value, units: 'count', validPeriod: period, recordedAt: now,
     author: source.author, trustStatus: 'confirmed', conflicted: false,
@@ -193,9 +195,11 @@ describe('encrypted libSQL storage', () => {
 
   it('redacts source and dependent claim content while retaining a tombstone and audit trail', async () => {
     const first = await capture();
-    const redacted = await store.redact(ctx, first.event.recordRef, 'sensitive material');
+    const result = await store.redact(ctx, first.event.recordRef, 'sensitive material');
+    expect(result.physicalErasureStatus).toBe('completed');
+    const redacted = result.record;
     expect(redacted).toMatchObject({ id: first.source.id, hash: first.source.hash, tombstone: { reason: 'sensitive material', redactedBy: ctx.assignment.subject } });
-    expect(redacted.payload).toBeUndefined();
+    expect(redacted).not.toHaveProperty('payload');
     expect(await store.getCurrent(ctx, first.source.id)).toEqual(redacted);
     expect(await store.queryClaims(ctx)).toEqual([]);
     expect(await store.readOutbox(ctx, 'worker')).toHaveLength(2);
@@ -259,8 +263,8 @@ describe('encrypted libSQL storage', () => {
     const second = secondConnection();
     await second.isAvailable(ctx.scope);
     const results = await Promise.all([
-      store.claimCheckpoint(ctx, 'worker', first.event.id),
-      second.claimCheckpoint(ctx, 'worker', first.event.id.toUpperCase()),
+      store.createConsumer('worker').claimCheckpoint(ctx.scope, first.event.id),
+      second.createConsumer('worker').claimCheckpoint(ctx.scope, first.event.id.toUpperCase()),
     ]);
     expect(results.sort()).toEqual([false, true]);
     expect(await store.hasProcessed(ctx, 'worker', first.event.id)).toBe(true);
@@ -275,4 +279,272 @@ describe('encrypted libSQL storage', () => {
     expect(await store.recordWork(ctx, entry)).toEqual(entry);
     expect(await store.listWorkLog(ctx)).toEqual([entry]);
   });
+  function rawClient(path = join(directory, ctx.assignment.companyId + '.db')) {
+    const key = companyKey();
+    try { return createClient({ url: pathToFileURL(path).href, encryptionKey: key.toString('hex') }); }
+    finally { key.fill(0); }
+  }
+  async function decisionAndReview(first: ReturnType<typeof record>, text = 'premise changed') {
+    const decision: Decision = { id: randomUUID(), revision: 1, scope: ctx.scope, recordedAt: now,
+      owner: 'owner', status: 'approved', action: text, alternatives: [text],
+      evidenceRefs: [{ id: first.claim.id, revision: first.claim.revision }],
+      condition: { metric: 'inquiries', subject: text, operator: '==', value: text, units: 'count', period, aggregation: 'sum' } };
+    await store.recordDecision(ctx, decision);
+    const review: Review = { id: randomUUID(), scope: ctx.scope, decisionId: decision.id,
+      condition: decision.condition!, state: 'open', entries: [{ triggeringRevision: first.event.recordRef,
+        reason: text, recordedAt: now }], owner: 'owner', escalationLevel: 0, deadline: now };
+    await store.createReview(ctx, review);
+    return { decision, review };
+  }
+
+  it('R01 sweeps independent and legacy hard-linked temporary key copies without damaging the retained key', async () => {
+    const first = await capture();
+    const id = ctx.assignment.companyId;
+    const original = join(directory, id + '.key');
+    const copy = original + '.' + randomUUID() + '.tmp';
+    const alias = original + '.' + randomUUID() + '.tmp';
+    copyFileSync(original, copy);
+    linkSync(original, alias);
+    const reopened = secondConnection();
+    expect(existsSync(copy)).toBe(false);
+    expect(existsSync(alias)).toBe(false);
+    expect(await reopened.getCurrent(ctx, first.source.id)).toEqual(first.source);
+    await store.purgeCompany(admin(ctx), id);
+    expect(readdirSync(directory).filter(name => name.startsWith(id + '.key'))).toEqual([]);
+  });
+
+  it('R02 resumes an interrupted purge on open and on repeat requests', async () => {
+    const first = await capture();
+    const id = ctx.assignment.companyId;
+    const original = join(directory, id + '.key');
+    const marker = join(directory, id + '.purged');
+    const backup = join(directory, 'interrupted-purge.db');
+    const manifest = await store.backup(admin(ctx), backup);
+    copyFileSync(original, original + '.' + randomUUID() + '.tmp');
+    writeFileSync(marker, 'purge pending\n');
+    await expect(store.getCurrent(ctx, first.source.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(readFileSync(marker, 'utf8')).toBe('purged\n');
+    expect(readdirSync(directory).filter(name => name.startsWith(id + '.key'))).toEqual([]);
+    await expect(store.purgeCompany(admin(ctx), id)).resolves.toBeUndefined();
+    await expect(store.purgeCompany(admin(ctx), id)).resolves.toBeUndefined();
+    await expect(store.restore(admin(ctx), backup, manifest, join(directory, 'restored-purge.db'))).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    const other = context();
+    await store.initializeCompany(other.assignment.companyId);
+    const otherKey = join(directory, other.assignment.companyId + '.key');
+    copyFileSync(otherKey, otherKey + '.' + randomUUID() + '.tmp');
+    writeFileSync(join(directory, other.assignment.companyId + '.purged'), 'purge pending\n');
+    const reopened = secondConnection();
+    expect(await reopened.isAvailable(other.scope)).toBe(false);
+    expect(existsSync(otherKey)).toBe(false);
+  });
+
+  it('R03 read scopes cannot authorize redaction or other project writes', async () => {
+    const first = await capture();
+    const other = context(ctx.assignment.companyId);
+    const caller = { scope: ctx.scope, assignment: { ...other.assignment, readScopes: [ctx.scope] } };
+    expect(await store.getCurrent(caller, first.source.id)).toEqual(first.source);
+    await expect(store.redact(caller, first.event.recordRef, 'forbidden')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    const fixture = record(caller);
+    await expect(store.capture(caller, fixture.source, fixture.event, 'foreign', [fixture.claim])).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(await store.getCurrent(ctx, first.source.id)).toEqual(first.source);
+    await expect(store.redact({ ...ctx, assignment: { ...ctx.assignment, operations: ['admin'] } }, first.event.recordRef, 'forbidden')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('R04 removes dependent content from decisions, conditions, reviews, entries and work log in a new backup', async () => {
+    const first = await capture();
+    const secret = 'synthetic-campaign-marker';
+    const { decision, review } = await decisionAndReview(first, secret);
+    await store.recordWork(ctx, { id: randomUUID(), scope: ctx.scope, assignmentId: ctx.assignment.id,
+      projectId: ctx.assignment.projectId, recordedAt: now, done: [secret], open: [secret], nextSessionNotes: [secret],
+      referencedRecords: [first.event.recordRef] });
+    const result = await store.redact(ctx, first.event.recordRef, 'privacy');
+    expect(result.physicalErasureStatus).toBe('completed');
+    const backup = join(directory, 'dependent-redaction.db');
+    await store.backup(admin(ctx), backup);
+    const key = companyKey();
+    const db = await Database.open(backup, key, false, false);
+    try {
+      for (const table of ['source_revisions','claims','decisions','conditions','reviews','review_entries','work_log','outbox_events']) {
+        expect(JSON.stringify(await db.sql('SELECT body FROM ' + table)), table).not.toContain(secret);
+      }
+      const [storedDecision] = await db.list<Decision>('decisions', canonical(ctx.scope));
+      expect(storedDecision).toMatchObject({ id: decision.id, revision: decision.revision, evidenceRefs: decision.evidenceRefs });
+      expect((await db.list<{ review: Review }>('reviews', canonical(ctx.scope)))[0]?.review).toMatchObject({
+        id: review.id, decisionId: decision.id, entries: [{ triggeringRevision: first.event.recordRef }],
+      });
+      const lineage = await db.list<{ table: string; hash: string; tombstoneRef: unknown }>('redaction_lineage', canonical(ctx.scope));
+      expect(lineage.map(row => row.table)).toEqual(expect.arrayContaining(['decisions','conditions','reviews','review_entries','work_log','outbox_events']));
+      expect(lineage.every(row => row.hash.length === 64 && canonical(row.tombstoneRef) === canonical(first.event.recordRef))).toBe(true);
+    } finally { key.fill(0); await db.close(); }
+  });
+
+  it('R05 reports pending physical erasure while a WAL reader holds the old snapshot and retries on write', async () => {
+    const first = await capture();
+    const reader = rawClient();
+    try {
+      await reader.execute('BEGIN');
+      await reader.execute('SELECT body FROM source_revisions');
+      const result = await store.redact(ctx, first.event.recordRef, 'privacy');
+      expect(result.physicalErasureStatus).toBe('pending physical erasure');
+      expect(await store.redactionStatus(ctx)).toBe('pending physical erasure');
+      expect(await store.redactionStatus(ctx, first.event.recordRef)).toBe('pending physical erasure');
+      const other = context(ctx.assignment.companyId);
+      expect(await store.redactionStatus(other)).toBe('completed');
+      await expect(store.redactionStatus(other, first.event.recordRef)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect((await store.listAudit(admin(ctx))).at(-1)?.result).toBe('pending physical erasure');
+      await reader.execute('COMMIT');
+      const next = record(ctx, 5);
+      await store.capture(ctx, next.source, next.event, 'retry-erasure', [next.claim]);
+      expect(await store.redactionStatus(ctx)).toBe('completed');
+      const checker = rawClient();
+      try { expect((await checker.execute('SELECT count(*) AS count FROM erasure_pending')).rows[0]?.count).toBe(0); }
+      finally { checker.close(); }
+    } finally { reader.close(); }
+  });
+
+  it.skipIf(process.platform !== 'win32')('R06 removes inherited Users access and explicit key ACLs and verifies SID-only permissions', async () => {
+    const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
+    const options = { encoding: 'utf8' as const, windowsHide: true };
+    const icacls = (args: string[]) => execFileSync(join(system32, 'icacls.exe'), args, options);
+    const sid = execFileSync(join(system32, 'whoami.exe'), ['/user','/fo','csv','/nh'], options).match(/S-1-[0-9-]+/)![0];
+    const parent = join(directory, 'acl-parent');
+    const child = join(parent, 'keys');
+    mkdirSync(parent);
+    icacls([parent, '/grant', '*S-1-5-32-545:(OI)(CI)R']);
+    const keys = new KeyStore(child);
+    const id = randomUUID();
+    keys.get(id, true).fill(0);
+    keys.close();
+    const root = join(child, 'root.key');
+    icacls([root, '/grant', '*S-1-5-32-545:R']);
+    const reopened = new KeyStore(child);
+    reopened.close();
+    for (const [index, path] of [child, root, join(child,id + '.key')].entries()) {
+      const aclFile = join(directory, 'acl-' + index + '.txt');
+      icacls([path, '/save', aclFile]);
+      const acl = readFileSync(aclFile, 'utf16le').split(/\r?\n/).find(line => line.startsWith('D:'))!;
+      expect(acl).toMatch(/^D:P/);
+      expect(acl.slice(acl.indexOf('('))).toBe('(A;' + (index === 0 ? 'OICI' : '') + ';FA;;;' + sid + ')');
+    }
+  });
+
+  it('R07 rejects assignment-based checkpoints and restricts them to a bound internal consumer', async () => {
+    const first = await capture();
+    const readOnly: OperationContext = { ...ctx, assignment: { ...ctx.assignment, operations: ['read'] } };
+    await expect(store.markProcessed(readOnly, 'worker', first.event.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(store.claimCheckpoint(ctx, 'worker', first.event.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(await store.hasProcessed(ctx, 'worker', first.event.id)).toBe(false);
+    const worker = store.createConsumer('worker');
+    await worker.markProcessed(ctx.scope, first.event.id);
+    expect(await store.hasProcessed(ctx, 'worker', first.event.id)).toBe(true);
+    expect(await store.hasProcessed(ctx, 'different', first.event.id)).toBe(false);
+  });
+
+  it('R08 validates claim authorship and agent trust against the company source-kind policy', async () => {
+    const first = record(ctx);
+    const author = { ...first.source.author, kind: 'agent' as const };
+    const source = { ...first.source, author };
+    await expect(store.capture(ctx, source, first.event, 'forged-author', [{ ...first.claim, author: { ...author, subject: 'unrelated', assignmentId: randomUUID() } }])).rejects.toMatchObject({ code: 'INVALID' });
+    const claim = { ...first.claim, author };
+    await expect(store.capture(ctx, source, first.event, 'confirmed-agent', [claim])).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(store.capture(ctx, source, first.event, 'proposed-agent', [{ ...claim, trustStatus: 'proposed' }])).resolves.toEqual(source);
+    const trusted = new LibsqlStorage(directory, { systemOfRecordKinds: id => id === ctx.assignment.companyId ? ['report'] : [] });
+    connections.push(trusted);
+    const second = record(ctx);
+    await expect(trusted.capture(ctx, { ...second.source, author }, second.event, 'trusted-agent', [{ ...second.claim, author }])).resolves.toBeDefined();
+  });
+
+  it('R09 rejects a triggering revision already used in a resolved review at the database boundary', async () => {
+    const first = await capture();
+    const { review } = await decisionAndReview(first);
+    await store.updateReview(ctx, { ...review, state: 'resolved', outcome: 'proceed' }, 'open');
+    const next = await capture(9);
+    const open = await store.createReview(ctx, { ...review, id: randomUUID(), entries: [{ triggeringRevision: next.event.recordRef, reason: 'new', recordedAt: now }] });
+    await expect(store.updateReview(ctx, { ...open, entries: [...open.entries, ...review.entries] }, 'open')).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(await store.listReviews(ctx, { state: 'open' })).toEqual([open]);
+    const client = rawClient();
+    try {
+      const columns = (await client.execute('PRAGMA table_info(reviews)')).rows.map(row => row.name);
+      expect(columns).toEqual(expect.arrayContaining(['superseded_by','superseded_reason']));
+      const index = (await client.execute("SELECT sql FROM sqlite_master WHERE name='unique_review_trigger'")).rows[0]?.sql;
+      expect(index).toContain('decision_id,condition_key');
+    } finally { client.close(); }
+  });
+
+  it('R10 rejects a snapshot with a dropped required index despite unchanged row hashes', async () => {
+    await capture();
+    const backup = join(directory, 'schema-tampered.db');
+    const manifest = await store.backup(admin(ctx), backup);
+    const client = rawClient(backup);
+    try { await client.execute('DROP INDEX one_open_review'); }
+    finally { client.close(); }
+    const destination = join(directory, 'schema-restored.db');
+    await expect(store.restore(admin(ctx), backup, manifest, destination)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(existsSync(destination)).toBe(false);
+  });
+
+  it('R11 restores uncheckpointed WAL content and leaves no destination or temporary copy after failed verification', async () => {
+    const first = await capture();
+    const path = join(directory, ctx.assignment.companyId + '.db');
+    const key = companyKey();
+    const db = await Database.open(path, key, false, false);
+    try {
+      expect(readFileSync(path + '-wal').length).toBeGreaterThan(32);
+      const manifest = { companyId: ctx.assignment.companyId, schemaVersion, digest: await db.digest() };
+      const destination = join(directory, 'wal-restored.db');
+      await expect(store.restore(admin(ctx), path, { ...manifest, digest: 'wrong' }, destination)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      expect(readdirSync(directory).filter(name => name.startsWith('wal-restored.db'))).toEqual([]);
+      await store.restore(admin(ctx), path, manifest, destination);
+      const restored = await Database.open(destination, key, false, false);
+      try {
+        expect(await restored.digest()).toBe(manifest.digest);
+        expect(await restored.list('source_revisions', canonical(ctx.scope))).toEqual([first.source]);
+      } finally { await restored.close(); }
+    } finally { key.fill(0); await db.close(); }
+  });
+
+  it('R12 directly redacts a claim revision with a contract-valid tombstone and preserves the source', async () => {
+    const first = await capture();
+    const ref = { id: first.claim.id, revision: first.claim.revision };
+    const result = await store.redact(ctx, ref, 'claim privacy');
+    expect(redactedClaimSchema.parse(result.record)).toMatchObject({ ...ref, hash: sha256(JSON.stringify(first.claim)), reason: 'claim privacy' });
+    expect(await store.queryClaims(ctx)).toEqual([]);
+    expect(await store.getCurrent(ctx, first.source.id)).toEqual(first.source);
+    expect(await store.readOutbox(ctx, 'worker')).toContainEqual(expect.objectContaining({ type: 'claim.redacted', version: 1, recordRef: ref }));
+  });
+
+  it('R13 rejects event types and versions that disagree with capture, correction or redaction', async () => {
+    const first = record(ctx);
+    await expect(store.capture(ctx, first.source, { ...first.event, type: 'source.redacted' }, 'invalid-type', [first.claim])).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(store.capture(ctx, first.source, { ...first.event, version: 2 }, 'invalid-version', [first.claim])).rejects.toMatchObject({ code: 'INVALID' });
+    await store.capture(ctx, first.source, first.event, 'valid-event', [first.claim]);
+    const next = record(ctx, 9, first.source);
+    await expect(store.correct(ctx, 1, next.source, { ...next.event, type: 'source.captured' }, [next.claim])).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(store.redact(ctx, first.event.recordRef, 'privacy', first.event)).rejects.toMatchObject({ code: 'INVALID' });
+    expect(await store.getCurrent(ctx, first.source.id)).toEqual(first.source);
+  });
+
+  it('R14 historical citations apply both valid period and claim recording cutoff', async () => {
+    const first = record(ctx);
+    const late = { ...first.claim, recordedAt: '2026-12-01T00:00:00Z' };
+    await store.capture(ctx, first.source, first.event, 'late-claim', [late]);
+    await expect(store.cite(ctx, first.claim.evidence, { validPeriod: period, recordedAt: now })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(store.cite(ctx, first.claim.evidence, { recordedAt: now })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(await store.cite(ctx, first.claim.evidence, { validPeriod: period, recordedAt: late.recordedAt })).toEqual(first.source);
+  });
+
+  it('R15 requires active claims arrays for capture and correct, including an explicit empty array', async () => {
+    expectTypeOf<Parameters<StorageProvider['capture']>[4]>().toEqualTypeOf<readonly ActiveClaim[]>();
+    expectTypeOf<Parameters<StorageProvider['correct']>[4]>().toEqualTypeOf<readonly ActiveClaim[]>();
+    const first = record(ctx);
+    // @ts-expect-error Simulate a JavaScript caller omitting the required argument.
+    await expect(store.capture(ctx, first.source, first.event, 'missing-claims')).rejects.toMatchObject({ code: 'INVALID' });
+    await store.capture(ctx, first.source, first.event, 'empty-claims', []);
+    const next = record(ctx, 9, first.source);
+    // @ts-expect-error Simulate a JavaScript caller omitting the required argument.
+    await expect(store.correct(ctx, 1, next.source, next.event)).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(store.correct(ctx, 1, next.source, next.event, [])).resolves.toEqual(next.source);
+    expect(await store.queryClaims(ctx)).toEqual([]);
+  });
+
 });

@@ -4,7 +4,7 @@ import {
   recordRefSchema, reviewSchema, sourceRevisionSchema, workLogEntrySchema,
 } from './entities.js';
 import type {
-  Assignment, Claim, Condition, CredentialRecord, Decision, EvidenceRef, Event,
+  Assignment, ActiveClaim, Claim, Condition, CredentialRecord, Decision, EvidenceRef, Event,
   RecordRef, Review, Scope, SourceRevision, ValidPeriod, WorkLogEntry, ExportRecord, LearningRecord,
 } from './entities.js';
 import type { ProviderRole } from './manifest.js';
@@ -68,9 +68,9 @@ export interface HandoffResult {
 }
 
 export interface StorageProvider extends Provider {
-  capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string, claims?: readonly Claim[]): Promise<SourceRevision>;
+  capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string, claims: readonly ActiveClaim[]): Promise<SourceRevision>;
   cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
-  correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims?: readonly Claim[]): Promise<SourceRevision>;
+  correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims: readonly ActiveClaim[]): Promise<SourceRevision>;
   recordWork(context: OperationContext, entry: WorkLogEntry): Promise<WorkLogEntry>;
   recordDecision(context: OperationContext, decision: Decision): Promise<Decision>;
   listReviews(context: OperationContext, filter: ReviewFilter): Promise<Review[]>;

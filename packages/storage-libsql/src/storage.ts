@@ -1,15 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, constants, existsSync } from 'node:fs';
+import { existsSync, renameSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import {
-  activeClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
+  activeClaimSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
   reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema,
 } from '@nmm/contracts';
 import type {
   AsOf, AuditEvent, Claim, Decision, Event, EvidenceRef, OperationContext, RecordRef,
   Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, ValidPeriod, WorkLogEntry,
 } from '@nmm/contracts';
-import { Database, canonical, sha256 } from './database.js';
+import { Database, canonical, sha256, schemaVersion } from './database.js';
 import { KeyStore, companyId } from './keys.js';
 
 interface ParsedSchema<T> { safeParse(input: unknown): { success: true; data: T } | { success: false } }
@@ -37,13 +38,18 @@ interface Head { revision: number }
 interface CaptureReceipt { fingerprint: string; ref: RecordRef }
 interface StoredReview { decisionId: string; conditionKey: string; review: Review }
 interface Checkpoint { consumer: string; eventId: string }
+interface StoredEntry { reviewId: string; decisionId: string; conditionKey: string; entry: ReviewEntry }
+export interface ConsumerCapability { claimCheckpoint(scope: Scope, eventId: string): Promise<boolean>; markProcessed(scope: Scope, eventId: string): Promise<void> }
+export interface StorageOptions { systemOfRecordKinds?: (companyId: string) => readonly string[] }
+export interface RedactionResult { record: SourceRevision | ClaimTombstone; physicalErasureStatus: PhysicalErasureStatus }
+export type PhysicalErasureStatus = 'completed' | 'pending physical erasure';
 export interface ClaimQuery {
   metric?: string;
   subject?: string;
   validPeriod?: ValidPeriod;
   recordedAt?: string;
 }
-export interface BackupManifest { companyId: string; schemaVersion: 1; digest: string }
+export interface BackupManifest { companyId: string; schemaVersion: typeof schemaVersion; digest: string }
 export interface Redaction { reason: string; redactedBy: string; redactedAt: string }
 type ActiveClaim = Extract<Claim, { type: string }>;
 type ClaimTombstone = Exclude<Claim, ActiveClaim>;
@@ -55,7 +61,7 @@ export class LibsqlStorage implements StorageProvider {
   private readonly stores = new Map<string, Promise<Database>>();
   private closed = false;
 
-  constructor(directory: string) { this.keys = new KeyStore(directory); }
+  constructor(directory: string, private readonly options: StorageOptions = {}) { this.keys = new KeyStore(directory); }
 
   private async open(name: string, create = false): Promise<Database> {
     if (this.closed) throw new MemoryError('PROVIDER_UNAVAILABLE');
@@ -91,33 +97,36 @@ export class LibsqlStorage implements StorageProvider {
     const selected = parse(scopeSchema, context.scope);
     if (companyId(selected.companyId) !== companyId(context.assignment.companyId)) throw new MemoryError('NOT_FOUND');
     const project: Scope = { level: 'project', companyId: context.assignment.companyId, teamId: context.assignment.teamId, projectId: context.assignment.projectId };
-    const granted = context.assignment.operations.includes(operation) ||
-      (operation === 'redact' && context.assignment.operations.includes('admin'));
-    const scopes = operation === 'read' || operation === 'redact'
-      ? [project, ...(context.assignment.readScopes ?? [])] : [project];
+    const granted = context.assignment.operations.includes(operation);
+    const scopes = operation === 'read' ? [project, ...(context.assignment.readScopes ?? [])] : [project];
     if (!granted || !scopes.some(grant => scopeKey(grant) === scopeKey(selected))) throw new MemoryError('NOT_FOUND');
     return { db: await this.open(selected.companyId), scope: scopeKey(selected) };
   }
 
-  private validateSource(context: OperationContext, input: SourceRevision, inputEvent: Event, inputs: readonly Claim[]) {
+  private validateSource(context: OperationContext, input: SourceRevision, inputEvent: Event, inputs: readonly ActiveClaim[], type: string) {
     const source = parse(sourceRevisionSchema, input);
     const event = parse(eventSchema, inputEvent);
     sameScope(context.scope, source.scope);
     sameScope(context.scope, event.scope);
-    if (source.tombstone || event.recordRef.id !== source.id || event.recordRef.revision !== source.revision) invalid();
+    if (source.author.subject !== context.assignment.subject || source.author.assignmentId !== context.assignment.id) invalid();
+    if (event.type !== type || event.version !== 1 || source.tombstone || event.recordRef.id !== source.id || event.recordRef.revision !== source.revision) invalid();
     if (source.payload !== undefined && sha256(JSON.stringify(source.payload)) !== source.hash) invalid();
     if (source.attachment && source.attachment.hash !== source.hash) invalid();
+    if (!Array.isArray(inputs)) invalid();
     const claims = inputs.map(inputClaim => {
       const claim = parse(activeClaimSchema, inputClaim);
       sameScope(context.scope, claim.scope);
+      if (canonical(claim.author) !== canonical(source.author)) invalid();
+      if (claim.author.kind === 'agent' && claim.trustStatus !== 'proposed' &&
+        !(claim.trustStatus === 'confirmed' && this.options.systemOfRecordKinds?.(context.assignment.companyId).includes(source.sourceKind))) invalid();
       if (claim.evidence.id !== source.id || claim.evidence.revision !== source.revision) invalid();
       return claim;
     });
     return { source, event, claims };
   }
 
-  async capture(context: OperationContext, input: SourceRevision, inputEvent: Event, requestKey: string, inputs: readonly Claim[] = []): Promise<SourceRevision> {
-    const { source, event, claims } = this.validateSource(context, input, inputEvent, inputs);
+  async capture(context: OperationContext, input: SourceRevision, inputEvent: Event, requestKey: string, inputs: readonly ActiveClaim[]): Promise<SourceRevision> {
+    const { source, event, claims } = this.validateSource(context, input, inputEvent, inputs, 'source.captured');
     if (!requestKey || source.revision !== 1 || source.predecessor) invalid();
     const { db, scope } = await this.scoped(context, 'capture');
     const key = sha256(requestKey);
@@ -159,15 +168,18 @@ export class LibsqlStorage implements StorageProvider {
   async cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision> {
     const source = await this.getRevision(context, evidenceRef);
     if (asOf?.recordedAt && Date.parse(source.recordedAt) > Date.parse(asOf.recordedAt)) throw new MemoryError('NOT_FOUND');
-    if (asOf?.validPeriod) {
-      const claims = await this.queryClaims(context, { validPeriod: asOf.validPeriod });
-      if (!claims.some(claim => claim.evidence.id === source.id && claim.evidence.revision === source.revision)) throw new MemoryError('NOT_FOUND');
+    if (asOf?.validPeriod || asOf?.recordedAt) {
+      const refersToEvidence = (claim: ActiveClaim) => claim.evidence.id === source.id &&
+        claim.evidence.revision === source.revision && claim.evidence.locator === evidenceRef.locator;
+      const claims = await this.queryClaims(context, asOf);
+      const requiresClaim = asOf.validPeriod || (await this.queryClaims(context)).some(refersToEvidence);
+      if (requiresClaim && !claims.some(refersToEvidence)) throw new MemoryError('NOT_FOUND');
     }
     return source;
   }
 
-  async correct(context: OperationContext, expectedRevision: number, input: SourceRevision, inputEvent: Event, inputs: readonly Claim[] = []): Promise<SourceRevision> {
-    const { source, event, claims } = this.validateSource(context, input, inputEvent, inputs);
+  async correct(context: OperationContext, expectedRevision: number, input: SourceRevision, inputEvent: Event, inputs: readonly ActiveClaim[]): Promise<SourceRevision> {
+    const { source, event, claims } = this.validateSource(context, input, inputEvent, inputs, 'source.corrected');
     if (source.revision !== expectedRevision + 1 || source.predecessor?.id !== source.id || source.predecessor.revision !== expectedRevision) invalid();
     const { db, scope } = await this.scoped(context, 'correct');
     return db.transaction(async () => {
@@ -237,7 +249,7 @@ export class LibsqlStorage implements StorageProvider {
 
   private conditionKey(review: Review): string { return sha256(canonical(review.condition ?? null)); }
 
-  private async appendEntries(db: Database, scope: string, reviewId: string, entries: readonly ReviewEntry[]): Promise<ReviewEntry[]> {
+  private async appendEntries(db: Database, scope: string, reviewId: string, decisionId: string, conditionKey: string, entries: readonly ReviewEntry[]): Promise<ReviewEntry[]> {
     for (const entry of entries) {
       const ref = entry.triggeringRevision;
       const key = reviewId + ':' + ref.id;
@@ -245,7 +257,7 @@ export class LibsqlStorage implements StorageProvider {
         const claim = await db.get<StoredClaim>('claims', scope, ref.id, ref.revision);
         const source = await db.get<SourceRevision>('source_revisions', scope, ref.id, ref.revision);
         if ((!claim || isRedacted(claim)) && (!source || source.tombstone)) throw new MemoryError('NOT_FOUND');
-        await db.put('review_entries', scope, key, ref.revision, { reviewId, entry });
+        await db.put('review_entries', scope, key, ref.revision, { reviewId, decisionId, conditionKey, entry });
       }
     }
     return (await db.list<{ reviewId: string; entry: ReviewEntry }>('review_entries', scope))
@@ -275,7 +287,7 @@ export class LibsqlStorage implements StorageProvider {
           review.entries.some(candidate => canonical(candidate.triggeringRevision) === canonical(entry.triggeringRevision))))!.review;
       }
       const target = existing?.review ?? review;
-      const entries = await this.appendEntries(db, scope, target.id, fresh);
+      const entries = await this.appendEntries(db, scope, target.id, target.decisionId, conditionKey, fresh);
       const updated = { ...target, entries };
       await db.put('reviews', scope, target.id, 1, { decisionId: target.decisionId, conditionKey, review: updated }, !!existing);
       return updated;
@@ -297,10 +309,10 @@ export class LibsqlStorage implements StorageProvider {
     return db.transaction(async () => {
       const existing = required(await db.get<StoredReview>('reviews', scope, review.id, 1));
       if (existing.review.state !== expectedState) conflict();
-      if (existing.decisionId !== review.decisionId || existing.conditionKey !== this.conditionKey(review)) invalid();
+      if (existing.decisionId !== review.decisionId || canonical(existing.review.condition ?? null) !== canonical(review.condition ?? null)) invalid();
       if (['resolved','superseded'].includes(expectedState)) conflict();
       if (expectedState === 'acknowledged' && review.state === 'open') conflict();
-      const entries = await this.appendEntries(db, scope, review.id, review.entries);
+      const entries = await this.appendEntries(db, scope, review.id, existing.decisionId, existing.conditionKey, review.entries);
       const updated = { ...review, entries };
       await db.put('reviews', scope, review.id, 1, { ...existing, review: updated }, true);
       return updated;
@@ -321,53 +333,136 @@ export class LibsqlStorage implements StorageProvider {
     return db.run(async () => !!await db.get('consumer_checkpoints', scope, sha256(canonical([consumer,parse(idSchema, eventId)])), 1));
   }
 
-  async claimCheckpoint(context: OperationContext, consumer: string, eventId: string): Promise<boolean> {
+  createConsumer(consumer: string): ConsumerCapability {
     if (!consumer) invalid();
-    const { db, scope } = await this.scoped(context);
-    return db.transaction(async () => {
-      eventId = parse(idSchema, eventId);
-      required(await db.get<Event>('outbox_events', scope, eventId, 1));
-      const key = sha256(canonical([consumer,eventId]));
-      if (await db.get('consumer_checkpoints', scope, key, 1)) return false;
-      await db.put('consumer_checkpoints', scope, key, 1, { consumer, eventId });
-      return true;
-    });
+    const claimCheckpoint = async (selected: Scope, eventId: string): Promise<boolean> => {
+      const scope = scopeKey(selected);
+      const db = await this.open(selected.companyId);
+      return db.transaction(async () => {
+        eventId = parse(idSchema, eventId);
+        required(await db.get<Event>('outbox_events', scope, eventId, 1));
+        const key = sha256(canonical([consumer,eventId]));
+        if (await db.get('consumer_checkpoints', scope, key, 1)) return false;
+        await db.put('consumer_checkpoints', scope, key, 1, { consumer, eventId });
+        return true;
+      });
+    };
+    return Object.freeze({ claimCheckpoint, markProcessed: async (scope: Scope, eventId: string) => {
+      await claimCheckpoint(scope, eventId);
+    } });
   }
 
-  async markProcessed(context: OperationContext, consumer: string, eventId: string): Promise<void> {
-    await this.claimCheckpoint(context, consumer, eventId);
+  // Legacy assignment-based checkpoint mutations fail closed.
+  async claimCheckpoint(_context: OperationContext, _consumer: string, _eventId: string): Promise<boolean> {
+    throw new MemoryError('NOT_FOUND');
   }
 
-  async redact(context: OperationContext, ref: RecordRef, reason: string, eventInput?: Event): Promise<SourceRevision> {
+  async markProcessed(_context: OperationContext, _consumer: string, _eventId: string): Promise<void> {
+    throw new MemoryError('NOT_FOUND');
+  }
+
+  async redact(context: OperationContext, ref: RecordRef, reason: string, eventInput?: Event): Promise<RedactionResult> {
     if (!reason.trim()) invalid();
     ref = parse(recordRefSchema, ref);
-    if (!context.assignment.operations.includes('redact') && !context.assignment.operations.includes('admin')) throw new MemoryError('NOT_FOUND');
     const { db, scope } = await this.scoped(context, 'redact');
-    await db.run(async () => required(await db.get('source_revisions', scope, ref.id, ref.revision)));
     const tombstone: Redaction = { reason, redactedBy: context.assignment.subject, redactedAt: new Date().toISOString() };
+    const matches = (candidate: RecordRef, target: RecordRef) => candidate.id === target.id && candidate.revision === target.revision;
+    const claimTombstone = (claim: ActiveClaim) => parse(redactedClaimSchema, {
+      id: claim.id, revision: claim.revision, scope: claim.scope, hash: sha256(JSON.stringify(claim)), ...tombstone,
+    });
+    await db.run(async () => {
+      if (!await db.get('source_revisions', scope, ref.id, ref.revision)
+        && !await db.get('claims', scope, ref.id, ref.revision)) throw new MemoryError('NOT_FOUND');
+    });
     await this.audit(context, 'redact', 'requested', ref);
     const redacted = await db.transaction(async () => {
-      const source = required(await db.get<SourceRevision>('source_revisions', scope, ref.id, ref.revision));
-      if (source.tombstone) return source;
-      const { payload, attachment, ...metadata } = source;
-      const replacement = parse(sourceRevisionSchema, { ...metadata, tombstone });
-      await db.put('source_revisions', scope, ref.id, ref.revision, replacement, true);
-      for (const claim of await db.list<StoredClaim>('claims', scope)) {
-        if (isRedacted(claim) || claim.evidence.id !== ref.id || claim.evidence.revision !== ref.revision) continue;
-        await db.put('claims', scope, claim.id, claim.revision, {
-          id: claim.id, revision: claim.revision, scope: claim.scope,
-          hash: sha256(JSON.stringify(claim)), ...tombstone,
-        } satisfies ClaimTombstone, true);
-      }
-      const event = parse(eventSchema, eventInput ?? { id: randomUUID(), scope: context.scope, type: 'source.redacted', version: 1, recordRef: ref });
+      const source = await db.get<SourceRevision>('source_revisions', scope, ref.id, ref.revision);
+      const directClaim = source ? undefined : required(await db.get<StoredClaim>('claims', scope, ref.id, ref.revision));
+      const event = parse(eventSchema, eventInput ?? { id: randomUUID(), scope: context.scope, type: source ? 'source.redacted' : 'claim.redacted', version: 1, recordRef: ref });
       sameScope(event.scope, context.scope);
-      if (event.recordRef.id !== ref.id || event.recordRef.revision !== ref.revision) invalid();
+      if (!matches(event.recordRef, ref) || event.type !== (source ? 'source.redacted' : 'claim.redacted') || event.version !== 1) invalid();
+      if (source?.tombstone) return source;
+      if (directClaim && isRedacted(directClaim)) return directClaim;
+      let replacement: SourceRevision | ClaimTombstone;
+      const affected: RecordRef[] = [ref];
+      if (source) {
+        const { payload, attachment, ...metadata } = source;
+        replacement = parse(sourceRevisionSchema, { ...metadata, tombstone });
+        await db.put('source_revisions', scope, ref.id, ref.revision, replacement, true);
+        for (const claim of await db.list<StoredClaim>('claims', scope)) {
+          if (isRedacted(claim) || !matches(claim.evidence, ref)) continue;
+          await db.put('claims', scope, claim.id, claim.revision, claimTombstone(claim), true);
+          affected.push({ id: claim.id, revision: claim.revision });
+        }
+      } else {
+        replacement = claimTombstone(directClaim as ActiveClaim);
+        await db.put('claims', scope, ref.id, ref.revision, replacement, true);
+      }
+      const depends = (candidate: RecordRef) => affected.some(target => matches(candidate, target));
+      const notice = '[redacted ' + ref.id + '@' + ref.revision + ']';
+      const retainLineage = async (table: import('./database.js').Table, id: string, revision: number, before: unknown, after: unknown) => {
+        const hash = sha256(JSON.stringify(before));
+        const lineageId = sha256(canonical([table,id,revision,hash]));
+        if (!await db.get('redaction_lineage', scope, lineageId, 1)) {
+          await db.put('redaction_lineage', scope, lineageId, 1, { table, id, revision, hash, tombstoneRef: ref });
+        }
+        await db.put(table, scope, id, revision, after, true);
+      };
+      const affectedDecisions = new Set<string>();
+      for (const decision of await db.list<Decision>('decisions', scope)) {
+        if (!decision.evidenceRefs.some(depends)) continue;
+        affectedDecisions.add(decision.id);
+        const { condition, ...rest } = decision;
+        await retainLineage('decisions', decision.id, decision.revision, decision,
+          { ...rest, owner: notice, status: notice, action: notice, alternatives: [notice] });
+        if (condition) await retainLineage('conditions', decision.id, decision.revision, condition, { tombstoneRef: ref });
+      }
+      for (const row of await db.list<StoredReview>('reviews', scope)) {
+        const review = row.review;
+        if (!affectedDecisions.has(row.decisionId) && !review.entries.some(entry => depends(entry.triggeringRevision))) continue;
+        const { condition, ...rest } = review;
+        const entries = review.entries.map(entry => ({ ...entry, reason: notice }));
+        await retainLineage('reviews', review.id, 1, row, { ...row, review: { ...rest, owner: notice, entries } });
+        await db.sql('UPDATE reviews SET superseded_reason=NULL WHERE scope=? AND id=? AND rev=1', [scope,review.id]);
+        for (const entry of entries) {
+          const key = review.id + ':' + entry.triggeringRevision.id;
+          const prior = required(await db.get<StoredEntry>('review_entries', scope, key, entry.triggeringRevision.revision));
+          await retainLineage('review_entries', key, entry.triggeringRevision.revision, prior, { ...prior, entry });
+        }
+      }
+      for (const entry of await db.list<WorkLogEntry>('work_log', scope)) {
+        if (!entry.referencedRecords.some(depends)) continue;
+        await retainLineage('work_log', entry.id, 1, entry, { ...entry, done: [notice], open: [notice], nextSessionNotes: [notice] });
+      }
+      // Events carry only an exact revision reference; reconstruct dependent payloads from the allowlisted fields.
+      for (const previous of await db.list<Event>('outbox_events', scope)) {
+        if (!depends(previous.recordRef)) continue;
+        const { id, scope: eventScope, type, version, recordRef } = previous;
+        await retainLineage('outbox_events', id, 1, previous, { id, scope: eventScope, type, version, recordRef });
+      }
       await db.put('outbox_events', scope, event.id, 1, event);
+      await db.put('erasure_pending', scope, ref.id, ref.revision, { ref });
       return replacement;
     });
-    await db.run(() => db.sql('PRAGMA wal_checkpoint(TRUNCATE)'));
-    await this.audit(context, 'redact', 'completed', ref);
-    return redacted;
+    const status = await this.redactionStatus(context, ref);
+    await this.audit(context, 'redact', status, ref);
+    return { record: redacted, physicalErasureStatus: status };
+  }
+
+  async redactionStatus(context: OperationContext, ref?: RecordRef): Promise<PhysicalErasureStatus> {
+    const { db, scope } = await this.scoped(context, 'redact');
+    return db.run(async () => {
+      if (ref) {
+        ref = parse(recordRefSchema, ref);
+        const source = await db.get<SourceRevision>('source_revisions', scope, ref.id, ref.revision);
+        const claim = await db.get<StoredClaim>('claims', scope, ref.id, ref.revision);
+        if (!source?.tombstone && !(claim && isRedacted(claim))) throw new MemoryError('NOT_FOUND');
+      }
+      await db.retryErasure();
+      const pending = await db.list<{ ref: RecordRef }>('erasure_pending', scope);
+      return pending.some(row => !ref || (row.ref.id === ref.id && row.ref.revision === ref.revision))
+        ? 'pending physical erasure' : 'completed';
+    });
   }
 
   private async audit(context: OperationContext, operation: string, result: string, targetRef?: RecordRef): Promise<void> {
@@ -396,7 +491,7 @@ export class LibsqlStorage implements StorageProvider {
     if (existsSync(path)) conflict();
     await db.run(() => db.sql('VACUUM INTO ?', [path]));
     const digest = await this.verifySnapshot(id, path);
-    return { companyId: id, schemaVersion: 1, digest };
+    return { companyId: id, schemaVersion, digest };
   }
 
   private async verifySnapshot(id: string, path: string): Promise<string> {
@@ -413,19 +508,53 @@ export class LibsqlStorage implements StorageProvider {
   async restore(context: OperationContext, backupPath: string, manifest: BackupManifest, destination = this.keys.database(companyId(context.scope.companyId))): Promise<void> {
     this.requireAdmin(context);
     const id = companyId(context.scope.companyId);
-    if (manifest.companyId !== id || manifest.schemaVersion !== 1) invalid();
-    if (await this.verifySnapshot(id, resolve(backupPath)) !== manifest.digest) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Backup integrity mismatch');
-    if (existsSync(destination)) conflict();
-    try { copyFileSync(backupPath, destination, constants.COPYFILE_EXCL); }
-    catch { throw new MemoryError('PROVIDER_UNAVAILABLE', 'Restore copy failed'); }
-    if (await this.verifySnapshot(id, resolve(destination)) !== manifest.digest) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Restored database integrity mismatch');
+    if (manifest.companyId !== id || manifest.schemaVersion !== schemaVersion) invalid();
+    const target = resolve(destination);
+    if (existsSync(target)) conflict();
+    if (!existsSync(backupPath)) throw new MemoryError('NOT_FOUND');
+    const temporary = target + '.' + randomUUID() + '.tmp';
+    const key = this.keys.get(id);
+    let source: Database | undefined;
+    try {
+      source = await Database.open(resolve(backupPath), key, false, false);
+      await source.run(() => source!.sql('VACUUM INTO ?', [temporary]));
+      await source.close();
+      // Verify in a separate process so Windows native statement handles are released before rename.
+      const digest = await this.verifyRestoreFile(temporary, key);
+      if (digest !== manifest.digest) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Restored database integrity mismatch');
+      if (existsSync(target)) conflict();
+      renameSync(temporary, target);
+    } catch (error) {
+      if (error instanceof MemoryError) throw error;
+      throw new MemoryError('PROVIDER_UNAVAILABLE', 'Restore failed');
+    } finally {
+      key.fill(0);
+      await source?.close();
+      for (const suffix of ['', '-wal', '-shm', '-journal']) rmSync(temporary + suffix, { force: true });
+    }
+  }
+
+  private async verifyRestoreFile(path: string, key: Buffer): Promise<string> {
+    const module = new URL('../dist/database.js', import.meta.url).href;
+    const code = "import { Database } from " + JSON.stringify(module) + "; " +
+      "const chunks=[]; for await (const chunk of process.stdin) chunks.push(chunk); " +
+      "const key=Buffer.concat(chunks); const db=await Database.open(process.argv[1],key,false,false); " +
+      "try { console.log(await db.digest()); } finally { key.fill(0); await db.close(); }";
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', code, path], { windowsHide: true, stdio: ['pipe','pipe','ignore'] });
+      let output = '';
+      child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+      child.on('error', reject);
+      child.stdin.on('error', reject);
+      child.on('close', exit => exit === 0 ? resolve(output.trim()) : reject(new MemoryError('PROVIDER_UNAVAILABLE', 'Restore verification failed')));
+      child.stdin.end(key);
+    });
   }
 
   async purgeCompany(context: OperationContext, confirmation: string): Promise<void> {
     this.requireAdmin(context);
     const id = companyId(context.scope.companyId);
     if (confirmation !== id) invalid();
-    if (!this.keys.has(id)) throw new MemoryError('NOT_FOUND');
     await this.audit(context, 'purge', 'requested');
     this.keys.purge(id);
     await this.closeCompany(id);

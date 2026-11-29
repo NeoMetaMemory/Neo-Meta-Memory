@@ -7,9 +7,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { MemoryError } from '@nmm/contracts';
 
 export const tables = ['source_heads', 'source_revisions', 'claims', 'decisions', 'conditions',
-  'reviews', 'review_entries', 'work_log', 'outbox_events', 'consumer_checkpoints', 'capture_idempotency'] as const;
+  'reviews', 'review_entries', 'work_log', 'outbox_events', 'consumer_checkpoints', 'capture_idempotency', 'erasure_pending', 'redaction_lineage'] as const;
 export type Table = typeof tables[number] | 'audit_events';
-const schemaVersion = 1;
+export const schemaVersion = 2 as const;
 
 // A failed native BEGIN can retain a statement until GC. Coordinate local
 // connections to the same file; other processes still use bounded busy retry.
@@ -29,6 +29,12 @@ export const sha256 = (value: string | Buffer): string => createHash('sha256').u
 function tableSql(table: Table): string {
   return 'CREATE TABLE ' + table + ' (scope TEXT NOT NULL, id TEXT NOT NULL, rev INTEGER NOT NULL, body TEXT NOT NULL, content_hash TEXT NOT NULL, PRIMARY KEY(scope,id,rev))';
 }
+
+const indexes = {
+  one_open_review: "CREATE UNIQUE INDEX one_open_review ON reviews(scope,json_extract(body,'$.decisionId'),json_extract(body,'$.conditionKey')) WHERE json_extract(body,'$.review.state') IN ('open','acknowledged')",
+  claim_lookup: "CREATE INDEX claim_lookup ON claims(scope,json_extract(body,'$.metric'),json_extract(body,'$.subject'),json_extract(body,'$.validPeriod.start'),json_extract(body,'$.validPeriod.end'))",
+  unique_review_trigger: "CREATE UNIQUE INDEX unique_review_trigger ON review_entries(scope,decision_id,condition_key,json_extract(body,'$.entry.triggeringRevision.id'),rev)",
+};
 
 function unavailable(): MemoryError {
   return new MemoryError('PROVIDER_UNAVAILABLE', 'Encrypted database operation failed or integrity check failed');
@@ -50,6 +56,7 @@ async function retry<T>(operation: () => Promise<T>): Promise<T> {
 export class Database {
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
+  private ready = false;
   private constructor(private readonly client: Client, private readonly key: Buffer, readonly audit: boolean, private readonly path: string) {}
 
   static async open(path: string, key: Buffer, audit = false, initialize = true): Promise<Database> {
@@ -69,16 +76,35 @@ export class Database {
           if (version === 0) {
             for (const table of audit ? ['audit_events'] as const : tables) await db.sql(tableSql(table));
             if (!audit) {
-              // Conditions are immutable per decision revision; review keys are stable by condition content.
-              await db.sql("CREATE UNIQUE INDEX one_open_review ON reviews(scope,json_extract(body,'$.decisionId'),json_extract(body,'$.conditionKey')) WHERE json_extract(body,'$.review.state') IN ('open','acknowledged')");
-              await db.sql("CREATE INDEX claim_lookup ON claims(scope,json_extract(body,'$.metric'),json_extract(body,'$.subject'),json_extract(body,'$.validPeriod.start'),json_extract(body,'$.validPeriod.end'))");
+              await db.sql(indexes.one_open_review);
+              await db.sql(indexes.claim_lookup);
+            }
+          }
+          if (version === 0 || version === 1) {
+            if (!audit) {
+              if (version === 1) {
+                await db.sql(tableSql('erasure_pending'));
+                await db.sql(tableSql('redaction_lineage'));
+              }
+              await db.sql("ALTER TABLE review_entries ADD COLUMN decision_id TEXT NOT NULL DEFAULT ''");
+              await db.sql("ALTER TABLE review_entries ADD COLUMN condition_key TEXT NOT NULL DEFAULT ''");
+              await db.sql('ALTER TABLE reviews ADD COLUMN superseded_by TEXT');
+              await db.sql('ALTER TABLE reviews ADD COLUMN superseded_reason TEXT');
+              await db.sql("UPDATE review_entries SET decision_id=(SELECT json_extract(r.body,'$.decisionId') FROM reviews r WHERE r.scope=review_entries.scope AND r.id=json_extract(review_entries.body,'$.reviewId')), condition_key=(SELECT json_extract(r.body,'$.conditionKey') FROM reviews r WHERE r.scope=review_entries.scope AND r.id=json_extract(review_entries.body,'$.reviewId'))");
+              for (const row of await db.sql('SELECT * FROM review_entries')) {
+                const entry = db.decode<{ reviewId: string; entry: unknown }>('review_entries', row);
+                await db.put('review_entries', String(row.scope), String(row.id), Number(row.rev), {
+                  ...entry, decisionId: String(row.decision_id), conditionKey: String(row.condition_key),
+                }, true);
+              }
+              await db.sql(indexes.unique_review_trigger);
             }
             await db.sql('PRAGMA user_version = ' + schemaVersion);
           } else if (version !== schemaVersion) throw unavailable();
         });
-      } else if (Number((await db.sql('PRAGMA user_version'))[0]?.user_version) !== schemaVersion) {
-        throw unavailable();
       }
+      await db.validateSchema();
+      db.ready = true;
       return db;
     } catch {
       client?.close();
@@ -112,14 +138,16 @@ export class Database {
   async transaction<T>(operation: () => Promise<T>): Promise<T> {
     return this.run(async () => {
       await retry(() => this.sql('BEGIN IMMEDIATE'));
+      let result: T;
       try {
-        const result = await operation();
+        result = await operation();
         await retry(() => this.sql('COMMIT'));
-        return result;
       } catch (error) {
         await this.sql('ROLLBACK');
         throw error;
       }
+      if (this.ready && !this.audit) await this.retryErasure();
+      return result;
     });
   }
 
@@ -131,7 +159,10 @@ export class Database {
     const { scope, id, rev, body, content_hash } = row;
     if (typeof scope !== 'string' || typeof id !== 'string' || typeof body !== 'string'
       || this.mac(table, scope, id, Number(rev), body) !== content_hash) throw unavailable();
-    return JSON.parse(body) as T;
+    const value = JSON.parse(body);
+    if (table === 'review_entries' && ('decisionId' in value || 'conditionKey' in value)
+      && (value.decisionId !== row.decision_id || value.conditionKey !== row.condition_key)) throw unavailable();
+    return value as T;
   }
 
   async get<T>(table: Table, scope: string, id: string, rev: number): Promise<T | undefined> {
@@ -154,10 +185,57 @@ export class Database {
       if (await this.get(table,scope,id,rev) === undefined) throw new MemoryError('NOT_FOUND');
       await this.sql('UPDATE ' + table + ' SET body=?,content_hash=? WHERE scope=? AND id=? AND rev=?',
         [body,args[4]!,scope,id,rev]);
+    } else if (table === 'review_entries') {
+      const entry = value as { decisionId: string; conditionKey: string };
+      await this.sql('INSERT INTO review_entries(scope,id,rev,body,content_hash,decision_id,condition_key) VALUES(?,?,?,?,?,?,?)', [...args,entry.decisionId,entry.conditionKey]);
     } else await this.sql('INSERT INTO ' + table + '(scope,id,rev,body,content_hash) VALUES(?,?,?,?,?)',args);
   }
 
+  async validateSchema(): Promise<void> {
+    if (Number((await this.sql('PRAGMA user_version'))[0]?.user_version) !== schemaVersion) throw unavailable();
+    const objects = await this.sql("SELECT name,type,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'");
+    for (const table of this.audit ? ['audit_events'] as const : tables) {
+      if (!objects.some(row => row.name === table && row.type === 'table')) throw unavailable();
+      const actual = await this.sql('PRAGMA table_info(' + table + ')');
+      const expected = [
+        ['scope','TEXT',1,1], ['id','TEXT',1,2], ['rev','INTEGER',1,3],
+        ['body','TEXT',1,0], ['content_hash','TEXT',1,0],
+        ...(table === 'review_entries' ? [['decision_id','TEXT',1,0], ['condition_key','TEXT',1,0]] : []),
+        ...(table === 'reviews' ? [['superseded_by','TEXT',0,0], ['superseded_reason','TEXT',0,0]] : []),
+      ];
+      if (canonical(actual.map(row => [row.name,row.type,Number(row.notnull),Number(row.pk)])) !== canonical(expected)) throw unavailable();
+    }
+    if (!this.audit) {
+      for (const [name, sql] of Object.entries(indexes)) {
+        if (!objects.some(row => row.name === name && row.type === 'index' && row.sql === sql)) throw unavailable();
+      }
+    }
+    const expectedCount = this.audit ? 1 : tables.length + Object.keys(indexes).length;
+    if (objects.length !== expectedCount) throw unavailable();
+  }
+
+  async retryErasure(): Promise<boolean> {
+    try {
+      const pending = await this.sql('SELECT * FROM erasure_pending');
+      if (!pending.length) return true;
+      for (const row of pending) this.decode('erasure_pending', row);
+      const [result] = await this.sql('PRAGMA wal_checkpoint(TRUNCATE)');
+      if (!result || Number(result.busy) !== 0 || Number(result.log) !== 0 || Number(result.checkpointed) !== 0) return false;
+      // Only clear entries observed before the checkpoint. Another process may
+      // have committed a new redaction after the checkpoint returned.
+      for (const row of pending) {
+        await retry(() => this.sql('DELETE FROM erasure_pending WHERE scope=? AND id=? AND rev=? AND content_hash=?',
+          [String(row.scope),String(row.id),Number(row.rev),String(row.content_hash)]));
+      }
+      return !(await this.sql('SELECT 1 FROM erasure_pending LIMIT 1')).length;
+    } catch (error) {
+      if (busy(error)) return false;
+      throw error;
+    }
+  }
+
   async digest(): Promise<string> {
+    await this.validateSchema();
     const contents: unknown[] = [];
     for (const table of this.audit ? ['audit_events'] as const : tables) {
       const rows = await this.sql('SELECT * FROM ' + table + ' ORDER BY scope,id,rev');

@@ -40,7 +40,7 @@
       "milestone": "M0",
       "title": "storage-libsql provider and schema from the NMM-3 spike; two company stores; offline start",
       "status": "review",
-      "note": "Implementation verified on Windows Node 22: 13 storage tests pass; pnpm check passes with 126 total tests. Awaiting orchestrator review. Cross-process contention and durable dispatch integration remain unverified."
+      "note": "All 15 independent storage review findings addressed. Windows verification: 28 storage tests pass (including 15 regression tests); pnpm.cmd check passes with 142 total tests, including compile-time active-claim contract coverage. Nullable review supersession columns added; mapping awaits the Review contract merge. Awaiting orchestrator review. Cross-process contention and durable dispatch integration remain unverified."
     },
     {
       "id": "NMM-6",
