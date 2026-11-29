@@ -11,7 +11,16 @@
       "path": "./packages/capture"
     },
     {
+      "path": "./packages/auth"
+    },
+    {
+      "path": "./packages/storage-libsql"
+    },
+    {
       "path": "./packages/decision-review"
+    },
+    {
+      "path": "./apps/cli"
     }
   ]
 }

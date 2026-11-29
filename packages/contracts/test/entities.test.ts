@@ -150,3 +150,13 @@ it('rejects mutations of subscriber events and nested fields at compile time', (
   const diagnostics = ts.getPreEmitDiagnostics(program);
   expect(diagnostics.map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'))).toEqual([]);
 });
+
+it('R15 requires explicit active claim arrays at compile time', () => {
+  const fixture = fileURLToPath(new URL('./fixtures/storage-claims.ts', import.meta.url));
+  const program = ts.createProgram([fixture], {
+    strict: true, noEmit: true, skipLibCheck: true,
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext,
+  });
+  const diagnostics = ts.getPreEmitDiagnostics(program);
+  expect(diagnostics.map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'))).toEqual([]);
+});

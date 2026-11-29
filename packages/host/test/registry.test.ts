@@ -396,7 +396,7 @@ describe('ADR 0002 provider integrity', () => {
     });
     registry.register(scope, manifest('storage', 'storage'), { storage: { ...storage(), capture } });
     const event = { id: randomUUID(), scope, type: 'source.captured', version: 1, recordRef: { id: source.id, revision: 1 } };
-    expect(await registry.runRequired(scope, 'storage', provider => provider.capture(context, source, event, 'request'))).toEqual(source);
+    expect(await registry.runRequired(scope, 'storage', provider => provider.capture(context, source, event, 'request', []))).toEqual(source);
     expect(source.payload).toEqual({ inquiries: 12 });
   });
 
