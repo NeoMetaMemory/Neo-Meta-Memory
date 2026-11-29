@@ -13,7 +13,7 @@
       "milestone": "M0",
       "title": "Workspace scaffold, contracts package, host registry with manifest compatibility check",
       "status": "review",
-      "note": "Merged after 12 review fixes (dd48423), pnpm check 44/44 on PM rerun. Awaiting independent re-check."
+      "note": "Merged with 12 review fixes (dd48423). Re-check: 9 fixed, 3 partial, 8 new host defects (worst: cross-company unregister via mutable provider context). Round-2 fixes in progress on nmm-1-scaffold."
     },
     {
       "id": "NMM-2",
