@@ -12,8 +12,8 @@
       "id": "NMM-1",
       "milestone": "M0",
       "title": "Workspace scaffold, contracts package, host registry with manifest compatibility check",
-      "status": "review",
-      "note": "Merged with 12 review fixes (dd48423). Re-check: 9 fixed, 3 partial, 8 new host defects (worst: cross-company unregister via mutable provider context). Round-2 fixes in progress on nmm-1-scaffold."
+      "status": "done",
+      "note": "Three review rounds (12 + 8 + 6 fixes). Remaining hostile-provider containment deferred to M4 and the multi-dispatcher checkpoint race to M2 per ADR 0002. 76 tests on PM rerun."
     },
     {
       "id": "NMM-2",
@@ -46,7 +46,7 @@
       "milestone": "M1",
       "title": "Capture with secret scanner and deterministic campaign-report extraction",
       "status": "in_progress",
-      "note": "NMM-6a (fixtures, extractor, scanner, wrapper) on branch nmm-6-capture, in review."
+      "note": "NMM-6a merged (fixtures, deterministic extractor, secret scanner, untrusted-content wrapper; 6 review findings fixed). Remaining: wire capture to storage (after NMM-5)."
     },
     {
       "id": "NMM-7",
