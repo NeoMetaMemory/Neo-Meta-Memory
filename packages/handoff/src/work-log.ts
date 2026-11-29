@@ -34,29 +34,40 @@ export type WorkLogSecretScanner = (
 ) => readonly SecretFindingLike[] | SecretPolicyResultLike;
 
 export interface ValidateWorkLogOptions {
+  readonly now?: () => string;
+  readonly newId?: () => string;
   readonly nowIso?: string;
   readonly newEntryId?: () => string;
 }
 
 function scanAndSanitizeText(text: string, scanner: WorkLogSecretScanner): string {
-  const result = scanner(text);
+  const result: unknown = scanner(text);
   if (Array.isArray(result)) {
     if (result.length > 0) {
       throw new MemoryError('INVALID', 'Work log entry contains detected secret material');
     }
     return text;
   }
-  const policyResult = result as SecretPolicyResultLike;
-  if (policyResult.status === 'rejected') {
-    throw new MemoryError('INVALID', `Work log entry rejected: ${policyResult.reason}`);
+  if (result !== null && typeof result === 'object') {
+    const policyResult = result as { status?: unknown; text?: unknown; reason?: unknown };
+    if (policyResult.status === 'accepted' && typeof policyResult.text === 'string') {
+      return policyResult.text;
+    }
+    if (policyResult.status === 'rejected') {
+      const reason = typeof policyResult.reason === 'string' && policyResult.reason.length > 0
+        ? policyResult.reason
+        : 'secret policy rejected entry';
+      throw new MemoryError('INVALID', `Work log entry rejected: ${reason}`);
+    }
   }
-  return policyResult.text;
+  throw new MemoryError('INVALID', 'Invalid secret scanner result');
 }
 
 /**
  * Validate a work-log entry against the caller's signed assignment and secret scanner.
  * Author, assignmentId, projectId, and project scope always come from `assignment`
  * (never trusted from the entry body); mismatched identity or scope fields are rejected.
+ * `id` and `recordedAt` are always derived from injected `newId()` / `now()` options.
  */
 export function validateWorkLogEntry(
   entry: Readonly<WorkLogEntryDraft>,
@@ -64,8 +75,22 @@ export function validateWorkLogEntry(
   scanner: WorkLogSecretScanner,
   options: ValidateWorkLogOptions = {},
 ): WorkLogEntry {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new MemoryError('INVALID', 'Work log entry must be an object');
+  }
+  if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+    throw new MemoryError('INVALID', 'Work log options must be an object');
+  }
   if (typeof scanner !== 'function') {
     throw new MemoryError('INVALID', 'A secret scanner function is required');
+  }
+  const nowFn = options.now ?? (options.nowIso !== undefined ? () => options.nowIso as string : () => new Date().toISOString());
+  if (typeof nowFn !== 'function') {
+    throw new MemoryError('INVALID', 'options.now must be a function');
+  }
+  const newIdFn = options.newId ?? options.newEntryId ?? randomUUID;
+  if (typeof newIdFn !== 'function') {
+    throw new MemoryError('INVALID', 'options.newId must be a function');
   }
   const parsedAssignment = assignmentSchema.safeParse(assignment);
   if (!parsedAssignment.success) {
@@ -108,6 +133,9 @@ export function validateWorkLogEntry(
   if (!Array.isArray(entry.done) || !Array.isArray(entry.open) || !Array.isArray(entry.nextSessionNotes)) {
     throw new MemoryError('INVALID', 'Work log text lists must be arrays');
   }
+  if (!Array.isArray(entry.referencedRecords)) {
+    throw new MemoryError('INVALID', 'Work log referencedRecords must be an array');
+  }
 
   // Scan assignment subject as well in case caller provenance carries untrusted text.
   const author = scanAndSanitizeText(auth.subject, scanner);
@@ -125,12 +153,12 @@ export function validateWorkLogEntry(
   });
 
   const candidate = {
-    id: entry.id ?? (options.newEntryId ?? randomUUID)(),
+    id: newIdFn(),
     assignmentId: auth.id,
     scope: derivedScope,
     projectId: auth.projectId,
     author,
-    recordedAt: entry.recordedAt ?? options.nowIso ?? new Date().toISOString(),
+    recordedAt: nowFn(),
     done,
     open,
     nextSessionNotes,
