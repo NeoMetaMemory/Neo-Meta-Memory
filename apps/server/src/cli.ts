@@ -6,14 +6,20 @@ import { startServer } from './index.js';
 function usage(): string {
   return [
     'Usage: nmm-server [mcp|http|start] [options]',
+    '',
     '  mcp                  Run MCP stdio server (default; optional --port starts HTTP too)',
     '  http                 Run local HTTP JSON API on 127.0.0.1',
     '  start                Run both MCP stdio and local HTTP JSON API',
     '  --data-dir PATH      Data directory (default: NMM_DATA_DIR or ~/.nmm)',
     '  --config PATH        Company configuration JSON file (default: <data-dir>/companies.json)',
     '  --port PORT          Loopback HTTP port (default: NMM_PORT or 4310 in http/start mode)',
-    '  --assignment TOKEN   Assignment bearer token for MCP stdio (prefer NMM_ASSIGNMENT env var)',
     '  --help, -h           Show this help',
+    '',
+    'MCP stdio reads the assignment bearer token from the environment, never from the command line:',
+    '  NMM_ASSIGNMENT_FILE  Path to a file holding the token. Read on every call, so a rotated token takes',
+    '                       effect immediately. Wins over NMM_ASSIGNMENT. A missing or unreadable file means',
+    '                       no token (every call is denied); there is no fallback to NMM_ASSIGNMENT.',
+    '  NMM_ASSIGNMENT       The token itself.',
   ].join('\n');
 }
 
@@ -44,7 +50,6 @@ async function main(): Promise<void> {
       'data-dir': { type: 'string' },
       config: { type: 'string' },
       port: { type: 'string' },
-      assignment: { type: 'string' },
     },
     strict: true,
     allowPositionals: false,
@@ -61,7 +66,6 @@ async function main(): Promise<void> {
     ...(values.config !== undefined ? { configPath: resolve(values.config) } : {}),
     ...(httpPort !== undefined ? { httpPort, enableHttp: true } : { enableHttp: false }),
     enableMcp: mode === 'mcp' || mode === 'start',
-    ...(values.assignment !== undefined ? { assignmentToken: values.assignment } : {}),
   });
 
   if (running.http) {

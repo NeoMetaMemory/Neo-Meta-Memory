@@ -1,5 +1,5 @@
 import {
-  captureRequestSchema, citeRequestSchema, correctRequestSchema, handoffRequestSchema, listReviewsRequestSchema,
+  captureRequestSchema, citeRequestSchema, correctRequestSchema, handoffRequestSchema, idSchema, listReviewsRequestSchema,
   MemoryError, recallRequestSchema, recordDecisionRequestSchema, recordWorkRequestSchema, scopeSchema,
   updateReviewRequestSchema,
 } from '@nmm/contracts';
@@ -8,7 +8,8 @@ import type {
   OperationContext, RecallResult, RetrievalQuery, Review, ReviewAction, ReviewFilter, Scope, SourceRevision,
   WorkInput, WorkLogEntry,
 } from '@nmm/contracts';
-import { countTokens } from './tokens.js';
+import type { CiteOutput, RecallOutput } from './outputs.js';
+import { countTokens, providerBudget } from './tokens.js';
 
 export type ServerOperationName =
   | 'capture'
@@ -20,6 +21,21 @@ export type ServerOperationName =
   | 'handoff'
   | 'listReviews'
   | 'updateReview';
+
+type AuthOperation = Assignment['operations'][number];
+
+/** Assignment operations that authorize each server operation. Any one of them is enough to authenticate a caller. */
+export const OPERATION_GRANTS: Readonly<Record<ServerOperationName, readonly AuthOperation[]>> = Object.freeze({
+  capture: ['capture', 'correct'],
+  recall: ['read'],
+  cite: ['read'],
+  recordWork: ['record_work'],
+  correct: ['correct'],
+  recordDecision: ['decide'],
+  handoff: ['read'],
+  listReviews: ['review'],
+  updateReview: ['review'],
+});
 
 export interface MemoryHost {
   capture(context: OperationContext, input: CaptureInput): Promise<CaptureResult>;
@@ -33,8 +49,10 @@ export interface MemoryHost {
 }
 
 export interface TokenAuthorizer {
-  verify(token: string, operation: Assignment['operations'][number], scope: Scope): Promise<Assignment>;
-  scopeHint(token: string): Scope | undefined;
+  /** Verify the token for an operation on exactly the named scope. */
+  verify(token: string, operation: AuthOperation, scope: Scope): Promise<Assignment>;
+  /** Verify the token for an operation on the verified token's own project scope, which is returned. */
+  verifyOwnScope(token: string, operation: AuthOperation): Promise<{ readonly assignment: Assignment; readonly scope: Scope }>;
 }
 
 export interface ScopeInitializer {
@@ -42,16 +60,22 @@ export interface ScopeInitializer {
   ensureCompany(companyId: string): Promise<void>;
 }
 
-export type UntrustedFormatter = (text: string, source: SourceRevision) => string;
-
-const FALLBACK_SCOPE: Scope = {
-  level: 'company',
-  companyId: '00000000-0000-4000-8000-000000000000',
-};
+/** Provenance the untrusted formatter needs; a stored source revision satisfies it. */
+export type UntrustedSource = Pick<SourceRevision, 'id' | 'revision' | 'scope' | 'sourceKind' | 'author' | 'recordedAt'>;
+export type UntrustedFormatter = (text: string, source: UntrustedSource) => string;
+/** True if the text is empty or consists solely of blocks produced by the untrusted formatter. */
+export type WrappedContextCheck = (text: string) => boolean;
 
 function rawScopeOf(input: unknown): unknown {
   if (input && typeof input === 'object' && !Array.isArray(input) && 'scope' in input) {
     return (input as { scope?: unknown }).scope;
+  }
+  return undefined;
+}
+
+function rawProjectOf(input: unknown): unknown {
+  if (input && typeof input === 'object' && !Array.isArray(input) && 'projectId' in input) {
+    return (input as { projectId?: unknown }).projectId;
   }
   return undefined;
 }
@@ -69,6 +93,7 @@ export class MemoryService {
     private readonly authorizer: TokenAuthorizer,
     private readonly initializer: ScopeInitializer,
     private readonly formatUntrusted: UntrustedFormatter,
+    private readonly isWrapped: WrappedContextCheck,
   ) {}
 
   private track<T>(work: Promise<T>): Promise<T> {
@@ -83,10 +108,35 @@ export class MemoryService {
     await Promise.allSettled([...this.inFlight]);
   }
 
+  /**
+   * True if the bearer token verifies for the operation on its own project scope. Never throws and returns
+   * nothing about why a token failed. Transports use it to decide how much a caller may learn from a
+   * malformed request.
+   */
+  async authenticates(token: string | undefined, operation: ServerOperationName): Promise<boolean> {
+    if (this.closed || typeof token !== 'string' || !token.trim()) return false;
+    for (const grant of OPERATION_GRANTS[operation]) {
+      try {
+        await this.authorizer.verifyOwnScope(token.trim(), grant);
+        return true;
+      } catch {
+        // Try the next grant; every failure is the same answer.
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Verify the assignment and derive the scope before anything is read or written.
+   * A scope named by the request is always the scope that is verified and used. Without one, the verified
+   * token's own project scope is used. A project named by the request is verified as a read scope for exactly
+   * that project.
+   */
   private async authorize(
     token: string | undefined,
-    operation: Assignment['operations'][number],
+    operation: AuthOperation,
     rawInput: unknown,
+    namedProject?: unknown,
   ): Promise<{ assignment: Assignment; scope: Scope }> {
     if (this.closed) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Server is shutting down');
     if (typeof token !== 'string' || !token.trim()) {
@@ -94,30 +144,90 @@ export class MemoryService {
     }
     const bearer = token.trim();
     const rawScope = rawScopeOf(rawInput);
-    const parsedScope = rawScope !== undefined ? scopeSchema.safeParse(rawScope) : undefined;
-    const candidateScope = parsedScope?.success
-      ? parsedScope.data
-      : (this.authorizer.scopeHint(bearer) ?? FALLBACK_SCOPE);
-    const assignment = await this.authorizer.verify(bearer, operation, candidateScope);
-    if (parsedScope && !parsedScope.success) {
-      throw new MemoryError('INVALID', 'Invalid scope');
+    if (rawScope !== undefined) {
+      const parsed = scopeSchema.safeParse(rawScope);
+      if (!parsed.success) {
+        // An unauthenticated caller must still see NOT_FOUND, never a validation error.
+        await this.authorizer.verifyOwnScope(bearer, operation);
+        throw new MemoryError('INVALID', 'Invalid scope');
+      }
+      const assignment = await this.authorizer.verify(bearer, operation, parsed.data);
+      if (namedProject !== undefined) this.requireNamedProject(parsed.data, namedProject);
+      return { assignment, scope: parsed.data };
     }
-    return { assignment, scope: candidateScope };
+
+    const own = await this.authorizer.verifyOwnScope(bearer, operation);
+    if (namedProject === undefined) return { assignment: own.assignment, scope: own.scope };
+
+    const projectId = this.parseProjectId(namedProject);
+    if (own.scope.level === 'project' && own.scope.projectId === projectId) {
+      return { assignment: own.assignment, scope: own.scope };
+    }
+    const target = (own.assignment.readScopes ?? []).find(scope => scope.level === 'project' && scope.projectId === projectId);
+    if (!target) throw new MemoryError('NOT_FOUND');
+    const assignment = await this.authorizer.verify(bearer, operation, target);
+    return { assignment, scope: target };
   }
 
-  renderSourceText(source: SourceRevision): string {
+  private parseProjectId(value: unknown): string {
+    const parsed = idSchema.safeParse(value);
+    if (!parsed.success) throw new MemoryError('INVALID', 'Invalid project identifier');
+    return parsed.data;
+  }
+
+  private requireNamedProject(scope: Scope, namedProject: unknown): void {
+    const projectId = this.parseProjectId(namedProject);
+    if (scope.level !== 'project' || scope.projectId !== projectId) throw new MemoryError('NOT_FOUND');
+  }
+
+  /** Source text is only ever returned inside the untrusted wrapper, including redaction reasons. */
+  private renderCite(source: SourceRevision): CiteOutput {
+    const base = {
+      id: source.id,
+      revision: source.revision,
+      scope: source.scope,
+      recordedAt: source.recordedAt,
+      hash: source.hash,
+      ...(source.predecessor !== undefined ? { predecessor: source.predecessor } : {}),
+    };
     if (source.tombstone) {
-      return `[redacted ${source.id}@${source.revision}: ${source.tombstone.reason}]`;
+      const { redactedBy, redactedAt, reason } = source.tombstone;
+      return {
+        ...base,
+        contentKind: 'tombstone',
+        text: this.formatUntrusted(`Redacted by ${redactedBy} at ${redactedAt}: ${reason}`, source),
+      };
     }
     if (source.payload !== undefined) {
       const text = typeof source.payload === 'string' ? source.payload : JSON.stringify(source.payload);
-      return this.formatUntrusted(text, source);
+      return { ...base, contentKind: 'payload', text: this.formatUntrusted(text, source) };
     }
     if (source.attachment) {
       const text = `Attachment ${source.attachment.reference} (hash: ${source.attachment.hash})`;
-      return this.formatUntrusted(text, source);
+      return { ...base, contentKind: 'attachment', text: this.formatUntrusted(text, source) };
     }
-    return '';
+    throw new MemoryError('PROVIDER_UNAVAILABLE', 'Source has no content');
+  }
+
+  /**
+   * The recalled context is what the model reads, so it is returned exactly as counted against the budget.
+   * It must consist solely of untrusted-source blocks; anything else is a provider fault and fails closed.
+   * Card text and claim values are source-derived and never leave through the structured fields.
+   */
+  private renderRecall(result: RecallResult): RecallOutput {
+    if (!this.isWrapped(result.context)) {
+      throw new MemoryError('PROVIDER_UNAVAILABLE', 'Recall context is not wrapped as untrusted data');
+    }
+    return {
+      text: result.context,
+      tokensUsed: result.tokensUsed,
+      cards: result.cards.map(card => ({
+        evidenceRefs: card.evidenceRefs,
+        ...(card.overviewRef !== undefined ? { overviewRef: card.overviewRef } : {}),
+      })),
+      omittedRefs: result.omittedRefs,
+      credentials: result.credentials,
+    };
   }
 
   async capture(token: string | undefined, rawInput: unknown): Promise<CaptureResult> {
@@ -155,7 +265,7 @@ export class MemoryService {
     })());
   }
 
-  async cite(token: string | undefined, rawInput: unknown): Promise<SourceRevision> {
+  async cite(token: string | undefined, rawInput: unknown): Promise<CiteOutput> {
     return this.track((async () => {
       const { assignment, scope } = await this.authorize(token, 'read', rawInput);
       const parsed = citeRequestSchema.safeParse(rawInput);
@@ -168,11 +278,12 @@ export class MemoryService {
             ...(parsed.data.asOf.recordedAt !== undefined ? { recordedAt: parsed.data.asOf.recordedAt } : {}),
           }
         : undefined;
-      return this.host.cite({ assignment, scope }, parsed.data.evidenceRef, cleanAsOf);
+      const source = await this.host.cite({ assignment, scope }, parsed.data.evidenceRef, cleanAsOf);
+      return this.renderCite(source);
     })());
   }
 
-  async recall(token: string | undefined, rawInput: unknown): Promise<RecallResult> {
+  async recall(token: string | undefined, rawInput: unknown): Promise<RecallOutput> {
     return this.track((async () => {
       const { assignment, scope } = await this.authorize(token, 'read', rawInput);
       const parsed = recallRequestSchema.safeParse(rawInput);
@@ -180,11 +291,14 @@ export class MemoryService {
       await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
       const budget = Math.min(parsed.data.tokenBudget ?? assignment.tokenBudget, assignment.tokenBudget);
-      const result = await this.host.recall({ assignment, scope }, { task: parsed.data.task, tokenBudget: budget });
-      if (result.tokensUsed > budget || countTokens(result.context) > budget) {
+      // The server counts with a safety margin, so providers get the budget that margin leaves them.
+      const allowance = providerBudget(budget);
+      const result = await this.host.recall({ assignment, scope }, { task: parsed.data.task, tokenBudget: allowance });
+      // A provider counts raw tokens against `allowance`; the server re-counts the context with its margin against `budget`.
+      if (result.tokensUsed > allowance || countTokens(result.context) > budget) {
         throw new MemoryError('BUDGET_EXCEEDED', 'Recall output exceeded assignment token budget');
       }
-      return result;
+      return this.renderRecall(result);
     })());
   }
 
@@ -208,7 +322,7 @@ export class MemoryService {
 
   async handoff(token: string | undefined, rawInput: unknown): Promise<HandoffResult> {
     return this.track((async () => {
-      const { assignment, scope } = await this.authorize(token, 'read', rawInput);
+      const { assignment, scope } = await this.authorize(token, 'read', rawInput, rawProjectOf(rawInput));
       const parsed = handoffRequestSchema.safeParse(rawInput);
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid handoff request');
       await this.initializer.ensureCompany(scope.companyId);
@@ -238,7 +352,7 @@ export class MemoryService {
 
   async listReviews(token: string | undefined, rawInput: unknown): Promise<Review[]> {
     return this.track((async () => {
-      const { assignment, scope } = await this.authorize(token, 'read', rawInput);
+      const { assignment, scope } = await this.authorize(token, 'review', rawInput);
       const parsed = listReviewsRequestSchema.safeParse(rawInput);
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid listReviews request');
       await this.initializer.ensureCompany(scope.companyId);

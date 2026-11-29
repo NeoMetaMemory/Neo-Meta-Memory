@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-const { spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
+const { constants } = require('node:os');
 const { join } = require('node:path');
-const result = spawnSync(
-  process.execPath,
-  ['--experimental-wasm-modules', join(__dirname, 'dist', 'cli.js'), ...process.argv.slice(2)],
-  { stdio: 'inherit' },
-);
-if (result.error) {
-  console.error('Unable to start nmm-server');
-  process.exitCode = 1;
-} else {
-  process.exitCode = result.status ?? 1;
-}
+const { launch } = require('./launcher.cjs');
+
+launch({
+  spawn,
+  process,
+  signals: constants.signals,
+  execPath: process.execPath,
+  entry: join(__dirname, 'dist', 'cli.js'),
+  argv: process.argv.slice(2),
+});

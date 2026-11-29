@@ -5,6 +5,7 @@ import type { Scope } from '@nmm/contracts';
 import { createCaptureHost, scopeKey } from '@nmm/host';
 import { loadCompanyConfig } from './config.js';
 import { MemoryService } from './service.js';
+import { isWrappedUntrustedContent } from './untrusted.js';
 
 export interface RuntimeOptions {
   dataDir: string;
@@ -77,10 +78,11 @@ export async function createMemoryRuntime(options: RuntimeOptions): Promise<Memo
     host.registry,
     {
       verify: (token, operation, scope) => verifier.verify(token, operation, scope),
-      scopeHint: token => auth.readTokenScopeHint(token),
+      verifyOwnScope: (token, operation) => verifier.verifyOwnScope(token, operation),
     },
     { ensureScope, ensureCompany },
     (text, source) => wrapUntrustedContent(text, source),
+    isWrappedUntrustedContent,
   );
 
   let closed = false;

@@ -1,74 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMcpServer, MCP_TOOL_NAMES, startServer } from '../dist/index.js';
-
-const cliEntry = fileURLToPath(new URL('../../cli/nmm.cjs', import.meta.url));
-const serverCli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
-const aprilFixture = JSON.parse(readFileSync(new URL('../../../fixtures/company-a-april.json', import.meta.url), 'utf8'));
-const companyA = aprilFixture.scope.companyId;
-const teamA = aprilFixture.scope.teamId;
-const projectA = aprilFixture.scope.projectId;
-
-function runCli(dir, args) {
-  const res = spawnSync(process.execPath, [cliEntry, ...args, '--data-dir', dir], {
-    encoding: 'utf8',
-    windowsHide: true,
-  });
-  assert.ifError(res.error);
-  assert.equal(res.status, 0, `CLI ${args.slice(0, 2).join(' ')} failed: ${res.stderr}`);
-  return res.stdout.trim();
-}
-
-function setupDataDir() {
-  const dir = mkdtempSync(join(tmpdir(), 'nmm-server-e2e-'));
-  const companyB = randomUUID();
-  const teamB = randomUUID();
-  const projectB = randomUUID();
-
-  runCli(dir, ['issuer', 'init']);
-  runCli(dir, ['issuer', 'register', '--company', `${companyA},${companyB}`]);
-
-  const tokenA = runCli(dir, [
-    'assignment', 'issue',
-    '--company', companyA, '--team', teamA, '--project', projectA,
-    '--role', 'ingestion', '--ops', 'read,capture,correct,record_work,decide,review',
-    '--budget', '1000', '--ttl', '1h', '--subject', 'server-test-a',
-  ]);
-  const tokenB = runCli(dir, [
-    'assignment', 'issue',
-    '--company', companyB, '--team', teamB, '--project', projectB,
-    '--role', 'worker', '--ops', 'read,capture',
-    '--budget', '1000', '--ttl', '1h', '--subject', 'server-test-b',
-  ]);
-
-  writeFileSync(join(dir, 'companies.json'), JSON.stringify({
-    [companyA]: {
-      sourceKinds: ['campaign-system'],
-      ingestionRoles: ['ingestion'],
-    },
-  }));
-
-  return { dir, tokenA, tokenB, companyB, teamB, projectB };
-}
-
-function cleanupDir(dir, strict = false) {
-  try {
-    rmSync(dir, { recursive: true, force: true });
-  } catch (error) {
-    if (strict || !['EBUSY', 'EPERM', 'ENOTEMPTY'].includes(error?.code ?? '')) {
-      throw error;
-    }
-  }
-}
+import { aprilFixture, assertWrappedOnly, cleanupDir, projectA, serverCli, setupDataDir, teamA, companyA } from './helpers.mjs';
 
 test('MCP InMemoryTransport: tools list, April capture & cite, recall PROVIDER_UNAVAILABLE, bad token === missing record', async () => {
   const { dir, tokenA } = setupDataDir();
@@ -120,8 +58,10 @@ test('MCP InMemoryTransport: tools list, April capture & cite, recall PROVIDER_U
     });
     capturedOutputs.push(JSON.stringify(citeRes));
     assert.notEqual(citeRes.isError, true);
-    assert.equal(citeRes.structuredContent.payload.value, 12);
-    assert.match(citeRes.content[0].text, /<untrusted-source>/);
+    assert.equal(citeRes.structuredContent.payload, undefined, 'raw payload must not be structured output');
+    assert.equal(citeRes.structuredContent.contentKind, 'payload');
+    assertWrappedOnly(citeRes.structuredContent.text, '"value":12');
+    assert.equal(citeRes.content[0].text, citeRes.structuredContent.text);
 
     const recallRes = await client.callTool({
       name: 'memory_recall',
@@ -210,7 +150,9 @@ test('HTTP loopback API: 127.0.0.1 bind, capture & cite, uniform 404, error mapp
       evidenceRef: { ...cap.json.ref, locator: '$.value' },
     });
     assert.equal(cite.status, 200);
-    assert.equal(cite.json.payload.value, 12);
+    assert.equal(cite.json.payload, undefined, 'raw payload must not be returned over HTTP');
+    assert.equal(cite.json.contentKind, 'payload');
+    assertWrappedOnly(cite.json.text, '"value":12');
 
     // Uniform 404: missing token, bad token, foreign-scope token, missing record
     const missingToken = await callHttp('/v1/cite', undefined, {
@@ -319,7 +261,8 @@ test('MCP StdioClientTransport offline start/stop exits cleanly with zero leaked
     });
     mcpOutputs.push(JSON.stringify(cite));
     assert.notEqual(cite.isError, true, `cite failed: ${JSON.stringify(cite)}`);
-    assert.equal(cite.structuredContent.payload.value, 12);
+    assert.equal(cite.structuredContent.payload, undefined);
+    assertWrappedOnly(cite.structuredContent.text, '"value":12');
 
     const secretErr = await client.callTool({
       name: 'memory_capture',
@@ -346,7 +289,7 @@ test('MCP StdioClientTransport offline start/stop exits cleanly with zero leaked
     const httpCiteText = await httpCiteRes.text();
     mcpOutputs.push(httpCiteText);
     assert.equal(httpCiteRes.status, 200);
-    assert.equal(JSON.parse(httpCiteText).payload.value, 12);
+    assertWrappedOnly(JSON.parse(httpCiteText).text, '"value":12');
 
     for (const text of [...mcpOutputs, logs]) {
       assert.equal(text.includes(tokenA), false, 'tokenA leaked in stdio output or logs');
@@ -399,5 +342,5 @@ test('MCP StdioClientTransport offline start/stop exits cleanly with zero leaked
   assert.equal(exitCode, 0);
   assert.equal(childStdout, '');
   assert.equal(childStderr.includes(tokenA), false);
-  cleanupDir(dir, true);
+  cleanupDir(dir);
 });
