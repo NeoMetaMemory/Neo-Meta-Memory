@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import type { Event, Scope } from '@nmm/contracts';
+import type { Event, Scope, NotificationProvider } from '@nmm/contracts';
 import { EventDispatcher, InMemoryCheckpoint, ProviderRegistry } from '../src/index.js';
 
 const event: Event = {
@@ -12,11 +12,11 @@ const foreignScope: Scope = { level: 'company', companyId: randomUUID() };
 
 function setup(checkpoint = new InMemoryCheckpoint()) {
   const registry = new ProviderRegistry({ wiki: '@nmm/wiki', handoff: '@nmm/handoff', future: '@nmm/future' });
-  function register(id: string, scope = event.scope, eventVersions = versions) {
+  function register(id: string, scope = event.scope, eventVersions = versions, notification: NotificationProvider = { notifyReview: vi.fn() }, dependencies = {}) {
     registry.register(scope, {
       id, version: '0.1.0', hostApi: '^0.1.0', roles: ['notification'], required: { notification: false },
-      dependencies: {}, capabilities: [], eventVersions, stateSchemaVersion: 1, firstParty: true,
-    }, { notification: { notifyReview: vi.fn() } }, '@nmm/' + id);
+      dependencies, capabilities: [], eventVersions, stateSchemaVersion: 1, firstParty: true,
+    }, { notification }, '@nmm/' + id);
   }
   register('wiki');
   register('handoff');
@@ -110,5 +110,31 @@ describe('event dispatch', () => {
     dispatcher.subscribe('wiki', event.scope, subscriber);
     await dispatcher.dispatch(event);
     expect(handle).toHaveBeenCalledTimes(1);
+  });
+});
+describe('event availability regression', () => {
+  it('leaves unavailable providers and dependencies unchecked until replay succeeds', async () => {
+    const { registry, dispatcher, register, checkpoint } = setup();
+    registry.disable(event.scope, 'wiki');
+    registry.disable(event.scope, 'handoff');
+    let dependencyAvailable = false;
+    let subscriberAvailable = false;
+    register('handoff', event.scope, versions, { notifyReview: vi.fn(), isAvailable: () => dependencyAvailable });
+    register('wiki', event.scope, versions, { notifyReview: vi.fn(), isAvailable: () => subscriberAvailable }, { handoff: '^0.1.0' });
+    const handle = vi.fn(async () => {});
+    dispatcher.subscribe('wiki', event.scope, { id: 'wiki', eventVersions: versions, handle });
+    const identity = JSON.stringify(['wiki', 'wiki']);
+    await dispatcher.dispatch(event);
+    expect(handle).not.toHaveBeenCalled();
+    expect(await checkpoint.hasProcessed(identity, event.id, event.scope)).toBe(false);
+    dependencyAvailable = true;
+    await dispatcher.dispatch(event);
+    expect(handle).not.toHaveBeenCalled();
+    expect(await checkpoint.hasProcessed(identity, event.id, event.scope)).toBe(false);
+    subscriberAvailable = true;
+    await dispatcher.dispatch(event);
+    await dispatcher.dispatch(event);
+    expect(handle).toHaveBeenCalledOnce();
+    expect(await checkpoint.hasProcessed(identity, event.id, event.scope)).toBe(true);
   });
 });

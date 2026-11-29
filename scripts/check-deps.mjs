@@ -20,12 +20,12 @@ for (const group of ['packages', 'apps']) {
   }
 }
 
-function files(dir) {
+function files(dir, pattern = /\.(?:[cm]?[jt]sx?)$/) {
   return readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
     if (ignored.has(entry.name)) return [];
     const filename = path.join(dir, entry.name);
-    if (entry.isDirectory()) return files(filename);
-    return /\.(?:[cm]?[jt]sx?)$/.test(entry.name) ? [filename] : [];
+    if (entry.isDirectory()) return files(filename, pattern);
+    return pattern.test(entry.name) ? [filename] : [];
   });
 }
 function contains(dir, filename) {
@@ -33,8 +33,8 @@ function contains(dir, filename) {
   return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
 }
 function workspaceTarget(specifier, filename) {
-  if (specifier.startsWith('.') || path.isAbsolute(specifier)) {
-    const destination = path.resolve(path.dirname(filename), specifier);
+  if (specifier.startsWith('file:') || specifier.startsWith('.') || path.isAbsolute(specifier)) {
+    const destination = specifier.startsWith('file:') ? fileURLToPath(specifier) : path.resolve(path.dirname(filename), specifier);
     return packages.find(pkg => contains(pkg.dir, destination));
   }
   return packages.find(pkg => specifier === pkg.manifest.name || specifier.startsWith(pkg.manifest.name + '/'));
@@ -56,7 +56,13 @@ function dependencyTarget(specifier, filename) {
 function configOptions(filename) {
   const config = ts.readConfigFile(filename, ts.sys.readFile);
   if (config.error) throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, '\n'));
-  return ts.parseJsonConfigFileContent(config.config, ts.sys, path.dirname(filename), undefined, filename).options;
+  // TypeScript resolves the entire extends chain, including package-based configs.
+  const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, path.dirname(filename), undefined, filename);
+  const errors = parsed.errors.filter(error => error.code !== 18002 && error.code !== 18003);
+  if (errors.length) throw new Error(ts.formatDiagnosticsWithColorAndContext(errors, {
+    getCanonicalFileName: name => name, getCurrentDirectory: () => root, getNewLine: () => '\n',
+  }));
+  return parsed.options;
 }
 
 function aliasTargets(target, base) {
@@ -76,7 +82,7 @@ function aliasTargets(target, base) {
   });
 }
 
-function imports(filename) {
+function imports(filename, violations) {
   const source = ts.createSourceFile(filename, readFileSync(filename, 'utf8'), ts.ScriptTarget.Latest, true);
   const specifiers = [];
   function add(node) {
@@ -87,7 +93,12 @@ function imports(filename) {
     if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) add(node.moduleReference.expression);
     if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) add(node.argument.literal);
     if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-      (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) add(node.arguments[0]);
+      (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
+      const argument = node.arguments[0];
+      if (!argument || !ts.isStringLiteralLike(argument)) {
+        violations.push(`${path.relative(root, filename)} has a non-literal import() or require() argument`);
+      } else add(argument);
+    }
     ts.forEachChild(node, visit);
   }
   visit(source);
@@ -111,30 +122,39 @@ for (const pkg of packages) {
       }
     }
   }
-  const config = path.join(pkg.dir, 'tsconfig.json');
-  const options = existsSync(config) ? configOptions(config) : {};
-  const base = options.baseUrl ?? options.pathsBasePath ?? pkg.dir;
-  for (const targets of Object.values(options.paths ?? {})) {
-    for (const target of targets) {
-      for (const dependency of aliasTargets(target, base)) check(dependency, config);
-    }
-  }
-  for (const filename of files(pkg.dir)) {
-    for (const specifier of imports(filename)) {
-      check(workspaceTarget(specifier, filename), filename);
-      for (const [alias, targets] of Object.entries(options.paths ?? {})) {
-        const star = alias.indexOf('*');
-        const prefix = star === -1 ? alias : alias.slice(0, star);
-        const suffix = star === -1 ? '' : alias.slice(star + 1);
-        if (star === -1 ? specifier !== alias :
-          !specifier.startsWith(prefix) || !specifier.endsWith(suffix) || specifier.length < prefix.length + suffix.length) continue;
-        const capture = star === -1 ? '' : specifier.slice(prefix.length, specifier.length - suffix.length);
-        for (const target of targets) {
-          for (const dependency of aliasTargets(target.replace('*', capture), base)) check(dependency, filename);
-        }
+  const configs = files(pkg.dir, /^tsconfig(?:\..+)?\.json$/).map(config => {
+    const options = configOptions(config);
+    const base = options.baseUrl ?? options.pathsBasePath ?? path.dirname(config);
+    for (const targets of Object.values(options.paths ?? {})) {
+      for (const target of targets) {
+        for (const dependency of aliasTargets(target, base)) check(dependency, config);
       }
-      const resolved = ts.resolveModuleName(specifier, filename, options, ts.sys).resolvedModule?.resolvedFileName;
-      if (resolved) check(packages.find(other => contains(other.dir, resolved)), filename);
+    }
+    return { config, options, base };
+  });
+  for (const filename of files(pkg.dir)) {
+    // Check every applicable config, including nested project configs and inherited aliases.
+    const applicable = configs.filter(({ config }) => contains(path.dirname(config), filename));
+    const specifiers = imports(filename, violations);
+    for (const specifier of specifiers) {
+      check(workspaceTarget(specifier, filename), filename);
+    }
+    for (const { options, base } of applicable.length ? applicable : [{ options: {}, base: pkg.dir }]) {
+      for (const specifier of specifiers) {
+        for (const [alias, targets] of Object.entries(options.paths ?? {})) {
+          const star = alias.indexOf('*');
+          const prefix = star === -1 ? alias : alias.slice(0, star);
+          const suffix = star === -1 ? '' : alias.slice(star + 1);
+          if (star === -1 ? specifier !== alias :
+            !specifier.startsWith(prefix) || !specifier.endsWith(suffix) || specifier.length < prefix.length + suffix.length) continue;
+          const capture = star === -1 ? '' : specifier.slice(prefix.length, specifier.length - suffix.length);
+          for (const target of targets) {
+            for (const dependency of aliasTargets(target.replace('*', capture), base)) check(dependency, filename);
+          }
+        }
+        const resolved = ts.resolveModuleName(specifier, filename, options, ts.sys).resolvedModule?.resolvedFileName;
+        if (resolved) check(packages.find(other => contains(other.dir, resolved)), filename);
+      }
     }
   }
 }

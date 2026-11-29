@@ -1,0 +1,4 @@
+{
+  "source": "import(\"@nmm/\" + \"target\");",
+  "error": "non-literal import() or require() argument"
+}

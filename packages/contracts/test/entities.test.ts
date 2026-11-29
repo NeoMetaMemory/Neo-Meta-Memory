@@ -1,3 +1,5 @@
+import ts from 'typescript';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import type { CredentialExecutor, CredentialsProvider, ProviderMap } from '../src/index.js';
@@ -110,4 +112,14 @@ describe('review regressions', () => {
     expect(sourceRevisionSchema.safeParse({ ...source, revision: 3, predecessor }).success).toBe(false);
     expect(sourceRevisionSchema.safeParse({ ...source, revision: 2, predecessor: { ...predecessor, id: randomUUID() } }).success).toBe(false);
   });
+});
+
+it('rejects mutations of subscriber events and nested fields at compile time', () => {
+  const fixture = fileURLToPath(new URL('./fixtures/event-readonly.ts', import.meta.url));
+  const program = ts.createProgram([fixture], {
+    strict: true, noEmit: true, skipLibCheck: true,
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext,
+  });
+  const diagnostics = ts.getPreEmitDiagnostics(program);
+  expect(diagnostics.map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'))).toEqual([]);
 });

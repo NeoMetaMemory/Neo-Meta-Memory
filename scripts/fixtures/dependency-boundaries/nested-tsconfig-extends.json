@@ -1,0 +1,20 @@
+{
+  "source": "import(\"@hidden/index\");",
+  "configs": {
+    "packages/source/src/tsconfig.json": {
+      "extends": "../../../configs/intermediate.json"
+    },
+    "configs/intermediate.json": {
+      "extends": "./base.json"
+    },
+    "configs/base.json": {
+      "compilerOptions": {
+        "paths": {
+          "@hidden/*": [
+            "../packages/target/src/*"
+          ]
+        }
+      }
+    }
+  }
+}

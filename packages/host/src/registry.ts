@@ -1,14 +1,17 @@
 import semver from 'semver';
 import { manifestSchema, MemoryError, scopeSchema } from '@nmm/contracts';
 import type {
-  Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole, RetrievalMatch,
+  CredentialExecutor, Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole, RetrievalMatch,
   RetrievalQuery, Scope,
 } from '@nmm/contracts';
 
 export const HOST_API_VERSION = '0.1.0';
 
 interface Registration {
+  readonly scope: Scope;
+  readonly scopeKey: string;
   manifest: Manifest;
+  executor?: CredentialExecutor;
   providers: ProviderBindings;
   disabledRoles: Set<ProviderRole>;
 }
@@ -66,14 +69,38 @@ function validRange(range: string): boolean {
   return range.split('||').every(part => part.trim().length > 0) && semver.validRange(range) !== null;
 }
 
+export interface TrustedProvider {
+  packageName: string;
+  approvedCapabilities?: Partial<Record<ProviderRole, readonly string[]>>;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === 'object') {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function bindingContext(entry: Registration, context: OperationContext): OperationContext {
+  if (scopeKey(context.scope) !== entry.scopeKey) throw new MemoryError('INVALID', 'Context scope does not match provider binding');
+  return deepFreeze({ assignment: structuredClone(context.assignment), scope: structuredClone(entry.scope) });
+}
+
 export class ProviderRegistry {
   private readonly scopes = new Map<string, Map<string, Registration>>();
-  private readonly trusted: ReadonlyMap<string, string>;
+  private readonly trusted: ReadonlyMap<string, TrustedProvider>;
   private readonly configurations = new Map<string, ScopeConfiguration>();
   private readonly disableListeners = new Set<(scope: Scope, id: string) => void>();
 
-  constructor(trustedProviders: Readonly<Record<string, string>> = {}, readonly hostApiVersion = HOST_API_VERSION) {
-    this.trusted = new Map(Object.entries(trustedProviders));
+  constructor(
+    trustedProviders: Readonly<Record<string, string | TrustedProvider>> = {},
+    readonly hostApiVersion = HOST_API_VERSION,
+    private readonly reportDisableError: (error: unknown, scope: Scope, id: string) => void =
+      (_error, _scope, id) => console.error('Provider disable listener failed for "' + id + '"'),
+  ) {
+    this.trusted = new Map(Object.entries(trustedProviders).map(([id, trust]) =>
+      [id, typeof trust === 'string' ? { packageName: trust } : structuredClone(trust)]));
     if (!semver.valid(hostApiVersion)) throw new MemoryError('INVALID', 'Invalid host API version');
   }
 
@@ -101,7 +128,7 @@ export class ProviderRegistry {
     if (!semver.satisfies(this.hostApiVersion, manifest.hostApi)) {
       throw new MemoryError('INVALID', 'Provider "' + manifest.id + '" requires host API ' + manifest.hostApi + '; current host API is ' + this.hostApiVersion);
     }
-    if (!manifest.firstParty || !this.trusted.has(manifest.id) || this.trusted.get(manifest.id) !== packageName) {
+    if (!manifest.firstParty || !this.trusted.has(manifest.id) || this.trusted.get(manifest.id)?.packageName !== packageName) {
       throw new MemoryError('INVALID', 'Provider "' + manifest.id + '" must be first-party until M4');
     }
     for (const [id, range] of Object.entries(manifest.dependencies)) {
@@ -121,7 +148,8 @@ export class ProviderRegistry {
         throw new MemoryError('INVALID', 'Undeclared provider role "' + role + '"');
       }
     }
-    const key = scopeKey(scope);
+    const bindingScope = deepFreeze(scopeSchema.parse(scope));
+    const key = scopeKey(bindingScope);
     const registrations = this.scopes.get(key) ?? new Map<string, Registration>();
     if (registrations.has(manifest.id)) throw new MemoryError('CONFLICT', 'Provider "' + manifest.id + '" is already registered in this scope');
     for (const role of ['storage', 'sharingPolicy'] as const) {
@@ -136,7 +164,14 @@ export class ProviderRegistry {
         throw new MemoryError('PROVIDER_UNAVAILABLE', 'Dependency "' + id + '" requires an enabled provider matching ' + range);
       }
     }
-    registrations.set(manifest.id, { manifest, providers: { ...providers }, disabledRoles: new Set() });
+    const credentials = providers.credentials;
+    const useCredential = credentials && Reflect.get(credentials, 'useCredential');
+    const executor = typeof useCredential === 'function'
+      ? Object.freeze({ useCredential: useCredential.bind(credentials) }) as CredentialExecutor : undefined;
+    registrations.set(manifest.id, {
+      scope: bindingScope, scopeKey: key, manifest, providers: { ...providers }, disabledRoles: new Set(),
+      ...(executor ? { executor } : {}),
+    });
     this.scopes.set(key, registrations);
     return manifestSchema.parse(manifest);
   }
@@ -147,22 +182,46 @@ export class ProviderRegistry {
   }
 
   disable(scope: Scope, id: string): void {
-    const validated = scopeSchema.parse(scope);
-    const registrations = this.scopes.get(scopeKey(validated));
-    if (!registrations?.delete(id)) return;
-    this.invalidateDependents(validated, id);
+    const entry = this.scopes.get(scopeKey(scope))?.get(id);
+    if (entry) this.invalidate(entry, true);
   }
 
-  private invalidateDependents(scope: Scope, id: string): void {
-    for (const listener of this.disableListeners) listener(scope, id);
-    const registrations = this.scopes.get(scopeKey(scope));
-    for (const entry of [...(registrations?.values() ?? [])]) {
-      if (Object.hasOwn(entry.manifest.dependencies, id)) this.disable(scope, entry.manifest.id);
+  private invalidate(entry: Registration, remove: boolean): void {
+    const registrations = this.scopes.get(entry.scopeKey);
+    if (!registrations || registrations.get(entry.manifest.id) !== entry) return;
+    const affected: Registration[] = [entry];
+    if (remove) registrations.delete(entry.manifest.id);
+    for (const invalid of affected) {
+      for (const dependent of registrations.values()) {
+        if (Object.hasOwn(dependent.manifest.dependencies, invalid.manifest.id)) {
+          registrations.delete(dependent.manifest.id);
+          affected.push(dependent);
+        }
+      }
+    }
+    // Finish removing the entire dependency chain before invoking outside code.
+    for (const invalid of affected) {
+      for (const listener of [...this.disableListeners]) {
+        try {
+          listener(deepFreeze(structuredClone(invalid.scope)), invalid.manifest.id);
+        } catch (error) {
+          try {
+            this.reportDisableError(error, structuredClone(invalid.scope), invalid.manifest.id);
+          } catch {
+            console.error('Provider disable error reporter failed');
+          }
+        }
+      }
     }
   }
 
-  private enabled(registrations: Map<string, Registration>, entry: Registration): boolean {
-    return entry.disabledRoles.size === 0 && Object.entries(entry.manifest.dependencies).every(([id, range]) => {
+  private current(entry: Registration, role?: ProviderRole): boolean {
+    const registrations = this.scopes.get(entry.scopeKey);
+    return registrations?.get(entry.manifest.id) === entry && this.enabled(registrations, entry, role);
+  }
+
+  private enabled(registrations: Map<string, Registration>, entry: Registration, role?: ProviderRole): boolean {
+    return (role === undefined ? entry.disabledRoles.size === 0 : !entry.disabledRoles.has(role)) && Object.entries(entry.manifest.dependencies).every(([id, range]) => {
       const dependency = registrations.get(id);
       return dependency !== undefined && semver.satisfies(dependency.manifest.version, range)
         && this.enabled(registrations, dependency);
@@ -181,27 +240,54 @@ export class ProviderRegistry {
       .filter(entry => entry.manifest.roles.includes(role) && !entry.disabledRoles.has(role));
   }
 
-  private async available(scope: Scope, entry: Registration, role: ProviderRole): Promise<boolean> {
+  private async available(entry: Registration, role: ProviderRole): Promise<boolean> {
     try {
-      const registrations = this.scopes.get(scopeKey(scope));
-      if (registrations?.get(entry.manifest.id) !== entry || entry.disabledRoles.has(role)) return false;
-      for (const [id, range] of Object.entries(entry.manifest.dependencies)) {
+      const registrations = this.scopes.get(entry.scopeKey);
+      if (!registrations || !this.current(entry, role)) return false;
+      for (const id of Object.keys(entry.manifest.dependencies)) {
         const dependency = registrations.get(id);
-        if (!dependency || !this.enabled(registrations, dependency) || !semver.satisfies(dependency.manifest.version, range)) return false;
+        if (!dependency) return false;
         for (const dependencyRole of dependency.manifest.roles) {
-          if (!await this.available(scope, dependency, dependencyRole)) return false;
+          if (!await this.available(dependency, dependencyRole)) return false;
         }
       }
       const provider = entry.providers[role];
-      return provider !== undefined && (await provider.isAvailable?.(scopeSchema.parse(scope)) ?? true)
-        && registrations.get(entry.manifest.id) === entry;
+      return provider !== undefined && (await provider.isAvailable?.(deepFreeze(structuredClone(entry.scope))) ?? true)
+        && this.current(entry, role);
     } catch {
       return false;
     }
   }
 
+  /** Check live availability of every declared role and its dependencies before delivering an event. */
+  async subscriptionAvailable(scope: Scope, id: string): Promise<boolean> {
+    const entry = this.scopes.get(scopeKey(scope))?.get(id);
+    if (!entry) return false;
+    for (const role of entry.manifest.roles) {
+      if (!await this.available(entry, role)) return false;
+    }
+    return this.current(entry);
+  }
+
   private provides(entry: Registration, role: ProviderRole, capability: string): boolean {
-    return entry.manifest.providedCapabilities?.[role]?.includes(capability) ?? false;
+    return (this.trusted.get(entry.manifest.id)?.approvedCapabilities?.[role]?.includes(capability) ?? false)
+      && (entry.manifest.providedCapabilities?.[role]?.includes(capability) ?? false);
+  }
+
+  private facade<Role extends ProviderRole>(entry: Registration, role: Role): ProviderMap[Role] {
+    const provider = entry.providers[role]!;
+    const facade: Record<string, unknown> = Object.create(null);
+    for (const method of roleMethods[role]) {
+      const implementation = (Reflect.get(provider, method) as (...args: unknown[]) => unknown).bind(provider);
+      facade[method] = (context: OperationContext, ...args: unknown[]) => {
+        if (!this.current(entry, role)) throw unavailable(role, entry.manifest.id);
+        return implementation(bindingContext(entry, context), ...args);
+      };
+    }
+    if (provider.isAvailable) {
+      facade.isAvailable = (scope: Scope) => scopeKey(scope) === entry.scopeKey && this.available(entry, role);
+    }
+    return Object.freeze(facade) as unknown as ProviderMap[Role];
   }
 
   private async checkRequired(scope: Scope, role: ProviderRole): Promise<void> {
@@ -209,14 +295,14 @@ export class ProviderRegistry {
     const capabilities = this.requiredCapabilities(scope, role);
     if (capabilities.length === 0) {
       for (const entry of entries) {
-        if (await this.available(scope, entry, role)) return;
+        if (await this.available(entry, role)) return;
       }
       throw unavailable(role);
     }
     for (const capability of capabilities) {
       let found = false;
       for (const entry of entries) {
-        if (this.provides(entry, role, capability) && await this.available(scope, entry, role)) {
+        if (this.provides(entry, role, capability) && await this.available(entry, role)) {
           found = true;
           break;
         }
@@ -248,8 +334,8 @@ export class ProviderRegistry {
     if (entries.length === 0) throw unavailable(role, id);
     if (entries.length !== 1) throw new MemoryError('CONFLICT', 'Multiple ' + role + ' providers; select a provider ID');
     const entry = entries[0]!;
-    if (!await this.available(scope, entry, role)) throw unavailable(role, entry.manifest.id);
-    const provider = entry.providers[role] as ProviderMap[Role];
+    if (!await this.available(entry, role)) throw unavailable(role, entry.manifest.id);
+    const provider = this.facade(entry, role);
     try {
       return await execute(provider);
     } catch (error) {
@@ -258,37 +344,64 @@ export class ProviderRegistry {
     }
   }
 
+  /** Host-only executor entry point. The agent role facade never exposes this binding. */
+  async runCredentialExecutor<T>(
+    scope: Scope, execute: (executor: CredentialExecutor) => Promise<T>, id?: string,
+  ): Promise<T> {
+    const entries = this.entries(scope, 'credentials').filter(entry => entry.executor && (id === undefined || entry.manifest.id === id));
+    if (entries.length !== 1) {
+      if (entries.length > 1) throw new MemoryError('CONFLICT', 'Multiple credential executors; select a provider ID');
+      throw unavailable('credentials', id);
+    }
+    const entry = entries[0]!;
+    if (!await this.available(entry, 'credentials')) throw unavailable('credentials', entry.manifest.id);
+    return execute(Object.freeze({
+      useCredential: (...args: Parameters<CredentialExecutor['useCredential']>) => {
+        if (!this.current(entry, 'credentials')) throw unavailable('credentials', entry.manifest.id);
+        return entry.executor!.useCredential(...args);
+      },
+    }));
+  }
+
   /** Merge matches from the host-required capabilities and optional retrieval providers. */
   async retrieve(context: OperationContext, query: RetrievalQuery): Promise<RetrievalMatch[]> {
-    const scope = scopeSchema.parse(context.scope);
+    const scope = deepFreeze(scopeSchema.parse(context.scope));
+    const request = deepFreeze({ assignment: structuredClone(context.assignment), scope });
     await this.checkRequired(scope, 'retrieval');
-    const matches: RetrievalMatch[] = [];
+    const contributions = new Map<Registration, RetrievalMatch[]>();
     const capabilities = this.requiredCapabilities(scope, 'retrieval');
-    const fulfilled = new Set<string>();
     const failures = new Map<string, MemoryError>();
     const retrievers = this.entries(scope, 'retrieval');
     const required = (entry: Registration) => capabilities.filter(cap => this.provides(entry, 'retrieval', cap));
     const run = async (entry: Registration) => {
       const provided = required(entry);
       try {
-        if (!await this.available(scope, entry, 'retrieval')) throw unavailable('retrieval', entry.manifest.id);
-        matches.push(...await entry.providers.retrieval!.retrieve({ ...context, scope }, query));
-        for (const capability of provided) fulfilled.add(capability);
+        if (!await this.available(entry, 'retrieval')) throw unavailable('retrieval', entry.manifest.id);
+        const matches = [...await entry.providers.retrieval!.retrieve(bindingContext(entry, request), query)];
+        if (!this.current(entry, 'retrieval')) throw unavailable('retrieval', entry.manifest.id);
+        contributions.set(entry, matches);
       } catch (error) {
         for (const capability of provided) {
           failures.set(capability, error instanceof MemoryError ? error : unavailable('retrieval', entry.manifest.id));
         }
-        if (provided.length === 0) {
+        if (provided.length === 0 && this.current(entry, 'retrieval')) {
           entry.disabledRoles.add('retrieval');
-          this.invalidateDependents(scope, entry.manifest.id);
+          this.invalidate(entry, false);
         }
       }
     };
+    const checkedMatches = () => {
+      const enabled = [...contributions].filter(([entry]) => this.current(entry, 'retrieval'));
+      for (const capability of capabilities) {
+        if (!enabled.some(([entry]) => this.provides(entry, 'retrieval', capability))) {
+          throw failures.get(capability) ?? unavailable('retrieval', capability);
+        }
+      }
+      return enabled.flatMap(([, matches]) => matches);
+    };
     for (const entry of retrievers.filter(entry => required(entry).length > 0)) await run(entry);
-    for (const capability of capabilities) {
-      if (!fulfilled.has(capability)) throw failures.get(capability) ?? unavailable('retrieval', capability);
-    }
+    checkedMatches();
     for (const entry of retrievers.filter(entry => required(entry).length === 0)) await run(entry);
-    return matches;
+    return checkedMatches();
   }
 }
