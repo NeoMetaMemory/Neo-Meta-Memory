@@ -1,0 +1,4 @@
+{
+  "source": "const name = \"@nmm/target\"; import(name);",
+  "error": "non-literal import() or require() argument"
+}

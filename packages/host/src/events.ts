@@ -78,7 +78,7 @@ export class EventDispatcher {
     const next = previous.catch(() => undefined).then(async () => {
       if (this.subscribers.get(key) !== subscription || !this.registry.subscriptionManifest(event.scope, providerId)) return;
       if (await this.checkpoint.hasProcessed(identity, event.id, event.scope)) return;
-      if (this.subscribers.get(key) !== subscription || !this.registry.subscriptionManifest(event.scope, providerId)) return;
+      if (!await this.registry.subscriptionAvailable(event.scope, providerId) || this.subscribers.get(key) !== subscription) return;
       await subscriber.handle(deepFreeze(structuredClone(event)));
       await this.checkpoint.markProcessed(identity, event.id, event.scope);
     });

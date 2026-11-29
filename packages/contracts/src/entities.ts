@@ -207,7 +207,8 @@ export const eventSchema = z.object({
   version: z.number().int().positive(),
   recordRef: recordRefSchema,
 }).strict();
-export type Event = z.infer<typeof eventSchema>;
+type DeepReadonly<T> = T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;
+export type Event = DeepReadonly<z.infer<typeof eventSchema>>;
 
 export const auditEventSchema = z.object({
   id: idSchema,

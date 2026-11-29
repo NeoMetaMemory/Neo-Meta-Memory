@@ -1,0 +1,3 @@
+{
+  "source": "import(\"__TARGET_PATH__\");"
+}
