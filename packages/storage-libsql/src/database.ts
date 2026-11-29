@@ -1,0 +1,168 @@
+import { createClient } from '@libsql/client';
+import type { Client, InValue, Row } from '@libsql/client';
+import { createHash, createHmac } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { MemoryError } from '@nmm/contracts';
+
+export const tables = ['source_heads', 'source_revisions', 'claims', 'decisions', 'conditions',
+  'reviews', 'review_entries', 'work_log', 'outbox_events', 'consumer_checkpoints', 'capture_idempotency'] as const;
+export type Table = typeof tables[number] | 'audit_events';
+const schemaVersion = 1;
+
+export function canonical(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
+  if (value !== null && typeof value === 'object') {
+    return '{' + Object.entries(value).filter(([, item]) => item !== undefined)
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+      .map(([key, item]) => JSON.stringify(key) + ':' + canonical(item)).join(',') + '}';
+  }
+  return JSON.stringify(value);
+}
+export const sha256 = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
+
+function tableSql(table: Table): string {
+  return 'CREATE TABLE ' + table + ' (scope TEXT NOT NULL, id TEXT NOT NULL, rev INTEGER NOT NULL, body TEXT NOT NULL, content_hash TEXT NOT NULL, PRIMARY KEY(scope,id,rev))';
+}
+
+function unavailable(): MemoryError {
+  return new MemoryError('PROVIDER_UNAVAILABLE', 'Encrypted database operation failed or integrity check failed');
+}
+function busy(error: unknown): boolean {
+  const code = (error as { code?: string })?.code;
+  return code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED';
+}
+async function retry<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await operation(); }
+    catch (error) {
+      if (!busy(error) || attempt >= 10) throw error;
+      await delay(10 + attempt * 15);
+    }
+  }
+}
+
+export class Database {
+  private queue: Promise<unknown> = Promise.resolve();
+  private closed = false;
+  private constructor(private readonly client: Client, private readonly key: Buffer, readonly audit: boolean) {}
+
+  static async open(path: string, key: Buffer, audit = false, initialize = true): Promise<Database> {
+    if (key.length !== 32) throw unavailable();
+    let client: Client | undefined;
+    try {
+      client = createClient({ url: pathToFileURL(path).href, encryptionKey: key.toString('hex') });
+      const db = new Database(client, Buffer.from(key), audit);
+      await client.execute('PRAGMA busy_timeout = 50');
+      await retry(() => client!.execute('SELECT count(*) FROM sqlite_master'));
+      if (initialize) {
+        await retry(() => client!.execute('PRAGMA journal_mode = WAL'));
+        await client.execute('PRAGMA synchronous = FULL');
+        await client.execute('PRAGMA secure_delete = ON');
+        await db.transaction(async () => {
+          const version = Number((await db.sql('PRAGMA user_version'))[0]?.user_version);
+          if (version === 0) {
+            for (const table of audit ? ['audit_events'] as const : tables) await db.sql(tableSql(table));
+            if (!audit) {
+              // Conditions are immutable per decision revision; review keys are stable by condition content.
+              await db.sql("CREATE UNIQUE INDEX one_open_review ON reviews(scope,json_extract(body,'$.decisionId'),json_extract(body,'$.conditionKey')) WHERE json_extract(body,'$.review.state') IN ('open','acknowledged')");
+              await db.sql("CREATE INDEX claim_lookup ON claims(scope,json_extract(body,'$.metric'),json_extract(body,'$.subject'),json_extract(body,'$.validPeriod.start'),json_extract(body,'$.validPeriod.end'))");
+            }
+            await db.sql('PRAGMA user_version = ' + schemaVersion);
+          } else if (version !== schemaVersion) throw unavailable();
+        });
+      } else if (Number((await db.sql('PRAGMA user_version'))[0]?.user_version) !== schemaVersion) {
+        throw unavailable();
+      }
+      return db;
+    } catch {
+      client?.close();
+      throw unavailable();
+    }
+  }
+
+  async sql(sql: string, args: InValue[] = []): Promise<Row[]> {
+    return (await this.client.execute({ sql, args })).rows;
+  }
+
+  /** Serialize reads and writes on this connection. Other connections retry a busy BEGIN. */
+  async run<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(async () => {
+      if (this.closed) throw unavailable();
+      try { return await operation(); }
+      catch (error) {
+        if (error instanceof MemoryError) throw error;
+        if ((error as { code?: string })?.code?.startsWith('SQLITE_CONSTRAINT')) throw new MemoryError('CONFLICT');
+        throw unavailable();
+      }
+    });
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+
+  async transaction<T>(operation: () => Promise<T>): Promise<T> {
+    return this.run(async () => {
+      await retry(() => this.sql('BEGIN IMMEDIATE'));
+      try {
+        const result = await operation();
+        await retry(() => this.sql('COMMIT'));
+        return result;
+      } catch (error) {
+        await this.sql('ROLLBACK');
+        throw error;
+      }
+    });
+  }
+
+  private mac(table: Table, scope: string, id: string, rev: number, body: string): string {
+    return createHmac('sha256', this.key).update(canonical([table, scope, id, rev, body])).digest('hex');
+  }
+
+  decode<T>(table: Table, row: Row): T {
+    const { scope, id, rev, body, content_hash } = row;
+    if (typeof scope !== 'string' || typeof id !== 'string' || typeof body !== 'string'
+      || this.mac(table, scope, id, Number(rev), body) !== content_hash) throw unavailable();
+    return JSON.parse(body) as T;
+  }
+
+  async get<T>(table: Table, scope: string, id: string, rev: number): Promise<T | undefined> {
+    const [row] = await this.sql('SELECT * FROM ' + table + ' WHERE scope=? AND id=? AND rev=?', [scope,id,rev]);
+    return row ? this.decode<T>(table,row) : undefined;
+  }
+
+  async list<T>(table: Table, scope: string, id?: string): Promise<T[]> {
+    const rows = await this.sql('SELECT * FROM ' + table + ' WHERE scope=?' + (id === undefined ? '' : ' AND id=?') + ' ORDER BY rowid',
+      id === undefined ? [scope] : [scope,id]);
+    return rows.map(row => this.decode<T>(table,row));
+  }
+
+  async put(table: Table, scope: string, id: string, rev: number, value: unknown, replace = false): Promise<void> {
+    // Preserve the original JSON property order so source payload hashes remain reproducible.
+    const body = JSON.stringify(value);
+    const args = [scope,id,rev,body,this.mac(table,scope,id,rev,body)];
+    if (replace) {
+      // Verify old content before replacing it.
+      if (await this.get(table,scope,id,rev) === undefined) throw new MemoryError('NOT_FOUND');
+      await this.sql('UPDATE ' + table + ' SET body=?,content_hash=? WHERE scope=? AND id=? AND rev=?',
+        [body,args[4]!,scope,id,rev]);
+    } else await this.sql('INSERT INTO ' + table + '(scope,id,rev,body,content_hash) VALUES(?,?,?,?,?)',args);
+  }
+
+  async digest(): Promise<string> {
+    const contents: unknown[] = [];
+    for (const table of this.audit ? ['audit_events'] as const : tables) {
+      const rows = await this.sql('SELECT * FROM ' + table + ' ORDER BY scope,id,rev');
+      for (const row of rows) this.decode(table,row);
+      contents.push([table, rows.map(row => [row.scope,row.id,row.rev,row.content_hash])]);
+    }
+    return createHmac('sha256', this.key).update(canonical(contents)).digest('hex');
+  }
+
+  async close(): Promise<void> {
+    await this.queue;
+    if (this.closed) return;
+    this.closed = true;
+    try { this.client.close(); } finally { this.key.fill(0); }
+  }
+}
+
