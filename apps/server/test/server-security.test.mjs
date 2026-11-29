@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -183,4 +183,22 @@ test('launcher-owned child releases database handles before it exits', () => {
   } finally {
     if (existsSync(dir)) cleanupDir(dir);
   }
+});
+
+test('MCP client documentation passes only assignment file paths and describes current outputs', () => {
+  for (const path of ['../README.md', '../../../docs/research/mcp-and-budgets.md']) {
+    const doc = readFileSync(new URL(path, import.meta.url), 'utf8');
+    assert.doesNotMatch(doc, /NMM_ASSIGNMENT_TOKEN|renderedContext/);
+    const clientConfigs = [...doc.matchAll(/```(?:json|toml|powershell)\r?\n([\s\S]*?)```/g)]
+      .map(match => match[1]).filter(block => /mcpServers|mcp_servers\.neo-memory/.test(block));
+    assert.equal(clientConfigs.length, 3, path);
+    for (const config of clientConfigs) {
+      assert.match(config, /\bNMM_ASSIGNMENT_FILE\b/, path);
+      assert.doesNotMatch(config, /\bNMM_ASSIGNMENT\b|bearer_token_env_var|<issued-token>|<assignment-token>/, path);
+      assert.match(config, /apps\/server\/nmm-server\.cjs/, path);
+    }
+  }
+  const research = readFileSync(new URL('../../../docs/research/mcp-and-budgets.md', import.meta.url), 'utf8');
+  assert.match(research, /cards: \{ evidenceRefs, overviewRef\? \}\[\], omittedRefs, credentials/);
+  assert.match(research, /decisions, stalePremises, openQuestions, openWork, workLog, pendingUpdate/);
 });

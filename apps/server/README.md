@@ -25,15 +25,16 @@ pnpm.cmd nmm issuer init
 # Register the local issuer for a company UUID
 pnpm.cmd nmm issuer register --company 00000000-0000-4000-8000-000000000001
 
-# Issue an assignment token (treat the output token as a secret)
-$env:NMM_ASSIGNMENT = (pnpm.cmd nmm assignment issue `
+# Issue an assignment directly into a private token file
+$env:NMM_ASSIGNMENT_FILE = Join-Path $env:NMM_DATA_DIR 'assignment.token'
+node apps/cli/nmm.cjs assignment issue `
   --company 00000000-0000-4000-8000-000000000001 `
   --team 00000000-0000-4000-8000-000000000003 `
   --project 00000000-0000-4000-8000-000000000005 `
   --role ingestion `
   --ops read,capture,correct,record_work,decide,review `
   --budget 4000 `
-  --ttl 1h)
+  --ttl 1h | Set-Content -LiteralPath $env:NMM_ASSIGNMENT_FILE -Encoding ascii
 ```
 
 Optional per-company system-of-record configuration lives at `<NMM_DATA_DIR>/companies.json`:
@@ -72,16 +73,16 @@ Commands:
 
 ```powershell
 # MCP stdio server only (preferred for MCP clients)
-node --experimental-wasm-modules apps/server/dist/cli.js mcp --data-dir $env:NMM_DATA_DIR
+node apps/server/nmm-server.cjs mcp --data-dir $env:NMM_DATA_DIR
 
 # Loopback HTTP JSON API only (127.0.0.1:4310)
-node --experimental-wasm-modules apps/server/dist/cli.js http --data-dir $env:NMM_DATA_DIR --port 4310
+node apps/server/nmm-server.cjs http --data-dir $env:NMM_DATA_DIR --port 4310
 
 # Both MCP stdio and loopback HTTP on the same host instance
-node --experimental-wasm-modules apps/server/dist/cli.js start --data-dir $env:NMM_DATA_DIR --port 4310
+node apps/server/nmm-server.cjs start --data-dir $env:NMM_DATA_DIR --port 4310
 ```
 
-You can also invoke the package bin wrapper `node apps/server/nmm-server.cjs ...`.
+The package bin wrapper launches the dedicated server process with its required Node flags.
 
 ## 3. Claude Code MCP Configuration
 
@@ -94,8 +95,7 @@ Create an MCP config JSON file (e.g. `claude-mcp.json`):
       "type": "stdio",
       "command": "node",
       "args": [
-        "--experimental-wasm-modules",
-        "apps/server/dist/cli.js",
+        "apps/server/nmm-server.cjs",
         "mcp"
       ],
       "env": {
@@ -120,18 +120,19 @@ Add to `~/.codex/config.toml` (or pass inline with `-c`):
 ```toml
 [mcp_servers.neo-memory]
 command = "node"
-args = ["--experimental-wasm-modules", "apps/server/dist/cli.js", "mcp"]
-env = { NMM_DATA_DIR = "C:/Users/YourUser/.nmm", NMM_ASSIGNMENT = "<assignment-token>" }
+args = ["apps/server/nmm-server.cjs", "mcp"]
+env = { NMM_DATA_DIR = "C:/Users/YourUser/.nmm", NMM_ASSIGNMENT_FILE = "C:/Users/YourUser/.nmm/assignment.token" }
 ```
+
+Keep the assignment file private. Never put the token itself in command arguments, including Codex `-c` overrides; pass only its file path.
 
 Or run `codex.cmd exec` with inline overrides:
 
 ```powershell
 codex.cmd exec `
   -c 'mcp_servers.neo-memory.command="node"' `
-  -c 'mcp_servers.neo-memory.args=["--experimental-wasm-modules","apps/server/dist/cli.js","mcp"]' `
-  -c "mcp_servers.neo-memory.env.NMM_DATA_DIR=`"$env:NMM_DATA_DIR`"" `
-  -c "mcp_servers.neo-memory.env.NMM_ASSIGNMENT=`"$env:NMM_ASSIGNMENT`"" `
+  -c 'mcp_servers.neo-memory.args=["apps/server/nmm-server.cjs","mcp"]' `
+  -c 'mcp_servers.neo-memory.env_vars=["NMM_DATA_DIR","NMM_ASSIGNMENT_FILE"]' `
   "Capture or cite the campaign report using memory tools."
 ```
 
