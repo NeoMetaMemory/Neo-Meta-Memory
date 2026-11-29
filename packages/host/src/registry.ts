@@ -1,9 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import semver from 'semver';
-import { assignmentSchema, captureInputSchema, availabilityResultSchema, credentialExecutorResultSchema, manifestSchema, MemoryError, providerResultSchemas, scopeSchema, sourceRevisionSchema } from '@nmm/contracts';
+import {
+  asOfSchema, assignmentSchema, availabilityResultSchema, captureInputSchema, credentialExecutorResultSchema,
+  decisionInputSchema, evidenceRefSchema, idSchema, manifestSchema, MemoryError, providerResultSchemas,
+  retrievalQuerySchema, reviewActionSchema, reviewFilterSchema, scopeSchema, sourceRevisionSchema, workInputSchema,
+} from '@nmm/contracts';
 import type {
-  ActiveClaim, Assignment, CaptureInput, CaptureResult, CredentialExecutor, Event, Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole, RetrievalMatch,
-  RetrievalQuery, Scope, SourceRevision,
+  ActiveClaim, AsOf, Assignment, CaptureInput, CaptureResult, CredentialExecutor, Decision, DecisionInput, Event,
+  EvidenceRef, HandoffResult, Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole,
+  RecallResult, RetrievalMatch, RetrievalQuery, Review, ReviewAction, ReviewFilter, Scope, SourceRevision, WorkInput, WorkLogEntry,
 } from '@nmm/contracts';
 
 export const HOST_API_VERSION = '0.2.0';
@@ -80,6 +85,24 @@ function snapshot<T>(value: T): T {
 function bindingContext(entry: Registration, context: OperationContext): OperationContext {
   if (scopeKey(context.scope) !== entry.scopeKey) throw new MemoryError('INVALID', 'Context scope does not match provider binding');
   return deepFreeze({ assignment: structuredClone(context.assignment), scope: structuredClone(entry.scope) });
+}
+
+function authorizeContext(
+  context: OperationContext,
+  operation: Assignment['operations'][number],
+  allowReadScopes = false,
+): { grant: Assignment; scope: Scope; requestContext: OperationContext } {
+  const assignment = assignmentSchema.safeParse(context.assignment);
+  const selected = scopeSchema.safeParse(context.scope);
+  if (!assignment.success || !selected.success) throw new MemoryError('NOT_FOUND');
+  const grant = assignment.data;
+  const project: Scope = { level: 'project', companyId: grant.companyId, teamId: grant.teamId, projectId: grant.projectId };
+  const target = selected.data;
+  const allowedScopes = allowReadScopes ? [project, ...(grant.readScopes ?? [])] : [project];
+  if (!grant.operations.includes(operation) || !allowedScopes.some(allowed => scopeKey(allowed) === scopeKey(target))) {
+    throw new MemoryError('NOT_FOUND');
+  }
+  return { grant, scope: target, requestContext: snapshot({ assignment: grant, scope: target }) };
 }
 
 /** Private host composition settings; never sourced from a capture request. */
@@ -517,5 +540,88 @@ export class ProviderRegistry {
     checkedMatches();
     for (const entry of retrievers.filter(entry => required(entry).length === 0)) await run(entry);
     return checkedMatches();
+  }
+
+  async cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision> {
+    const { scope, requestContext } = authorizeContext(context, 'read', true);
+    const ref = evidenceRefSchema.safeParse(evidenceRef);
+    if (!ref.success) throw new MemoryError('INVALID', 'Invalid evidence reference');
+    const parsedAsOf = asOf === undefined ? undefined : asOfSchema.safeParse(asOf);
+    if (parsedAsOf && !parsedAsOf.success) throw new MemoryError('INVALID', 'Invalid asOf filter');
+    const cleanAsOf: AsOf | undefined = parsedAsOf?.success
+      ? {
+          ...(parsedAsOf.data.validPeriod !== undefined ? { validPeriod: parsedAsOf.data.validPeriod } : {}),
+          ...(parsedAsOf.data.recordedAt !== undefined ? { recordedAt: parsedAsOf.data.recordedAt } : {}),
+        }
+      : undefined;
+    return this.runOperation(scope, 'cite', () =>
+      this.runRequired(scope, 'storage', storage => storage.cite(requestContext, snapshot(ref.data), cleanAsOf)));
+  }
+
+  async recall(context: OperationContext, query: RetrievalQuery): Promise<RecallResult> {
+    const { grant, scope, requestContext } = authorizeContext(context, 'read', true);
+    const parsed = retrievalQuerySchema.safeParse(query);
+    if (!parsed.success) throw new MemoryError('INVALID', 'Invalid recall query');
+    const tokenBudget = Math.min(parsed.data.tokenBudget, grant.tokenBudget);
+    return this.runOperation(scope, 'recall', async () => {
+      const matches = await this.retrieve(requestContext, { task: parsed.data.task, tokenBudget });
+      return this.runRequired(scope, 'wiki', wiki => wiki.recall(requestContext, matches, tokenBudget));
+    });
+  }
+
+  async recordWork(context: OperationContext, projectId: string, entry: WorkInput): Promise<WorkLogEntry> {
+    const { grant, scope, requestContext } = authorizeContext(context, 'record_work', false);
+    const parsedProject = idSchema.safeParse(projectId);
+    const parsedEntry = workInputSchema.safeParse(entry);
+    if (!parsedProject.success || !parsedEntry.success) throw new MemoryError('INVALID', 'Invalid work log entry');
+    if (parsedProject.data !== grant.projectId) throw new MemoryError('NOT_FOUND');
+    return this.runOperation(scope, 'recordWork', () =>
+      this.runRequired(scope, 'handoff', handoff => handoff.recordWork(requestContext, parsedProject.data, snapshot(parsedEntry.data))));
+  }
+
+  async handoff(context: OperationContext, projectId: string): Promise<HandoffResult> {
+    const { scope, requestContext } = authorizeContext(context, 'read', true);
+    const parsedProject = idSchema.safeParse(projectId);
+    if (!parsedProject.success) throw new MemoryError('INVALID', 'Invalid project identifier');
+    if (scope.level === 'project' && parsedProject.data !== scope.projectId) throw new MemoryError('NOT_FOUND');
+    return this.runOperation(scope, 'handoff', () =>
+      this.runRequired(scope, 'handoff', handoff => handoff.handoff(requestContext, parsedProject.data)));
+  }
+
+  async recordDecision(context: OperationContext, decision: DecisionInput): Promise<Decision> {
+    const { scope, requestContext } = authorizeContext(context, 'decide', false);
+    const parsed = decisionInputSchema.safeParse(decision);
+    if (!parsed.success) throw new MemoryError('INVALID', 'Invalid decision input');
+    const cleanDecision: DecisionInput = {
+      owner: parsed.data.owner,
+      evidenceRefs: parsed.data.evidenceRefs,
+      alternatives: parsed.data.alternatives,
+      action: parsed.data.action,
+      ...(parsed.data.condition !== undefined ? { condition: parsed.data.condition } : {}),
+    };
+    return this.runOperation(scope, 'recordDecision', () =>
+      this.runRequired(scope, 'decisionReview', dr => dr.recordDecision(requestContext, snapshot(cleanDecision))));
+  }
+
+  async listReviews(context: OperationContext, filter: ReviewFilter = {}): Promise<Review[]> {
+    const { scope, requestContext } = authorizeContext(context, 'read', true);
+    const parsed = reviewFilterSchema.safeParse(filter);
+    if (!parsed.success) throw new MemoryError('INVALID', 'Invalid review filter');
+    const cleanFilter: ReviewFilter = {
+      ...(parsed.data.state !== undefined ? { state: parsed.data.state } : {}),
+      ...(parsed.data.owner !== undefined ? { owner: parsed.data.owner } : {}),
+      ...(parsed.data.escalationLevel !== undefined ? { escalationLevel: parsed.data.escalationLevel } : {}),
+    };
+    return this.runOperation(scope, 'listReviews', () =>
+      this.runRequired(scope, 'decisionReview', dr => dr.listReviews(requestContext, snapshot(cleanFilter))));
+  }
+
+  async updateReview(context: OperationContext, reviewId: string, action: ReviewAction): Promise<Review> {
+    const { scope, requestContext } = authorizeContext(context, 'review', false);
+    const parsedId = idSchema.safeParse(reviewId);
+    const parsedAction = reviewActionSchema.safeParse(action);
+    if (!parsedId.success || !parsedAction.success) throw new MemoryError('INVALID', 'Invalid review update');
+    return this.runOperation(scope, 'updateReview', () =>
+      this.runRequired(scope, 'decisionReview', dr => dr.updateReview(requestContext, parsedId.data, snapshot(parsedAction.data))));
   }
 }

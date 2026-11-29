@@ -168,6 +168,22 @@ export function narrow(value: string, options: NarrowOptions): string {
   } finally { token.free(); }
 }
 
+/** Untrusted hint for selecting a default project scope before AssignmentVerifier.verify checks the token. */
+export function readTokenScopeHint(value: string): Scope | undefined {
+  let token: Biscuit | undefined;
+  try {
+    const e = envelope(value);
+    token = open(e, e.key);
+    const chain = lineage(token, e);
+    const a = chain[chain.length - 1]!;
+    return { level: 'project', companyId: a.companyId, teamId: a.teamId, projectId: a.projectId };
+  } catch {
+    return undefined;
+  } finally {
+    token?.free();
+  }
+}
+
 export type AuditReason = 'allowed' | 'invalid_request' | 'clock_rollback' | 'clock_unavailable' |
   'invalid_token' | 'issuer_unregistered' | 'issuer_revoked' | 'issuer_key_mismatch' |
   'issuer_company_denied' | 'revoked' | 'expired' | 'scope_or_operation_denied' | 'storage_unavailable';
