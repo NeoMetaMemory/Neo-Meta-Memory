@@ -795,4 +795,92 @@ describe('encrypted libSQL storage', () => {
     }
   });
 
+  it('persists supersession triggers in replay history and blocks replay from touching a later open review', async () => {
+    const rev9 = await capture(9);
+    const rev12 = record(ctx, 12, rev9.source);
+    await store.correct(ctx, 1, rev12.source, rev12.event, [rev12.claim]);
+    const rev8 = record(ctx, 8, rev12.source);
+    await store.correct(ctx, 2, rev8.source, rev8.event, [rev8.claim]);
+
+    const condition: Condition = {
+      metric: 'inquiries', subject: 'campaign', operator: '>=', value: 10, units: 'count',
+      period, aggregation: 'latest',
+    };
+    const decision: Decision = {
+      id: randomUUID(), revision: 1, scope: ctx.scope, recordedAt: now,
+      owner: 'owner', status: 'approved', action: 'repeat', alternatives: ['pause'],
+      evidenceRefs: [{ id: rev9.claim.id, revision: 1 }],
+      condition,
+    };
+    await store.recordDecision(ctx, decision);
+
+    // 9 opens Review 1
+    const r1 = await store.createReview(ctx, {
+      id: randomUUID(), scope: ctx.scope, decisionId: decision.id, condition, state: 'open',
+      entries: [{ triggeringRevision: rev9.event.recordRef, reason: 'violated (9)', recordedAt: now }],
+      owner: 'owner', escalationLevel: 0, deadline: now,
+    });
+
+    // 12 supersedes Review 1 in the same transaction as recording its dedup identity
+    const r1Superseded = await store.updateReview(ctx, {
+      ...r1,
+      state: 'superseded',
+      supersededBy: rev12.event.recordRef,
+      supersededReason: 'Premise returned within condition',
+    }, 'open');
+    expect(r1Superseded.entries).toEqual(r1.entries);
+
+    // 8 opens Review 2
+    const r2 = await store.createReview(ctx, {
+      id: randomUUID(), scope: ctx.scope, decisionId: decision.id, condition, state: 'open',
+      entries: [{ triggeringRevision: rev8.event.recordRef, reason: 'violated (8)', recordedAt: now }],
+      owner: 'owner', escalationLevel: 0, deadline: now,
+    });
+
+    // Authoritative replay history includes 9, 12 (supersession trigger), and 8
+    const history = await store.readReplayHistory(ctx, decision.id, condition);
+    expect(history).toEqual(expect.arrayContaining([rev9.event.recordRef, rev12.event.recordRef, rev8.event.recordRef]));
+    expect(history).toHaveLength(3);
+
+    // DB unique index prevents reusing 12 to supersede Review 2 or append to Review 2
+    await expect(store.updateReview(ctx, {
+      ...r2,
+      entries: [...r2.entries, { triggeringRevision: rev12.event.recordRef, reason: 'replayed', recordedAt: now }],
+    }, 'open')).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(store.updateReview(ctx, {
+      ...r2,
+      state: 'superseded',
+      supersededBy: rev12.event.recordRef,
+      supersededReason: 'Premise returned within condition',
+    }, 'open')).rejects.toMatchObject({ code: 'CONFLICT' });
+
+    // Replaying 9, 12, and 8 twice each in shuffled order through createReview leaves final reviews identical
+    const shuffledReplays = [
+      rev12.event.recordRef,
+      rev8.event.recordRef,
+      rev9.event.recordRef,
+      rev12.event.recordRef,
+      rev9.event.recordRef,
+      rev8.event.recordRef,
+    ];
+    for (const ref of shuffledReplays) {
+      const replayResult = await store.createReview(ctx, {
+        id: randomUUID(),
+        scope: ctx.scope,
+        decisionId: decision.id,
+        condition,
+        state: 'open',
+        entries: [{ triggeringRevision: ref, reason: 'replayed trigger', recordedAt: now }],
+        owner: 'owner',
+        escalationLevel: 0,
+        deadline: now,
+      });
+      expect(replayResult).toEqual(r2);
+    }
+
+    const finalReviews = await store.listReviews(ctx);
+    expect(finalReviews).toEqual([r1Superseded, r2]);
+    expect(await store.listReviews(ctx, { state: 'open' })).toEqual([r2]);
+  });
+
 });

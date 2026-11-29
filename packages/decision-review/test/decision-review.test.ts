@@ -953,4 +953,42 @@ describe('independent re-check regressions', () => {
     expect(replay.action).toBe('no-op');
     expect(replay.review?.id).toBe(review.id);
   });
+
+  it('counts supersession triggers in replay history so replaying 9, 12, 8 twice in shuffled order leaves review 8 open', () => {
+    const decision = makeDecision(baseCondition);
+    const sourceId = '00000000-0000-4000-8000-000000000101';
+    const claimId = randomUUID();
+    const r9 = makeClaim({ id: claimId, revision: 1, value: 9, recordedAt: '2026-05-03T09:00:00Z', evidence: { id: sourceId, revision: 1, locator: '$.value' } });
+    const r12 = makeClaim({ id: claimId, revision: 2, value: 12, recordedAt: '2026-05-04T09:00:00Z', supersedes: { id: claimId, revision: 1 }, evidence: { id: sourceId, revision: 2, locator: '$.value' } });
+    const r8 = makeClaim({ id: claimId, revision: 3, value: 8, recordedAt: '2026-05-05T09:00:00Z', supersedes: { id: claimId, revision: 2 }, evidence: { id: sourceId, revision: 3, locator: '$.value' } });
+
+    const trig9 = { triggeringRevision: r9.evidence, recordedAt: r9.recordedAt, trustStatus: 'confirmed' as const, evaluation: evaluateCondition(baseCondition, [r9]) };
+    const trig12 = { triggeringRevision: r12.evidence, recordedAt: r12.recordedAt, trustStatus: 'confirmed' as const, evaluation: evaluateCondition(baseCondition, [r9, r12]) };
+    const trig8 = { triggeringRevision: r8.evidence, recordedAt: r8.recordedAt, trustStatus: 'confirmed' as const, evaluation: evaluateCondition(baseCondition, [r9, r12, r8]) };
+
+    const history: RecordRef[] = [];
+    const created1 = reduceReviewLifecycle(decision, null, trig9, history);
+    expect(created1.action).toBe('create');
+    history.push(r9.evidence);
+
+    const superseded1 = reduceReviewLifecycle(decision, created1.review, trig12, history);
+    expect(superseded1.action).toBe('supersede');
+    expect(superseded1.review?.supersededBy).toEqual({ id: r12.evidence.id, revision: r12.evidence.revision });
+    history.push(r12.evidence);
+
+    const created2 = reduceReviewLifecycle(decision, null, trig8, history);
+    expect(created2.action).toBe('create');
+    history.push(r8.evidence);
+
+    let active = created2.review!;
+    for (const replayTrigger of [trig12, trig8, trig9, trig12, trig9, trig8]) {
+      const transition = reduceReviewLifecycle(decision, active, replayTrigger, history);
+      expect(transition.action).toBe('no-op');
+      expect(transition.reason).toBe('duplicate_triggering_revision');
+      expect(transition.review).toEqual(active);
+      active = transition.review!;
+    }
+    expect(active.state).toBe('open');
+    expect(active.entries.map(e => e.triggeringRevision)).toEqual([{ id: r8.evidence.id, revision: r8.evidence.revision }]);
+  });
 });
