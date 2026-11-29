@@ -1,14 +1,22 @@
 {
-  "files": [],
-  "references": [
-    {
-      "path": "./packages/contracts"
-    },
-    {
-      "path": "./packages/host"
-    },
-    {
-      "path": "./packages/capture"
-    }
-  ]
+    "files":  [
+
+              ],
+    "references":  [
+                       {
+                           "path":  "./packages/contracts"
+                       },
+                       {
+                           "path":  "./packages/host"
+                       },
+                       {
+                           "path":  "./packages/capture"
+                       },
+                       {
+                           "path":  "./packages/auth"
+                       },
+                       {
+                           "path":  "./apps/cli"
+                       }
+                   ]
 }

@@ -1,0 +1,13 @@
+{
+  "name": "@nmm/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "nmm": "./nmm.cjs"
+  },
+  "dependencies": {
+    "@nmm/auth": "workspace:*",
+    "@nmm/contracts": "workspace:*"
+  }
+}
