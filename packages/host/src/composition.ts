@@ -41,9 +41,10 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
     [wikiManifest.id]: '@nmm/retrieval-keyword',
     [decisionReviewManifest.id]: '@nmm/decision-review',
     [handoffManifest.id]: '@nmm/handoff',
-  }, undefined, undefined, { capability, deterministicProvider: deterministicCapture, storage, systemOfRecordKinds, ingestionRoles, afterCapture });
+  }, undefined, undefined, { capability, deterministicProvider: deterministicCapture, storage, systemOfRecordKinds, ingestionRoles, afterCapture, now });
   const viewStorage: MemoryViewStorage = {
     queryClaims: (ctx, query) => registry.runRequired(ctx.scope, 'storage', p => p.queryClaims(ctx, query)),
+    readRevisionSequence: (ctx, kind, ref) => registry.runRequired(ctx.scope, 'storage', p => p.readRevisionSequence(ctx, kind, ref)),
     listSources: ctx => registry.runRequired(ctx.scope, 'storage', p => p.listSources(ctx)),
     cite: (ctx, ref, asOf) => registry.runRequired(ctx.scope, 'storage', p => p.cite(ctx, ref, asOf)),
     readClaimLineage: ctx => registry.runRequired(ctx.scope, 'storage', p => p.readClaimLineage(ctx)),

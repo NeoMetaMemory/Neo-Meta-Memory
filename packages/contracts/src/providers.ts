@@ -190,6 +190,7 @@ export interface StorageProvider extends Provider {
   readClaimLineage(context: OperationContext): Promise<Claim[]>;
   queryClaims(context: OperationContext, query?: ClaimQuery): Promise<ActiveClaim[]>;
   listSources(context: OperationContext): Promise<SourceRevision[]>;
+  readRevisionSequence(context: OperationContext, kind: 'source' | 'decision', ref: RecordRef): Promise<number>;
   listDecisions(context: OperationContext): Promise<Decision[]>;
   listWorkLog(context: OperationContext): Promise<WorkLogEntry[]>;
   readHandoffReviews(context: OperationContext): Promise<Review[]>;
@@ -204,7 +205,7 @@ export interface StorageProvider extends Provider {
   resolveReview(context: OperationContext, review: Review, expectedState: Review['state'], nextDecision: Decision): Promise<Review>;
 }
 export type MemoryViewStorage = Pick<StorageProvider, 'queryClaims' | 'listSources' | 'cite' | 'readClaimLineage'
-  | 'listDecisions' | 'recordDecision' | 'listReviews' | 'updateReview' | 'createReview' | 'readReplayHistory'
+  | 'readRevisionSequence' | 'listDecisions' | 'recordDecision' | 'listReviews' | 'updateReview' | 'createReview' | 'readReplayHistory'
   | 'readDecisionForReview' | 'resolveReview'
   | 'recordWork' | 'listWorkLog' | 'readHandoffReviews'>;
 
@@ -309,6 +310,7 @@ export const providerResultSchemas = {
     capture: sourceRevisionSchema, findCaptureReceipt: recordRefSchema.optional(), cite: sourceRevisionSchema,
     readClaimLineage: z.array(claimSchema), correct: sourceRevisionSchema,
     queryClaims: z.array(activeClaimSchema), listSources: z.array(sourceRevisionSchema),
+    readRevisionSequence: z.number().int().positive().safe(),
     listDecisions: z.array(decisionSchema), listWorkLog: z.array(workLogEntrySchema),
     readHandoffReviews: z.array(reviewSchema), createReview: reviewSchema, readReplayHistory: z.array(recordRefSchema),
     recordWork: workLogEntrySchema, recordDecision: decisionSchema,

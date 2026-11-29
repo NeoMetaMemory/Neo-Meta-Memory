@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { compareTimestamps, manifestSchema, MemoryError } from '@nmm/contracts';
+import { manifestSchema, MemoryError } from '@nmm/contracts';
 import type { Decision, DecisionReviewProvider, MemoryViewStorage, OperationContext, RecordRef, JsonValue } from '@nmm/contracts';
 import { evaluateCondition } from './evaluate.js';
 import { applyReviewAction, reduceReviewLifecycle } from './lifecycle.js';
@@ -43,8 +43,11 @@ export async function reviewCapture(storage: MemoryViewStorage, context: Operati
     || ('teamId' in trigger.scope ? trigger.scope.teamId : undefined) !== ('teamId' in context.scope ? context.scope.teamId : undefined)
     || ('projectId' in trigger.scope ? trigger.scope.projectId : undefined) !== ('projectId' in context.scope ? context.scope.projectId : undefined)) throw new MemoryError('NOT_FOUND');
   const lineage = await storage.readClaimLineage(context);
-  const changes = (await storage.queryClaims(context)).sort((a, b) =>
-    compareTimestamps(a.recordedAt, b.recordedAt) || a.revision - b.revision || a.id.localeCompare(b.id));
+  // M2 will replace unbounded reconciliation reads and quadratic scans.
+  const changes = await Promise.all((await storage.queryClaims(context)).map(async claim => ({
+    claim, sequence: await storage.readRevisionSequence(context, 'source', { id: claim.evidence.id, revision: claim.evidence.revision }),
+  })));
+  changes.sort((a, b) => a.sequence - b.sequence || a.claim.id.localeCompare(b.claim.id));
   const decisions = await storage.listDecisions(context);
   const latest = decisions.filter(d => !decisions.some(other => other.id === d.id && other.revision > d.revision));
   for (const decision of latest) {
@@ -54,8 +57,9 @@ export async function reviewCapture(storage: MemoryViewStorage, context: Operati
     const history = await storage.readReplayHistory(context, decision.id, decision.condition);
     const condition = decision.condition;
     const evaluation = condition ? evaluateCondition(condition, lineage) : undefined;
-    for (const claim of changes) {
-      if (compareTimestamps(claim.recordedAt, decision.recordedAt) <= 0) continue;
+    const decisionSequence = await storage.readRevisionSequence(context, 'decision', { id: decision.id, revision: decision.revision });
+    for (const { claim, sequence } of changes) {
+      if (sequence <= decisionSequence) continue;
       const dependency = decision.evidenceRefs.some(premise => premise.id === claim.id && premise.revision < claim.revision);
       if (condition ? claim.metric !== condition.metric || claim.subject !== condition.subject || claim.type !== 'outcome' : !dependency) continue;
       const triggeringRevision = { id: claim.id, revision: claim.revision };

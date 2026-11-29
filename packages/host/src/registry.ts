@@ -153,6 +153,7 @@ export interface CaptureTrust {
   readonly storage: ProviderMap['storage'];
   readonly systemOfRecordKinds: (companyId: string) => readonly string[];
   readonly ingestionRoles: (companyId: string) => readonly string[];
+  readonly now?: (() => string) | undefined;
   readonly afterCapture?: (context: OperationContext, ref: { id: string; revision: number }) => Promise<void>;
 }
 
@@ -503,7 +504,7 @@ export class ProviderRegistry {
       const source = sourceRevisionSchema.parse({
         id: request.previous?.id ?? randomUUID(), scope, revision: (request.previous?.revision ?? 0) + 1,
         ...(request.previous ? { predecessor: request.previous } : {}),
-        recordedAt: new Date().toISOString(), author, sourceKind: sanitized.sourceKind,
+        recordedAt: this.#captureTrust?.now?.() ?? new Date().toISOString(), author, sourceKind: sanitized.sourceKind,
         payload: sanitized.payload, hash: createHash('sha256').update(JSON.stringify(sanitized.payload)).digest('hex'),
       });
       const receipt = await this.runRequired(scope, 'storage', storage => storage.findCaptureReceipt(requestContext, request, source));

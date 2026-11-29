@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { MemoryError } from '@nmm/contracts';
 
 export const tables = ['source_heads', 'source_revisions', 'claims', 'decisions', 'conditions',
-  'reviews', 'review_entries', 'work_log', 'outbox_events', 'consumer_checkpoints', 'capture_idempotency', 'erasure_pending', 'redaction_lineage'] as const;
+  'reviews', 'review_entries', 'work_log', 'outbox_events', 'consumer_checkpoints', 'capture_idempotency', 'revision_order', 'erasure_pending', 'redaction_lineage'] as const;
 export type Table = typeof tables[number] | 'audit_events';
 export const schemaVersion = 1 as const;
 

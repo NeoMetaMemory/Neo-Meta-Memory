@@ -60,8 +60,6 @@ describe('host capture pipeline', () => {
     const initial = await host.registry.capture(ctx, input('company-a-april-correction-11'));
     const claim = (await host.storage.queryClaims(ctx))[0]!;
     const decision = async () => {
-      // Capture timestamps and decision timestamps must be strictly ordered.
-      await new Promise(resolve => setTimeout(resolve, 2));
       return host.registry.recordDecision(reviewer, {
         owner: ctx.assignment.subject, action: 'Repeat campaign', alternatives: ['Pause'],
         evidenceRefs: [{ id: claim.id, revision: claim.revision }],
@@ -106,6 +104,20 @@ describe('host capture pipeline', () => {
     expect(await host.storage.listReviews(reviewer)).toEqual(reviews);
   });
 
+  it.each([
+    ['frozen', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'],
+    ['rollback', '2026-01-02T00:00:00Z', '2026-01-01T00:00:00Z'],
+  ])('reviews a later commit with a %s clock', async (_name, decisionTime, correctionTime) => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    clock = () => decisionTime;
+    const d = await decision();
+    clock = () => correctionTime;
+    const corrected = await host.registry.capture(ctx, correction);
+    expect((await host.storage.getRevision(ctx, corrected.ref)).recordedAt).toBe(correctionTime);
+    expect(await host.storage.listReviews(reviewer)).toEqual([
+      expect.objectContaining({ decisionId: d.id, state: 'open' }),
+    ]);
+  });
   it('H3 old receipts cannot trigger reviews for decisions recorded afterwards', async () => {
     const { reviewer, decision, correction } = await reviewFixture();
     const corrected = await host.registry.capture(ctx, correction);
