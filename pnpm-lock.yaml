@@ -176,6 +176,24 @@ importers:
         specifier: ^3.2.4
         version: 3.2.7(@types/node@22.20.7)
 
+  apps/cli:
+    dependencies:
+      '@nmm/auth':
+        specifier: workspace:*
+        version: link:../../packages/auth
+      '@nmm/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+
+  packages/auth:
+    dependencies:
+      '@biscuit-auth/biscuit-wasm':
+        specifier: 0.6.0
+        version: 0.6.0
+      '@nmm/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
   packages/capture:
     dependencies:
       '@nmm/contracts':
@@ -211,6 +229,10 @@ importers:
         version: link:../contracts
 
 packages:
+
+  '@biscuit-auth/biscuit-wasm@0.6.0':
+    resolution: {integrity: sha512-QM4rZU+f/WI1tr2vPMCErrGXrJdfK4mTiY1m/JyR1eIiOIJOzoHUHf3Z+hE2a1+Dt9vm6wgGyJg89S871JN7BQ==}
+    engines: {node: '>=22.0.0'}
 
   '@esbuild/aix-ppc64@0.28.2':
     resolution: {integrity: sha512-XExcO+dvLKvVtNTibSTBej1NCAbaGhWn9Ww1ZPx80qsahhPFe/8jgWP0IchNe0F3HwkU7n8ejhH8bjonqht8mQ==}
@@ -908,6 +930,8 @@ packages:
     resolution: {integrity: sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ==}
 
 snapshots:
+
+  '@biscuit-auth/biscuit-wasm@0.6.0': {}
 
   '@esbuild/aix-ppc64@0.28.2':
     optional: true
