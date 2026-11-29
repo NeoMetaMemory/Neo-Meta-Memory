@@ -1,7 +1,7 @@
 {
   "updated": "2026-11-29",
   "milestones": {
-    "M0": "in_progress",
+    "M0": "done",
     "M1": "in_progress",
     "M2": "not_started",
     "M3": "not_started",
@@ -40,14 +40,15 @@
       "id": "NMM-5",
       "milestone": "M0",
       "title": "storage-libsql provider and schema from the NMM-3 spike; two company stores; offline start",
-      "status": "in_progress"
+      "status": "done",
+      "note": "Three review rounds (15 + 6 fixes, plus a PM fix superseding reviews whose triggering evidence is redacted). Single initial schema version 1; no migration, because storage never shipped. Author identity and kind come only from the verified assignment: only human or person roles map to a person, and agents can't create confirmed claims. PM rerun: 150 vitest and 21 auth node tests. Unverified: cross-process contention and durable dispatch (M2). Backups made before a redaction keep the content until the company key is crypto-shredded."
     },
     {
       "id": "NMM-6",
       "milestone": "M1",
       "title": "Capture with secret scanner and deterministic campaign-report extraction",
       "status": "in_progress",
-      "note": "NMM-6a merged (fixtures, deterministic extractor, secret scanner, untrusted-content wrapper; 6 review findings fixed). Remaining: wire capture to storage (after NMM-5)."
+      "note": "NMM-6a merged (fixtures, deterministic extractor, secret scanner, untrusted-content wrapper; 6 review findings fixed). Remaining: wire capture to storage. Open design point for that wiring: docs/00-Architecture.md says deterministic extraction from a system-of-record source may be confirmed automatically, but storage (NMM-5) now rejects confirmed claims from any non-person author and has no system author kind. Auto-confirm needs a host-attested system path, never a field in the record body."
     },
     {
       "id": "NMM-7",
