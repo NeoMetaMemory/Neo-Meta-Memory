@@ -10,7 +10,7 @@ import type {
   AsOf, AuditEvent, CaptureInput, Claim, ClaimQuery, Decision, Event, EvidenceRef, OperationContext, RecordRef,
   Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, ValidPeriod, WorkLogEntry,
 } from '@nmm/contracts';
-import { Database, canonical, sha256, schemaVersion } from './database.js';
+import { Database, canonical, releaseNativeHandles, sha256, schemaVersion } from './database.js';
 import { KeyStore, companyId } from './keys.js';
 
 interface ParsedSchema<T> { safeParse(input: unknown): { success: true; data: T } | { success: false } }
@@ -733,11 +733,20 @@ export class LibsqlStorage implements StorageProvider {
     if (pending) { await (await pending).close(); this.stores.delete(name); }
   }
 
+  /**
+   * Close every open database, including the audit store, and release the native handles of all of them
+   * together. One failing store does not stop the others from closing or the keys from being wiped.
+   */
   async close(): Promise<void> {
     this.closed = true;
-    await Promise.all([...this.stores.values()].map(async pending => (await pending).close()));
+    const pending = [...this.stores.values()];
     this.stores.clear();
-    this.keys.close();
+    try {
+      await Promise.allSettled(pending.map(async open => (await open).close(false)));
+    } finally {
+      this.keys.close();
+      await releaseNativeHandles();
+    }
   }
 }
 
