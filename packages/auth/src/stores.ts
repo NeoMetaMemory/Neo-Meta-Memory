@@ -124,6 +124,12 @@ function pidAlive(pid: number): boolean {
 }
 type LockOwner = { nonce: string; pid: number; timestamp: number };
 type LockSnapshot = { contents: string; stale: boolean };
+// Windows reports a lock file that another process is deleting or renaming
+// (delete pending) as EPERM, EACCES or EBUSY. Treat those as contention and retry.
+const contentionCodes = new Set(['EPERM', 'EACCES', 'EBUSY']);
+function contended(error: unknown): boolean {
+  return contentionCodes.has((error as NodeJS.ErrnoException).code ?? '');
+}
 
 function newLockOwner(): LockOwner {
   return { nonce: randomUUID(), pid: process.pid, timestamp: Date.now() };
@@ -150,9 +156,18 @@ function readLock(filename: string): LockSnapshot | undefined {
   } finally { closeSync(fd); }
 }
 function releaseLock(filename: string, owner: LockOwner): void {
-  const current = readLock(filename);
-  // Expired holders leave recovery to the next acquirer. Never remove a replacement.
-  if (current?.contents === JSON.stringify(owner) && !current.stale) rmSync(filename, { force: true });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const current = readLock(filename);
+      // Expired holders leave recovery to the next acquirer. Never remove a replacement.
+      if (current?.contents === JSON.stringify(owner) && !current.stale) rmSync(filename, { force: true });
+      return;
+    } catch (error) {
+      // A lock left behind expires after the lease, so giving up here is safe.
+      if (!contended(error) || attempt >= 20) return;
+      Atomics.wait(waitCell, 0, 0, 5);
+    }
+  }
 }
 
 // Serialize competing recoverers and recheck the stale candidate inside the gate.
@@ -162,8 +177,10 @@ function recoverLock(filename: string, depth = 0): void {
   const owner = newLockOwner();
   try { writeExclusive(gate, JSON.stringify(owner)); }
   catch (error) {
+    if (contended(error)) return;
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    if (readLock(gate)?.stale) recoverLock(gate, depth + 1);
+    try { if (readLock(gate)?.stale) recoverLock(gate, depth + 1); }
+    catch (inner) { if (!contended(inner)) throw inner; }
     return;
   }
   try {
@@ -172,7 +189,8 @@ function recoverLock(filename: string, depth = 0): void {
     const displaced = filename + '.' + randomUUID() + '.stale';
     try { renameSync(filename, displaced); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      // Another process is replacing or deleting the lock. The caller retries.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' || contended(error)) return;
       throw error;
     }
     if (readFileSync(displaced, 'utf8') !== candidate.contents) {
@@ -192,8 +210,12 @@ function withLock<T>(filename: string, action: () => T): T {
     const owner = newLockOwner();
     try { writeExclusive(lock, JSON.stringify(owner)); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      if (readLock(lock)?.stale) recoverLock(lock);
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST' && !contended(error)) throw error;
+      if (code === 'EEXIST') {
+        try { if (readLock(lock)?.stale) recoverLock(lock); }
+        catch (inner) { if (!contended(inner)) throw inner; }
+      }
       if (performance.now() >= deadline) throw new Error('State lock timeout');
       Atomics.wait(waitCell, 0, 0, delay);
       delay = Math.min(delay * 2, 100);
