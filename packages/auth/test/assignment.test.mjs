@@ -1,0 +1,205 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { Biscuit, BlockBuilder, PublicKey, SignatureAlgorithm } from '@biscuit-auth/biscuit-wasm';
+import { AssignmentVerifier, generateIssuerKey, issueAssignment, narrow, MemoryIssuerRegistry,
+  MemoryRevocationStore, MemoryClockStore, JsonIssuerRegistry, JsonRevocationStore, JsonClockStore } from '../dist/index.js';
+
+const keys = generateIssuerKey();
+const issuerId = randomUUID(), companyId = randomUUID(), teamId = randomUUID(), projectId = randomUUID();
+const second = randomUUID();
+const scope = { level: 'project', companyId, teamId, projectId };
+const alternate = { ...scope, projectId: second };
+const company = { level: 'company', companyId };
+const now = Date.parse('2026-11-29T12:00:00Z');
+const expires = ms => new Date(now + ms).toISOString();
+const issuer = { id: issuerId, publicKey: keys.publicKey, companyIds: [companyId], status: 'active' };
+const assignment = (overrides = {}) => ({
+  id: randomUUID(), issuerId, companyId, teamId, projectId, subject: 'worker-1', role: 'worker',
+  operations: ['read', 'capture'], expiresAt: expires(60000), tokenBudget: 1000, ...overrides,
+});
+function fixture({ register = true, registry = new MemoryIssuerRegistry(), revoked = new MemoryRevocationStore(),
+  clockStore = new MemoryClockStore(), clock = () => now } = {}) {
+  if (register) registry.register(issuer);
+  const audits = [];
+  const verifier = new AssignmentVerifier(registry, revoked, clockStore, { clock, audit: event => audits.push(event) });
+  return { registry, revoked, verifier, audits };
+}
+async function denied(verifier, token, operation = 'read', requestedScope = scope) {
+  await assert.rejects(verifier.verify(token, operation, requestedScope),
+    error => error.code === 'NOT_FOUND' && error.message === 'Not found');
+}
+function mint(a = assignment()) { return issueAssignment(a, keys); }
+function append(token, code) {
+  const parts = token.split('.');
+  const pub = PublicKey.fromBytes(Buffer.from(parts[2], 'hex'), SignatureAlgorithm.Ed25519);
+  const parent = Biscuit.fromBase64(parts[3], pub);
+  const builder = new BlockBuilder();
+  try {
+    builder.addCode(code);
+    const child = parent.appendBlock(builder);
+    try { parts[3] = child.toBase64(); return parts.join('.'); }
+    finally { child.free(); }
+  } finally { builder.free(); parent.free(); pub.free(); }
+}
+// Build an attacker-controlled but correctly signed attenuation block in the exact supported vocabulary.
+function forgedRestriction(parent, overrides) {
+  const a = { ...parent, id: randomUUID(), parentAssignmentId: parent.id, ...overrides };
+  const json = Buffer.from(JSON.stringify(a)).toString('base64url');
+  const terms = op => [a.companyId, a.teamId, a.projectId, op].map(v => JSON.stringify(v)).join(', ');
+  return [
+    'restriction_v1("' + json + '");',
+    'check if time($now), $now < ' + Date.parse(a.expiresAt) + ';',
+    'check if ' + a.operations.map(op => 'request(' + terms(op) + ')').join(' or ') + ';',
+  ].join('\n');
+}
+
+test('T9: expired assignment has the same public denial', async () => {
+  const { verifier, audits } = fixture();
+  await denied(verifier, mint(assignment({ expiresAt: expires(0) })));
+  assert.deepEqual(audits, [{ reason: 'expired', allowed: false }]);
+});
+test('T9: revocation mid-use, including descendants', async () => {
+  const { verifier, revoked } = fixture();
+  const a = assignment();
+  const root = mint(a), child = narrow(root, { operations: ['read'] });
+  await verifier.verify(root, 'capture', scope);
+  await verifier.verify(child, 'read', scope);
+  revoked.revoke(a.id);
+  await denied(verifier, root, 'capture');
+  await denied(verifier, child);
+});
+test('T9: unknown issuer and issuer not authorized for company', async () => {
+  const { verifier, audits } = fixture({ register: false });
+  await denied(verifier, mint());
+  assert.equal(audits.at(-1).reason, 'issuer_unregistered');
+  const f = fixture();
+  const foreign = { ...scope, companyId: randomUUID() };
+  await denied(f.verifier, mint(assignment({ companyId: foreign.companyId })), 'read', foreign);
+  assert.equal(f.audits.at(-1).reason, 'issuer_company_denied');
+});
+test('T9: read-only grant cannot write; narrowed token succeeds only within its scope', async () => {
+  const { verifier } = fixture();
+  const parent = mint(assignment({ readScopes: [alternate, company] }));
+  await verifier.verify(parent, 'read', alternate);
+  await verifier.verify(parent, 'read', company);
+  await denied(verifier, parent, 'capture', alternate);
+  const child = narrow(parent, { project: second, operations: ['read'], expiresAt: expires(30000), tokenBudget: 10 });
+  const decoded = await verifier.verify(child, 'read', alternate);
+  assert.equal(decoded.tokenBudget, 10);
+  assert.equal(decoded.projectId, second);
+  assert.equal(decoded.expiresAt, expires(30000));
+  await denied(verifier, child);
+  await denied(verifier, child, 'read', company);
+  await denied(verifier, child, 'capture', alternate);
+  assert.throws(() => narrow(child, { project: projectId }));
+  await denied(verifier, mint(assignment({ operations: ['read'] })), 'capture');
+});
+test('T9: narrowing helper and verifier reject scope, operations, expiry and budget widening', async () => {
+  const { verifier } = fixture();
+  const root = assignment({ operations: ['read'] });
+  const token = mint(root);
+  for (const options of [{ project: second }, { operations: ['capture'] }, { expiresAt: expires(60001) }, { tokenBudget: 1001 }]) {
+    assert.throws(() => narrow(token, options));
+  }
+  for (const changes of [{ projectId: second }, { operations: ['capture'] }, { expiresAt: expires(60001) }, { tokenBudget: 1001 }]) {
+    await denied(verifier, append(token, forgedRestriction(root, changes)),
+      changes.operations?.[0] ?? 'read', changes.projectId ? alternate : scope);
+  }
+  const child = narrow(token, { operations: [], tokenBudget: 0 });
+  await denied(verifier, child);
+});
+test('review: signed issuer UUID binds registry selection, even for the same signing key', async () => {
+  const { registry, verifier, audits } = fixture();
+  const otherId = randomUUID();
+  assert.throws(() => registry.register({ ...issuer, id: otherId }));
+  assert.throws(() => registry.register({ ...issuer, publicKey: generateIssuerKey().publicKey }));
+  const spoof = mint(assignment({ issuerId: otherId })).split('.');
+  spoof[1] = issuerId;
+  await denied(verifier, spoof.join('.'));
+  assert.equal(audits.at(-1).reason, 'invalid_token');
+  const legitimate = mint().split('.');
+  legitimate[1] = otherId;
+  await denied(verifier, legitimate.join('.'));
+  assert.equal(audits.at(-1).reason, 'issuer_unregistered');
+  await verifier.verify(mint(), 'read', scope);
+});
+test('review: malformed registry keys never reach a root callback and corrupt stores fail closed', async () => {
+  const { registry, verifier } = fixture();
+  for (const key of ['not-a-key', 'ab', 'z'.repeat(64), 'f'.repeat(66), '00'.repeat(32), '01' + '00'.repeat(31), 'ff'.repeat(32), '02' + '00'.repeat(31), '26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85']) {
+    assert.throws(() => registry.register({ ...issuer, id: randomUUID(), publicKey: key }));
+  }
+  const bad = { get: () => ({ ...issuer, publicKey: 'bad' }) };
+  const v = new AssignmentVerifier(bad, new MemoryRevocationStore(), new MemoryClockStore(), { clock: () => now });
+  const token = mint().split('.');
+  token[2] = '0'.repeat(64);
+  await denied(v, token.join('.'));
+  await denied(verifier, 'invalid token');
+  await verifier.verify(mint(), 'read', scope);
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-malformed-'));
+  try {
+    const store = new JsonIssuerRegistry(dir);
+    store.register(issuer);
+    writeFileSync(join(dir, 'issuers.json'), JSON.stringify([{ ...issuer, publicKey: 'bad' }]));
+    const v = new AssignmentVerifier(store, new MemoryRevocationStore(), new MemoryClockStore(), { clock: () => now });
+    await denied(v, mint());
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('review: persisted clock rejects rollback and prevents expiry resurrection within tolerance', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-clock-'));
+  try {
+    let current = now;
+    const registry = new JsonIssuerRegistry(dir);
+    registry.register(issuer);
+    const revocations = new JsonRevocationStore(dir);
+    const audits = [];
+    const make = () => new AssignmentVerifier(new JsonIssuerRegistry(dir), new JsonRevocationStore(dir), new JsonClockStore(dir),
+      { clock: () => current, audit: event => audits.push(event) });
+    const token = mint(assignment({ expiresAt: expires(10000) }));
+    await make().verify(token, 'read', scope);
+    current = now + 11000;
+    await denied(make(), token);
+    current = now + 9000;
+    await denied(make(), token);
+    assert.equal(audits.at(-1).reason, 'expired');
+    current = now;
+    await denied(make(), token);
+    assert.equal(audits.at(-1).reason, 'clock_rollback');
+    current = now + 12000;
+    const fresh = assignment({ expiresAt: expires(60000) });
+    const freshToken = mint(fresh);
+    await make().verify(freshToken, 'read', scope);
+    revocations.revoke(fresh.id);
+    await denied(make(), freshToken);
+    assert.equal(audits.at(-1).reason, 'revoked');
+    registry.revoke(issuerId);
+    await denied(make(), mint());
+    assert.equal(audits.at(-1).reason, 'issuer_revoked');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('review: forged authority grant or extra attenuation facts are rejected', async () => {
+  const { verifier } = fixture();
+  const a = assignment({ operations: ['read'] });
+  const token = mint(a);
+  const forged = append(token, forgedRestriction(a, {}) + '\ngrant("' + companyId + '", "' + teamId + '", "' + projectId + '", "capture");');
+  await denied(verifier, forged, 'capture');
+  await denied(verifier, forged, 'read');
+});
+test('UUID normalization, child-only revocation, and Biscuit revocation identifiers', async () => {
+  const { verifier, revoked } = fixture();
+  const root = mint();
+  const child = narrow(root, { operations: ['read'] });
+  const upper = { level: 'project', companyId: companyId.toUpperCase(), teamId: teamId.toUpperCase(), projectId: projectId.toUpperCase() };
+  const decoded = await verifier.verify(child, 'read', upper);
+  revoked.revoke(decoded.id);
+  await denied(verifier, child);
+  await verifier.verify(root, 'read', scope);
+  const pub = PublicKey.fromBytes(Buffer.from(keys.publicKey, 'hex'), SignatureAlgorithm.Ed25519);
+  const biscuit = Biscuit.fromBase64(root.split('.')[3], pub);
+  try { revoked.revoke(biscuit.getRevocationIdentifiers()[0]); }
+  finally { biscuit.free(); pub.free(); }
+  await denied(verifier, root);
+});
