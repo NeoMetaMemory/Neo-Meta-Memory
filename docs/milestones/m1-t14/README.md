@@ -38,6 +38,20 @@ Final store state, checked by the owner script: one decision, still `approved` a
 
 No secrets leaked: a scan of every transcript found neither assignment token and no root key or issuer key material.
 
+## Repeat runs and clean checkout (same day)
+
+To check that the result isn't model variance, three more full runs (r2, r3 and r4) used [scripts/repeat.sh](scripts/repeat.sh). Each run had a fresh data directory, fresh tokens and new record ids, with the same owner steps and prompts. Transcripts are in `transcripts/r2`, `transcripts/r3` and `transcripts/r4`.
+
+| Run | Session 1 answer and cite | Session 2 answer and cite | Final state |
+|---|---|---|---|
+| r2 | 11, source revision 2 | 9, source revision 3 | 1 open owner review; decision approved at revision 1; 3 work-log entries |
+| r3 | 11, source revision 2 | 9, source revision 3 (states that it supersedes 11) | same |
+| r4 | 11, source revision 2 | 9, source revision 3 | same |
+
+In every session the agent recorded work. Every session 2 left the decision to the owner: it recommended holding further activity pending the owner's review, and pointed to the recorded alternative. No transcript contains either token.
+
+A clean checkout of `eec4c49` was cloned fresh from GitHub, then `pnpm install`, `pnpm check` (333 vitest and 48 node tests, 1 skipped) and `node apps/cli/nmm.cjs fixture run --data-dir <new dir>` were run. The fixture exited 0, and its trace matched: 12 and 11 with no review, then 9 with one open `campaign-owner` review, and company B denied throughout.
+
 ## Notes and known issues
 
 - **First attempt.** The first attempt at session 1 ([transcripts/session1-attempt1.jsonl](transcripts/session1-attempt1.jsonl)) answered 11 correctly, but could not record work. Codex requires approval for MCP write tools, and the run used `approval_policy=never`. The rerun set `mcp_servers.neo-memory.default_tools_approval_mode="approve"` for this server only. That is safe because the server enforces the assignment's operations. Client setup docs should mention this setting.

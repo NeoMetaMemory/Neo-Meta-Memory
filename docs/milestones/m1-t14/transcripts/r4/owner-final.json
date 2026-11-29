@@ -1,0 +1,39 @@
+{
+  "step": "state",
+  "state": {
+    "first": {
+      "id": "8876515b-86ab-4182-9b3e-88cd0c0dcf87",
+      "revision": 1
+    },
+    "eleven": {
+      "id": "8876515b-86ab-4182-9b3e-88cd0c0dcf87",
+      "revision": 2
+    },
+    "decision": {
+      "id": "cde3829d-cb5c-421e-b369-2bb857192d72",
+      "revision": 1
+    },
+    "nine": {
+      "id": "8876515b-86ab-4182-9b3e-88cd0c0dcf87",
+      "revision": 3
+    }
+  },
+  "reviews": [
+    {
+      "id": "c8cd0ef4-b9a7-4e03-886e-b6deee95fc23",
+      "decisionId": "cde3829d-cb5c-421e-b369-2bb857192d72",
+      "owner": "campaign-owner",
+      "state": "open",
+      "entries": 1
+    }
+  ],
+  "decisions": [
+    {
+      "id": "cde3829d-cb5c-421e-b369-2bb857192d72",
+      "revision": 1,
+      "status": "approved",
+      "owner": "campaign-owner"
+    }
+  ],
+  "workLog": 3
+}
