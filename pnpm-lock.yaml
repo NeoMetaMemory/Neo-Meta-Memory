@@ -262,6 +262,15 @@ importers:
       '@nmm/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@nmm/decision-review':
+        specifier: workspace:*
+        version: link:../decision-review
+      '@nmm/handoff':
+        specifier: workspace:*
+        version: link:../handoff
+      '@nmm/retrieval-keyword':
+        specifier: workspace:*
+        version: link:../retrieval-keyword
       '@nmm/storage-libsql':
         specifier: workspace:*
         version: link:../storage-libsql
@@ -269,9 +278,6 @@ importers:
         specifier: ^7.7.2
         version: 7.8.6
     devDependencies:
-      '@nmm/decision-review':
-        specifier: workspace:*
-        version: link:../decision-review
       '@types/semver':
         specifier: ^7.7.1
         version: 7.8.0
@@ -281,6 +287,9 @@ importers:
       '@nmm/contracts':
         specifier: workspace:*
         version: link:../contracts
+      js-tiktoken:
+        specifier: 1.0.21
+        version: 1.0.21
 
   packages/storage-libsql:
     dependencies:

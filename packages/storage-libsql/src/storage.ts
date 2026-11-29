@@ -441,11 +441,17 @@ export class LibsqlStorage implements StorageProvider {
   }
 
   async listReviews(context: OperationContext, filter: ReviewFilter = {}): Promise<Review[]> {
-    const { db, scope } = await this.scoped(context);
+    const { db, scope } = await this.scoped(context, 'review');
     return db.run(async () => (await db.list<StoredReview>('reviews', scope)).map(row => row.review)
       .filter(review => (filter.state === undefined || review.state === filter.state)
         && (filter.owner === undefined || review.owner === filter.owner)
         && (filter.escalationLevel === undefined || review.escalationLevel === filter.escalationLevel)));
+  }
+
+  async readHandoffReviews(context: OperationContext): Promise<Review[]> {
+    const { db, scope } = await this.scoped(context);
+    return db.run(async () => (await db.list<StoredReview>('reviews', scope)).map(row => row.review)
+      .filter(review => review.state === 'open' || review.state === 'acknowledged'));
   }
 
   /** Return the authoritative replay history (entries and supersession triggers) for a decision and condition. */
@@ -497,6 +503,14 @@ export class LibsqlStorage implements StorageProvider {
         }
       }
       const updated = { ...review, entries };
+      if (updated.state === 'resolved' && updated.outcome) {
+        const revisions = await db.list<Decision>('decisions', scope, updated.decisionId);
+        const decision = required(revisions.sort((a, b) => b.revision - a.revision)[0]);
+        const status = { proceed: 'approved', revise: 'revision_required', cancel: 'cancelled' }[updated.outcome];
+        const next = { ...decision, revision: decision.revision + 1, recordedAt: new Date().toISOString(), status };
+        await db.put('decisions', scope, next.id, next.revision, next);
+        if (next.condition) await db.put('conditions', scope, next.id, next.revision, next.condition);
+      }
       await db.put('reviews', scope, review.id, 1, { ...existing, review: updated }, true);
       return updated;
     });

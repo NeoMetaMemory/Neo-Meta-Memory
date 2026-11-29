@@ -153,6 +153,7 @@ export interface CaptureTrust {
   readonly storage: ProviderMap['storage'];
   readonly systemOfRecordKinds: (companyId: string) => readonly string[];
   readonly ingestionRoles: (companyId: string) => readonly string[];
+  readonly afterCapture?: (context: OperationContext, ref: { id: string; revision: number }) => Promise<void>;
 }
 
 export class ProviderRegistry {
@@ -380,12 +381,12 @@ export class ProviderRegistry {
           const boundContext = bindingContext(entry, context);
           const inputs = snapshot(args);
           const result = await this.invoke(entry, role, () => implementation(boundContext, ...inputs), schema);
-          if (role === 'storage' && method === 'readClaimLineage') {
-            const claims = result as Claim[];
-            if (claims.some(claim => scopeKey(claim.scope) !== entry.scopeKey)) {
+          if (role === 'storage' && ['readClaimLineage', 'queryClaims', 'listSources', 'listDecisions', 'listWorkLog', 'readHandoffReviews', 'listReviews'].includes(method)) {
+            const records = result as { scope: Scope }[];
+            if (records.some(record => scopeKey(record.scope) !== entry.scopeKey)) {
               throw unavailable(role, entry.manifest.id);
             }
-            return structuredClone(claims);
+            return structuredClone(records);
           }
           return result;
         };
@@ -489,7 +490,10 @@ export class ProviderRegistry {
         payload: sanitized.payload, hash: createHash('sha256').update(JSON.stringify(sanitized.payload)).digest('hex'),
       });
       const receipt = await this.runRequired(scope, 'storage', storage => storage.findCaptureReceipt(requestContext, request, source));
-      if (receipt) return { ref: receipt, status: request.previous ? 'corrected' : 'captured' };
+      if (receipt) {
+        await this.#captureTrust?.afterCapture?.(requestContext, receipt);
+        return { ref: receipt, status: request.previous ? 'corrected' : 'captured' };
+      }
       const captureEntries = this.entries(scope, 'capture');
       if (captureEntries.length !== 1) {
         if (captureEntries.length > 1) throw new MemoryError('CONFLICT', 'Multiple capture providers; select a provider ID');
@@ -514,7 +518,9 @@ export class ProviderRegistry {
         version: 1, recordRef: { id: source.id, revision: source.revision } };
       const saved = await this.#writeCapture(requestContext, source, event, request, claims,
         claims.some(claim => claim.author.kind === 'system') ? this.#captureTrust?.capability : undefined);
-      return { ref: { id: saved.id, revision: saved.revision }, status: request.previous ? 'corrected' : 'captured' };
+      const ref = { id: saved.id, revision: saved.revision };
+      await this.#captureTrust?.afterCapture?.(requestContext, ref);
+      return { ref, status: request.previous ? 'corrected' : 'captured' };
     });
   }
 

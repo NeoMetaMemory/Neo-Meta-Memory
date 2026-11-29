@@ -8,6 +8,7 @@ export type BudgetMode = 'context' | 'full_response';
 export interface RecallOptions {
   tokenizer?: TokenizerHint;
   safetyFactor?: number;
+  wrapMetadata?: boolean;
   /**
    * 'context' (default): budgets the rendered `context` string only.
    * 'full_response': budgets the full serialized JSON response, including all accounting fields,
@@ -212,11 +213,9 @@ export function renderRecall(
       const cardBody = JSON.stringify({
         reasonToOpen: reason, owner: candidate.page.owner, card: candidate.page.card,
       });
-      block = [
-        'Card ' + [...new Set(labels)].join(' '),
-        '@nmm-meta ' + cardMeta,
-        wrap(cardBody, primary.source),
-      ].join('\n');
+      const heading = ['Card ' + [...new Set(labels)].join(' '), '@nmm-meta ' + cardMeta].join('\n');
+      block = options.wrapMetadata ? wrap(heading + '\n' + cardBody, primary.source)
+        : heading + '\n' + wrap(cardBody, primary.source);
     } else {
       const claim = candidate.claim;
       if (!('value' in claim)) continue;
@@ -232,11 +231,9 @@ export function renderRecall(
         reasonToOpen: reason, metric: claim.metric, subject: claim.subject,
         units: claim.units, value: claim.value,
       });
-      block = [
-        'Claim ' + [...new Set(labels)].join(' '),
-        '@nmm-meta ' + claimMeta,
-        wrap(claimBody, primary.source),
-      ].join('\n');
+      const heading = ['Claim ' + [...new Set(labels)].join(' '), '@nmm-meta ' + claimMeta].join('\n');
+      block = options.wrapMetadata ? wrap(heading + '\n' + claimBody, primary.source)
+        : heading + '\n' + wrap(claimBody, primary.source);
     }
 
     for (const key of new Set(ordered.map(ev => evidenceKey(ev.ref)))) {
@@ -264,7 +261,8 @@ export function renderRecall(
     if (renderedDetails.has(key)) continue;
     const detail = sourceText(item);
     if (detail === undefined) continue;
-    const block = 'Source [' + numbers.get(key) + ']\n' + wrap(detail, item.source);
+    const heading = 'Source [' + numbers.get(key) + ']\n';
+    const block = options.wrapMetadata ? wrap(heading + detail, item.source) : heading + wrap(detail, item.source);
     const speculativeOmitted = new Map(omitted);
     if (!skipped.has(key)) speculativeOmitted.delete(key);
     if (tryAppend(block, { ...references }, speculativeOmitted, renderedCount)) {

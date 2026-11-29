@@ -124,6 +124,15 @@ export class ScopeFilteredRankedMatches {
     return new ScopeFilteredRankedMatches(matches, constructToken);
   }
 
+  static fromRanked(input: readonly RankedMatch[], canRead: ScopeAuthorizer): ScopeFilteredRankedMatches {
+    const matches = input.flatMap(match => {
+      if (!allowed(match.candidate, canRead)) return [];
+      const candidate = normalized(match.candidate);
+      return candidate ? [{ ...match, candidate }] : [];
+    }).sort((a, b) => b.score - a.score);
+    return new ScopeFilteredRankedMatches(matches, constructToken);
+  }
+
   /** Return an isolated snapshot so callers cannot change the authorized contents. */
   get matches(): readonly RankedMatch[] {
     return readAuthorizedMatches(this);

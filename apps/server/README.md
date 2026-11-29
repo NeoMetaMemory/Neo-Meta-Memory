@@ -188,8 +188,20 @@ of the *verified* token; nothing is read from a token before it is verified.
 
 `handoff` with a `projectId` verifies read scope for exactly that project (the token's own project or a
 project-level `readScopes` entry); a wider verified scope such as a company never stands in for it.
-**The future handoff provider must assemble only records that lie inside the verified scope it is given.** The host
-refuses a result containing a decision or work-log entry outside that scope, but the provider must not rely on that.
+The handoff provider reads only the verified project scope and uses the grant to filter the derived view.
+The host also validates the scope of returned decisions and work-log entries.
+
+### M1 providers
+
+The host registers keyword retrieval, wiki recall, decision review and handoff providers. Recall renders with
+a safety factor of 1 because the server has already adjusted the budget. Decision, review and work-log free
+text is wrapped at the server boundary; handoff questions and open work also carry record provenance.
+Question-shaped interpretation and open-work entries (ending in `?`) are included as open questions.
+
+Capture and correction invoke the review subscriber after the storage commit, serialized per scope in the
+process. The subscriber uses canonical lineage and persisted replay history, and skips outdated source revisions.
+Only the review owner can resolve a review. Resolution atomically appends a decision revision with status
+`approved` (proceed), `revision_required` (revise), or `cancelled` (cancel). It never executes the business action.
 
 ## 7. HTTP Hardening
 

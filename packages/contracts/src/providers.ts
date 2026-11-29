@@ -181,12 +181,23 @@ export interface StorageProvider extends Provider {
   findCaptureReceipt(context: OperationContext, request: CaptureInput, source: SourceRevision): Promise<RecordRef | undefined>;
   cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
   readClaimLineage(context: OperationContext): Promise<Claim[]>;
+  queryClaims(context: OperationContext, query?: ClaimQuery): Promise<ActiveClaim[]>;
+  listSources(context: OperationContext): Promise<SourceRevision[]>;
+  listDecisions(context: OperationContext): Promise<Decision[]>;
+  listWorkLog(context: OperationContext): Promise<WorkLogEntry[]>;
+  readHandoffReviews(context: OperationContext): Promise<Review[]>;
+  createReview(context: OperationContext, review: Review): Promise<Review>;
+  readReplayHistory(context: OperationContext, decisionId: string, condition?: Condition): Promise<RecordRef[]>;
   correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims: readonly ActiveClaim[], requestKey?: string, attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision>;
   recordWork(context: OperationContext, entry: WorkLogEntry): Promise<WorkLogEntry>;
   recordDecision(context: OperationContext, decision: Decision): Promise<Decision>;
   listReviews(context: OperationContext, filter: ReviewFilter): Promise<Review[]>;
   updateReview(context: OperationContext, review: Review, expectedState: Review['state']): Promise<Review>;
 }
+export type MemoryViewStorage = Pick<StorageProvider, 'queryClaims' | 'listSources' | 'cite' | 'readClaimLineage'
+  | 'listDecisions' | 'recordDecision' | 'listReviews' | 'updateReview' | 'createReview' | 'readReplayHistory'
+  | 'recordWork' | 'listWorkLog' | 'readHandoffReviews'>;
+
 export interface CaptureProvider extends Provider {
   extract(context: OperationContext, source: SourceRevision): Promise<ClaimDraft[]>;
 }
@@ -286,6 +297,9 @@ export const providerResultSchemas = {
   storage: {
     capture: sourceRevisionSchema, findCaptureReceipt: recordRefSchema.optional(), cite: sourceRevisionSchema,
     readClaimLineage: z.array(claimSchema), correct: sourceRevisionSchema,
+    queryClaims: z.array(activeClaimSchema), listSources: z.array(sourceRevisionSchema),
+    listDecisions: z.array(decisionSchema), listWorkLog: z.array(workLogEntrySchema),
+    readHandoffReviews: z.array(reviewSchema), createReview: reviewSchema, readReplayHistory: z.array(recordRefSchema),
     recordWork: workLogEntrySchema, recordDecision: decisionSchema,
     listReviews: z.array(reviewSchema), updateReview: reviewSchema,
   },

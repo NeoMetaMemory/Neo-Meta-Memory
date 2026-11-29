@@ -2,7 +2,7 @@ import { MemoryError } from '@nmm/contracts';
 import type { JsonValue, SourceRevision } from '@nmm/contracts';
 import { scanJsonSecrets, scanSecrets } from './secrets.js';
 
-export type SourceProvenance = Pick<SourceRevision, 'id' | 'revision' | 'scope' | 'sourceKind' | 'author' | 'recordedAt'>;
+export type SourceProvenance = Pick<SourceRevision, 'id' | 'scope' | 'sourceKind'> & Partial<Pick<SourceRevision, 'revision' | 'author' | 'recordedAt'>>;
 
 // UTS #39 confusables (18.0.0) whose single-character skeleton is a delimiter,
 // plus visual bracket punctuation used as alternative source/citation markers.

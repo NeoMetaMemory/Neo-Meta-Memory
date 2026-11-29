@@ -1,7 +1,11 @@
-import type { Scope } from '@nmm/contracts';
-import { captureManifest, deterministicCapture, rejectingSecretScanner, scannerManifest } from '@nmm/capture';
+import { MemoryError } from '@nmm/contracts';
+import type { Scope, MemoryViewStorage, OperationContext, RecordRef } from '@nmm/contracts';
+import { captureManifest, deterministicCapture, rejectingSecretScanner, scannerManifest, scanSecrets, scanJsonSecrets, wrapUntrustedContent } from '@nmm/capture';
 import { LibsqlStorage, storageManifest } from '@nmm/storage-libsql';
-import { ProviderRegistry } from './registry.js';
+import { createKeywordProvider, createWikiProvider, retrievalManifest, wikiManifest } from '@nmm/retrieval-keyword';
+import { createDecisionReviewProvider, decisionReviewManifest, reviewCapture, evaluateCondition } from '@nmm/decision-review';
+import { createHandoffProvider, handoffManifest } from '@nmm/handoff';
+import { ProviderRegistry, scopeKey } from './registry.js';
 
 /** First-party composition root. Only the capture pipeline receives the attestation identity. */
 export function createCaptureHost(directory: string, companySystemOfRecord: Readonly<Record<string, { readonly sourceKinds: readonly string[]; readonly ingestionRoles: readonly string[] }>>) {
@@ -12,15 +16,64 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
   const ingestionRoles = (companyId: string): readonly string[] => policies.get(companyId)?.ingestionRoles ?? [];
   const capability = Object.freeze(Object.create(null) as object);
   const storage = new LibsqlStorage(directory, { systemOfRecordKinds, ingestionRoles, systemCaptureCapability: capability });
+  const reviewQueues = new Map<string, Promise<void>>();
+  // Only a successful host capture can enter this internal, project-scoped review path.
+  const afterCapture = async (context: OperationContext, ref: RecordRef): Promise<void> => {
+    const key = scopeKey(context.scope);
+    const previous = reviewQueues.get(key) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(async () => {
+      if (!await registry.subscriptionAvailable(context.scope, decisionReviewManifest.id)) return;
+      const internal: OperationContext = { scope: context.scope, assignment: {
+        ...context.assignment, operations: ['read', 'review'], readScopes: [],
+      } };
+      await reviewCapture(viewStorage, internal, ref);
+    });
+    reviewQueues.set(key, next);
+    try { await next; } finally { if (reviewQueues.get(key) === next) reviewQueues.delete(key); }
+  };
   const registry = new ProviderRegistry({
     [storageManifest.id]: '@nmm/storage-libsql',
     [captureManifest.id]: '@nmm/capture',
     [scannerManifest.id]: '@nmm/capture',
-  }, undefined, undefined, { capability, deterministicProvider: deterministicCapture, storage, systemOfRecordKinds, ingestionRoles });
+    [retrievalManifest.id]: { packageName: '@nmm/retrieval-keyword', approvedCapabilities: { retrieval: ['keyword'] } },
+    [wikiManifest.id]: '@nmm/retrieval-keyword',
+    [decisionReviewManifest.id]: '@nmm/decision-review',
+    [handoffManifest.id]: '@nmm/handoff',
+  }, undefined, undefined, { capability, deterministicProvider: deterministicCapture, storage, systemOfRecordKinds, ingestionRoles, afterCapture });
+  const viewStorage: MemoryViewStorage = {
+    queryClaims: (ctx, query) => registry.runRequired(ctx.scope, 'storage', p => p.queryClaims(ctx, query)),
+    listSources: ctx => registry.runRequired(ctx.scope, 'storage', p => p.listSources(ctx)),
+    cite: (ctx, ref, asOf) => registry.runRequired(ctx.scope, 'storage', p => p.cite(ctx, ref, asOf)),
+    readClaimLineage: ctx => registry.runRequired(ctx.scope, 'storage', p => p.readClaimLineage(ctx)),
+    listDecisions: ctx => registry.runRequired(ctx.scope, 'storage', p => p.listDecisions(ctx)),
+    recordDecision: (ctx, decision) => registry.runRequired(ctx.scope, 'storage', p => p.recordDecision(ctx, decision)),
+    listReviews: (ctx, filter) => registry.runRequired(ctx.scope, 'storage', p => p.listReviews(ctx, filter)),
+    updateReview: (ctx, review, state) => registry.runRequired(ctx.scope, 'storage', p => p.updateReview(ctx, review, state)),
+    createReview: (ctx, review) => registry.runRequired(ctx.scope, 'storage', p => p.createReview(ctx, review)),
+    readReplayHistory: (ctx, id, condition) => registry.runRequired(ctx.scope, 'storage', p => p.readReplayHistory(ctx, id, condition)),
+    recordWork: (ctx, entry) => registry.runRequired(ctx.scope, 'storage', p => p.recordWork(ctx, entry)),
+    listWorkLog: ctx => registry.runRequired(ctx.scope, 'storage', p => p.listWorkLog(ctx)),
+    readHandoffReviews: ctx => registry.runRequired(ctx.scope, 'storage', p => p.readHandoffReviews(ctx)),
+  };
+  const retrieval = createKeywordProvider(viewStorage);
+  const wiki = createWikiProvider(viewStorage, wrapUntrustedContent);
+  const decisionReview = createDecisionReviewProvider(viewStorage, value => {
+    if (scanJsonSecrets(value).length) throw new MemoryError('INVALID', 'Decision or review requires secret handling');
+  });
+  const handoff = createHandoffProvider(viewStorage, scanSecrets, wrapUntrustedContent, (decisions, claims) =>
+    decisions.filter(decision => decision.condition && !decisions.some(other => other.id === decision.id && other.revision > decision.revision))
+      .flatMap(decision => evaluateCondition(decision.condition!, claims).pendingPremises.flatMap(premise => {
+        const claim = claims.find(item => item.id === premise.claimRef.id && item.revision === premise.claimRef.revision);
+        return claim && 'recordedAt' in claim ? [{ ...premise, scope: claim.scope, decisionId: decision.id, recordedAt: claim.recordedAt }] : [];
+      })));
   const registerScope = (scope: Scope) => {
     registry.register(scope, storageManifest, { storage }, '@nmm/storage-libsql');
     registry.register(scope, captureManifest, { capture: deterministicCapture }, '@nmm/capture');
     registry.register(scope, scannerManifest, { secretScanner: rejectingSecretScanner }, '@nmm/capture');
+    registry.register(scope, retrievalManifest, { retrieval }, '@nmm/retrieval-keyword');
+    registry.register(scope, wikiManifest, { wiki }, '@nmm/retrieval-keyword');
+    registry.register(scope, decisionReviewManifest, { decisionReview }, '@nmm/decision-review');
+    registry.register(scope, handoffManifest, { handoff }, '@nmm/handoff');
   };
   return { registry, storage, registerScope };
 }
