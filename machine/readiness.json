@@ -54,7 +54,8 @@
       "id": "NMM-7",
       "milestone": "M1",
       "title": "Keyword recall, cards, token budget, cite",
-      "status": "in_progress"
+      "status": "in_progress",
+      "note": "NMM-7a merged: scoped keyword ranking with a runtime WeakMap authorization brand (packages/retrieval-keyword), and budgeted recall rendering (apps/recall) whose full response fits the budget exactly (o200k_base x 1.10; 650 randomized probes, no overruns). Secret scanning covers every emitted field, and provider locators are confined to the untrusted wrapper. Untrusted escaping in packages/capture is now lossless: reversible numeric references, NFKC-based neutralization of delimiter confusables, and a new unescapeContent(). Three review rounds; final round verified by the PM (regression tests fail without the fixes). PM rerun: 262 vitest and 21 node tests. Remaining: NMM-7b, retrieval and wiki providers registered with the host so the server's recall stops returning PROVIDER_UNAVAILABLE. The server must pass the margin-adjusted budget (floor(budget / 1.10)) and render with safetyFactor 1, so records aren't excluded twice."
     },
     {
       "id": "NMM-8",
