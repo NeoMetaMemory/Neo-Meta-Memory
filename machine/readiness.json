@@ -82,7 +82,8 @@
       "id": "NMM-11",
       "milestone": "M1",
       "title": "Seed fixture, trace output, tests T1-T3 and T9",
-      "status": "not_started"
+      "status": "done",
+      "note": "One command seeds and runs the M1 scenario offline through the real MemoryService, local issuer and encrypted storage: pnpm nmm fixture run --data-dir <new dir> (add --json for machine output). It exits non-zero if any expected outcome fails. The trace shows the source revision, trust status, condition result, decision and review owner at each step, plus company B probe results (identical to missing; NOT_FOUND for evidence and handoff). Named tests in apps/server/test/m1-acceptance.test.mjs: T1 (foreign card by ID, keyword, evidence and handoff identical to missing; median timing check; recall fits a 700-token budget); T2 (fresh worker gets 11, history cites 12, no review, handoff shows decision, alternative, open question and owner; recall is computed on read, so there is no stale page to hold); T3 (correction to 9 replayed twice: one owner review referencing the decision and the change; decision unchanged; interpretation stays proposed); T9 (expired, revoked mid-task, unregistered issuer, narrowed widening and read-only write get identical denials over MCP and HTTP; the narrowed grant works in scope); and a scan of trace and logs for tokens and key material. No defects found. PM rerun on main: 333 vitest and 48 node tests (1 skipped); fixture run by the PM from an empty directory, exit 0."
     },
     {
       "id": "NMM-12",
