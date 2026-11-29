@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, utimesSync, readdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Biscuit, BlockBuilder, PublicKey, SignatureAlgorithm } from '@biscuit-auth/biscuit-wasm';
 import { AssignmentVerifier, generateIssuerKey, issueAssignment, narrow, MemoryIssuerRegistry,
-  MemoryRevocationStore, MemoryClockStore, JsonIssuerRegistry, JsonRevocationStore, JsonClockStore } from '../dist/index.js';
+  MemoryRevocationStore, MemoryClockStore, JsonIssuerRegistry, JsonRevocationStore, JsonClockStore, initializeJsonStores } from '../dist/index.js';
 
 const keys = generateIssuerKey();
 const issuerId = randomUUID(), companyId = randomUUID(), teamId = randomUUID(), projectId = randomUUID();
@@ -141,6 +142,7 @@ test('review: malformed registry keys never reach a root callback and corrupt st
   await verifier.verify(mint(), 'read', scope);
   const dir = mkdtempSync(join(tmpdir(), 'nmm-malformed-'));
   try {
+    mkdirSync(join(dir, 'owner')); initializeJsonStores(dir);
     const store = new JsonIssuerRegistry(dir);
     store.register(issuer);
     writeFileSync(join(dir, 'issuers.json'), JSON.stringify([{ ...issuer, publicKey: 'bad' }]));
@@ -151,6 +153,7 @@ test('review: malformed registry keys never reach a root callback and corrupt st
 test('review: persisted clock rejects rollback and prevents expiry resurrection within tolerance', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'nmm-clock-'));
   try {
+    mkdirSync(join(dir, 'owner')); initializeJsonStores(dir);
     let current = now;
     const registry = new JsonIssuerRegistry(dir);
     registry.register(issuer);
@@ -202,4 +205,103 @@ test('UUID normalization, child-only revocation, and Biscuit revocation identifi
   try { revoked.revoke(biscuit.getRevocationIdentifiers()[0]); }
   finally { biscuit.free(); pub.free(); }
   await denied(verifier, root);
+});
+
+test('file stores refuse uninitialized directories and deleted state, including live verifier instances', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-missing-'));
+  try {
+    for (const Store of [JsonIssuerRegistry, JsonRevocationStore, JsonClockStore]) {
+      assert.throws(() => new Store(dir), { code: 'ENOENT' });
+    }
+    assert.deepEqual(readdirSync(dir), []);
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    assert.throws(() => initializeJsonStores(dir), { code: 'EEXIST' });
+    const registry = new JsonIssuerRegistry(dir);
+    const revoked = new JsonRevocationStore(dir);
+    const clock = new JsonClockStore(dir);
+    registry.register(issuer);
+    const v = new AssignmentVerifier(registry, revoked, clock, { clock: () => now });
+    const token = mint();
+    await v.verify(token, 'read', scope);
+    for (const [file, Store] of [['issuers.json', JsonIssuerRegistry], ['revocations.json', JsonRevocationStore], ['clock.json', JsonClockStore]]) {
+      const path = join(dir, file);
+      const original = readFileSync(path);
+      rmSync(path);
+      await denied(v, token);
+      assert.throws(() => new Store(dir), { code: 'ENOENT' });
+      assert.equal(existsSync(path), false);
+      writeFileSync(path, original);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('file stores reject authentic older snapshots and modified MACs across restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-generation-'));
+  try {
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    const registry = new JsonIssuerRegistry(dir);
+    registry.register(issuer);
+    const revoked = new JsonRevocationStore(dir);
+    const clock = new JsonClockStore(dir);
+    const a = assignment();
+    const token = mint(a);
+    const v = new AssignmentVerifier(registry, revoked, clock, { clock: () => now });
+    await v.verify(token, 'read', scope);
+    const cases = [
+      ['clock.json', JsonClockStore, () => clock.observe(now + 1000, 5000), token],
+      ['revocations.json', JsonRevocationStore, () => revoked.revoke(a.id), token],
+      ['issuers.json', JsonIssuerRegistry, () => registry.revoke(issuerId), mint()],
+    ];
+    for (const [file, Store, advance, probe] of cases) {
+      await v.verify(probe, 'read', scope);
+      const path = join(dir, file);
+      const old = readFileSync(path);
+      advance();
+      const current = readFileSync(path);
+      assert.equal(JSON.parse(current).generation, JSON.parse(old).generation + 1);
+      writeFileSync(path, old);
+      assert.throws(() => new Store(dir), /generation mismatch/);
+      await denied(v, probe);
+      const damaged = JSON.parse(current);
+      damaged.mac = (damaged.mac[0] === '0' ? '1' : '0') + damaged.mac.slice(1);
+      writeFileSync(path, JSON.stringify(damaged));
+      assert.throws(() => new Store(dir), /MAC/);
+      writeFileSync(path, current);
+    }
+    rmSync(join(dir, 'owner', 'clock.json.anchor'));
+    assert.throws(() => new JsonClockStore(dir), { code: 'ENOENT' });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('clock does not rewrite unchanged high-water marks and dead or incomplete locks recover', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-lock-'));
+  try {
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    const clock = new JsonClockStore(dir);
+    clock.observe(now, 5000);
+    const path = join(dir, 'clock.json');
+    const original = readFileSync(path);
+    assert.equal(clock.observe(now - 1000, 5000), now);
+    assert.equal(clock.observe(now - 6000, 5000), undefined);
+    assert.deepEqual(readFileSync(path), original);
+    const dead = spawnSync(process.execPath, ['-e', '']);
+    assert.equal(dead.status, 0);
+    const lock = join(dir, 'revocations.json.lock');
+    writeFileSync(lock, JSON.stringify({ pid: dead.pid, timestamp: Date.now() }));
+    writeFileSync(lock + '.recovery', JSON.stringify({ pid: dead.pid, timestamp: Date.now() }));
+    const revoked = new JsonRevocationStore(dir);
+    assert.equal(existsSync(lock), false);
+    assert.equal(existsSync(lock + '.recovery'), false);
+    writeFileSync(lock, '');
+    const old = new Date(Date.now() - 120000);
+    utimesSync(lock, old, old);
+    const id = randomUUID();
+    revoked.revoke(id);
+    assert.equal(revoked.hasAny([id]), true);
+    assert.equal(existsSync(lock), false);
+    assert.equal(existsSync(lock + '.recovery'), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

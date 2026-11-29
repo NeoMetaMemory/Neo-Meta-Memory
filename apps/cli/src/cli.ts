@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, readdirSync, writeFileSync, lstatSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -15,7 +15,7 @@ try {
   };
   auth = await import('@nmm/auth');
 } finally { console.log = originalLog; }
-const { AssignmentVerifier, generateIssuerKey, issueAssignment, JsonClockStore, JsonIssuerRegistry, JsonRevocationStore, narrow } = auth;
+const { AssignmentVerifier, generateIssuerKey, issueAssignment, JsonClockStore, JsonIssuerRegistry, JsonRevocationStore, initializeJsonStores, narrow } = auth;
 import type { NarrowOptions } from '@nmm/auth';
 
 type OwnerKey = ReturnType<typeof generateIssuerKey> & { id: string };
@@ -27,22 +27,33 @@ function nonnegative(value: string): number {
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error('Invalid integer');
   return Number(value);
 }
+function limit(name: string, fallback: number): number {
+  const value = process.env[name];
+  return value === undefined ? fallback : nonnegative(value);
+}
+function budget(value: string): number {
+  const amount = nonnegative(value);
+  if (amount > limit('NMM_MAX_BUDGET', 1_000_000)) throw new Error('Budget exceeds limit');
+  return amount;
+}
 function expiry(value: string): string {
   const match = /^(\d+)(s|m|h|d)?$/.exec(value);
   if (!match?.[1]) throw new Error('Invalid TTL');
   const units: Record<string, number> = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
   const duration = nonnegative(match[1]) * units[match[2] ?? 's']!;
-  if (!Number.isSafeInteger(duration) || duration <= 0) throw new Error('Invalid TTL');
+  if (!Number.isSafeInteger(duration) || duration <= 0 || duration > limit('NMM_MAX_TTL_SECONDS', 30 * 86400) * 1000) throw new Error('Invalid TTL');
   return new Date(Date.now() + duration).toISOString();
 }
 // Absolute System32 paths: shells such as Git Bash put GNU whoami ahead of the Windows tool on PATH.
 const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
 function protectDirectory(directory: string) {
-  if (process.platform !== 'win32') return;
+  if (process.platform !== 'win32') { chmodSync(directory, 0o700); return; }
   const user = execFileSync(join(system32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true });
   const sid = user.match(/S-1-[0-9-]+/)?.[0];
   if (!sid) throw new Error('Cannot determine owner SID');
-  // New directory only: grant the current user first, then remove inherited access.
+  // Initialization requires an empty directory. Reset explicit ACLs before
+  // granting the current user and removing inherited access.
+  execFileSync(join(system32, 'icacls.exe'), [directory, '/reset'], { stdio: 'pipe', windowsHide: true });
   execFileSync(join(system32, 'icacls.exe'), [directory, '/grant:r', '*' + sid + ':(OI)(CI)F', '/inheritance:r'], { stdio: 'pipe', windowsHide: true });
 }
 function owner(directory: string): OwnerKey {
@@ -56,7 +67,22 @@ function bearer(value: string | undefined): string {
 const string = { type: 'string' } as const;
 const globalOptions = { 'data-dir': string };
 async function main() {
-  const [group, command, ...args] = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+  if (argv.length === 0 || argv.includes('-h') || argv.includes('--help')) {
+    console.log([
+      'Usage: nmm <issuer|assignment> <command> [options]',
+      '  issuer init | register --company ID [--id ID --public-key HEX] | revoke --id ID',
+      '  assignment issue --company ID --team ID --project ID --role ROLE --ops OPS --budget N --ttl DURATION [--subject SUBJECT]',
+      '  assignment narrow [--project ID] [--ops OPS] [--budget N] [--ttl DURATION | --expires-at DATE]',
+      '  assignment verify --op OP --company ID [--team ID] [--project ID]',
+      '  assignment revoke --id ID',
+      '  --data-dir PATH   --help, -h',
+      '  Narrow and verify accept bearer input on stdin or --token.',
+      '  Limits: NMM_MAX_TTL_SECONDS (2592000), NMM_MAX_BUDGET (1000000).',
+    ].join('\n'));
+    return;
+  }
+  const [group, command, ...args] = argv;
   const action = group + ' ' + command;
   const options: Record<string, typeof string> = {
     'issuer init': {},
@@ -72,13 +98,15 @@ async function main() {
   const { values } = parseArgs({ args, options: config, strict: true, allowPositionals: false });
   const directory = resolve(values['data-dir'] ?? process.env.NMM_DATA_DIR ?? join(homedir(), '.nmm'));
   if (action === 'issuer init') {
-    const created = mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (created !== undefined) protectDirectory(directory);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if (!lstatSync(directory).isDirectory() || readdirSync(directory).length !== 0) throw new Error('Data directory must be empty');
+    protectDirectory(directory);
     const keyDir = join(directory, 'owner');
     mkdirSync(keyDir, { mode: 0o700 });
     protectDirectory(keyDir);
     const keys = { id: randomUUID(), ...generateIssuerKey() };
     writeFileSync(join(keyDir, 'issuer.json'), JSON.stringify(keys) + '\n', { mode: 0o600, flag: 'wx' });
+    initializeJsonStores(directory);
     console.log(keys.publicKey);
     return;
   }
@@ -86,9 +114,13 @@ async function main() {
     const restrictions: NarrowOptions = {};
     if (values.project !== undefined) restrictions.project = values.project;
     if (values.ops !== undefined) restrictions.operations = values.ops.split(',').map(op => operationSchema.parse(op));
-    if (values.budget !== undefined) restrictions.tokenBudget = nonnegative(values.budget);
+    if (values.budget !== undefined) restrictions.tokenBudget = budget(values.budget);
     if (values['expires-at'] !== undefined && values.ttl !== undefined) throw new Error('Choose expiry or TTL');
-    if (values['expires-at'] !== undefined) restrictions.expiresAt = values['expires-at'];
+    if (values['expires-at'] !== undefined) {
+      const duration = Date.parse(values['expires-at']) - Date.now();
+      if (!Number.isFinite(duration) || duration > limit('NMM_MAX_TTL_SECONDS', 30 * 86400) * 1000) throw new Error('Expiry exceeds limit');
+      restrictions.expiresAt = values['expires-at'];
+    }
     if (values.ttl !== undefined) restrictions.expiresAt = expiry(values.ttl);
     console.log(narrow(bearer(values.token), restrictions));
     return;
@@ -109,7 +141,7 @@ async function main() {
     const a = assignmentSchema.parse({
       id: randomUUID(), issuerId: keys.id, subject: values.subject ?? 'local-owner',
       companyId: required(values.company), teamId: required(values.team), projectId: required(values.project),
-      role: required(values.role), operations: required(values.ops).split(','), tokenBudget: nonnegative(required(values.budget)),
+      role: required(values.role), operations: required(values.ops).split(','), tokenBudget: budget(required(values.budget)),
       expiresAt: expiry(required(values.ttl)),
     });
     const registered = registry.get(keys.id);
