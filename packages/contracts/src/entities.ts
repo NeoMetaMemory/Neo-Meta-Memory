@@ -105,6 +105,7 @@ export const activeClaimSchema = z.object({
   evidence: evidenceRefSchema,
   supersedes: recordRefSchema.optional(),
 }).strict();
+export type ActiveClaim = z.infer<typeof activeClaimSchema>;
 export const redactedClaimSchema = tombstoneSchema.extend({
   id: idSchema,
   scope: scopeSchema,
