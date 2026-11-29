@@ -14,6 +14,25 @@ pnpm.cmd install
 pnpm.cmd exec tsc -b
 ```
 
+## HTTP OpenAPI contract
+
+[`openapi.json`](./openapi.json) is the versioned OpenAPI 3.1 contract for the loopback HTTP API.
+Regenerate it from the workspace root after changing the HTTP routes, Zod schemas or server package version:
+
+```powershell
+pnpm.cmd exec tsc -b
+pnpm.cmd --filter @nmm/server openapi
+```
+
+Commit the regenerated file. `pnpm.cmd check` checks it against the generator and the HTTP router.
+The schemas are generated with `zod-to-json-schema` from the server's request and response contracts.
+Runtime validation remains authoritative for custom Zod refinements: timestamp validity and period ordering,
+condition operator/value compatibility, review state and unique triggering revisions, work-log scope/project
+matching, and forbidden JSON keys (also rejected by the HTTP JSON parser). UUIDs are normalized to lowercase
+at runtime. The standard `date-time` format annotation may differ from Zod's accepted offset syntax.
+The HTTP API receives the assignment in its bearer header. Clients should read the token from
+`NMM_ASSIGNMENT_FILE` or `NMM_ASSIGNMENT`, never pass it on the command line.
+
 ## 1. Initialize Data Directory and Issue an Assignment (`@nmm/cli`)
 
 ```powershell
