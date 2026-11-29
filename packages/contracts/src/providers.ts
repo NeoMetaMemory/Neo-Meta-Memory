@@ -70,6 +70,7 @@ export interface HandoffResult {
 export interface StorageProvider extends Provider {
   capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string, claims: readonly ActiveClaim[]): Promise<SourceRevision>;
   cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
+  readClaimLineage(context: OperationContext): Promise<Claim[]>;
   correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims: readonly ActiveClaim[]): Promise<SourceRevision>;
   recordWork(context: OperationContext, entry: WorkLogEntry): Promise<WorkLogEntry>;
   recordDecision(context: OperationContext, decision: Decision): Promise<Decision>;
@@ -174,8 +175,8 @@ export const credentialExecutorResultSchema = z.string().optional();
 
 export const providerResultSchemas = {
   storage: {
-    capture: sourceRevisionSchema, cite: sourceRevisionSchema, correct: sourceRevisionSchema,
-    recordWork: workLogEntrySchema, recordDecision: decisionSchema,
+    capture: sourceRevisionSchema, cite: sourceRevisionSchema, readClaimLineage: z.array(claimSchema),
+    correct: sourceRevisionSchema, recordWork: workLogEntrySchema, recordDecision: decisionSchema,
     listReviews: z.array(reviewSchema), updateReview: reviewSchema,
   },
   capture: { capture: sourceRevisionSchema, correct: sourceRevisionSchema },

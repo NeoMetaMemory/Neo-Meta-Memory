@@ -221,6 +221,12 @@ importers:
         specifier: ^7.7.2
         version: 7.8.6
     devDependencies:
+      '@nmm/decision-review':
+        specifier: workspace:*
+        version: link:../decision-review
+      '@nmm/storage-libsql':
+        specifier: workspace:*
+        version: link:../storage-libsql
       '@types/semver':
         specifier: ^7.7.1
         version: 7.8.0

@@ -1,9 +1,16 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryError } from '@nmm/contracts';
 import type {
-  Manifest, OperationContext, ProviderBindings, ProviderRole, RetrievalMatch, RetrievalQuery, Scope, SourceRevision, StorageProvider,
+  ActiveClaim, Claim, Event, Manifest, OperationContext, ProviderBindings, ProviderRole,
+  RetrievalMatch, RetrievalQuery, Scope, SourceRevision, StorageProvider,
 } from '@nmm/contracts';
+import { evaluateCondition, reduceReviewLifecycle } from '@nmm/decision-review';
+import { LibsqlStorage } from '@nmm/storage-libsql';
+import { sha256 } from '../../storage-libsql/dist/database.js';
 import { ProviderRegistry as HostRegistry } from '../src/index.js';
 
 const scope: Scope = { level: 'project', companyId: randomUUID(), teamId: randomUUID(), projectId: randomUUID() };
@@ -48,7 +55,7 @@ function sourceRevision(): SourceRevision {
 function storage(isAvailable = true): StorageProvider {
   return {
     isAvailable: () => isAvailable,
-    capture: vi.fn(), cite: vi.fn(async () => sourceRevision()), correct: vi.fn(), recordWork: vi.fn(),
+    capture: vi.fn(), cite: vi.fn(async () => sourceRevision()), readClaimLineage: vi.fn(async () => []), correct: vi.fn(), recordWork: vi.fn(),
     recordDecision: vi.fn(), listReviews: vi.fn(), updateReview: vi.fn(),
   };
 }
@@ -489,5 +496,136 @@ describe('ADR 0002 provider integrity', () => {
     Object.defineProperty(binding, 'cite', { get() { throw new MemoryError('INVALID', 'getter failure'); } });
     await expect(registry.runRequired(scope, 'storage', provider => provider.cite(context, match('source').evidenceRef)))
       .rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+  });
+
+  it('validates, reconstructs, scope-checks, and enforces read grants on readClaimLineage through real encrypted storage', async () => {
+    const registry = new ProviderRegistry();
+    const rawClaim: ActiveClaim = {
+      id: randomUUID(), scope, revision: 1, type: 'outcome', metric: 'inquiries', subject: 'campaign',
+      value: 12, units: 'count', validPeriod: { start: '2026-11-01T00:00:00Z', end: '2026-12-01T00:00:00Z' },
+      recordedAt: '2026-11-29T00:00:00Z', author: { kind: 'person', subject: 'worker', assignmentId: context.assignment.id },
+      trustStatus: 'confirmed', conflicted: false, evidence: { id: randomUUID(), revision: 1, locator: '$.value' },
+    };
+    const leakedForeignClaim: Claim = { ...rawClaim, id: randomUUID(), scope: foreignScope };
+
+    // 1. Detached reconstruction + invalid/leaked foreign claim rejection on mocked storage
+    registry.register(scope, manifest('storage', 'storage'), {
+      storage: { ...storage(), readClaimLineage: vi.fn(async () => [rawClaim]) },
+    });
+    const detached = await registry.readClaimLineage(context);
+    expect(detached).toEqual([rawClaim]);
+    expect(detached[0]).not.toBe(rawClaim);
+    rawClaim.value = 999;
+    expect((detached[0] as ActiveClaim).value).toBe(12);
+
+    // Without 'read' permission or with foreign assignment -> NOT_FOUND
+    const noReadCtx: OperationContext = { ...context, assignment: { ...context.assignment, operations: [] } };
+    await expect(registry.readClaimLineage(noReadCtx)).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    const foreignCtx: OperationContext = {
+      scope: foreignScope,
+      assignment: { ...context.assignment, projectId: foreignScope.projectId, operations: ['read'] },
+    };
+    await expect(registry.readClaimLineage({ ...foreignCtx, scope })).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+
+    // Leaked foreign claim inside provider output -> rejected by host scope-check
+    registry.disable(scope, 'storage');
+    registry.register(scope, manifest('storage', 'storage'), {
+      storage: { ...storage(), readClaimLineage: vi.fn(async () => [rawClaim, leakedForeignClaim]) },
+    });
+    await expect(registry.readClaimLineage(context)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+
+    // Invalid claim shape -> rejected by z.array(claimSchema)
+    registry.disable(scope, 'storage');
+    registry.register(scope, manifest('storage', 'storage'), {
+      storage: { ...storage(), readClaimLineage: vi.fn(async () => [{ invalid: true } as unknown as Claim]) },
+    });
+    await expect(registry.readClaimLineage(context)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+
+    // 2. Real encrypted LibsqlStorage wired into ProviderRegistry for two isolated projects + lifecycle check
+    const dir = mkdtempSync(join(tmpdir(), 'nmm-host-storage-'));
+    const realStorage = new LibsqlStorage(dir);
+    try {
+      const projACtx: OperationContext = {
+        scope,
+        assignment: {
+          ...context.assignment,
+          operations: ['read', 'capture', 'correct', 'decide', 'review', 'redact'],
+        },
+      };
+      const projBCtx: OperationContext = {
+        scope: foreignScope,
+        assignment: {
+          ...context.assignment,
+          id: randomUUID(),
+          projectId: foreignScope.projectId,
+          operations: ['read', 'capture', 'correct', 'decide', 'review', 'redact'],
+        },
+      };
+      await realStorage.initializeCompany(scope.companyId);
+
+      const makeCapture = (targetCtx: OperationContext, value: number, claimId = randomUUID()) => {
+        const payload = { value };
+        const sourceId = randomUUID();
+        const src: SourceRevision = {
+          id: sourceId, scope: targetCtx.scope, revision: 1, recordedAt: '2026-11-29T08:00:00Z',
+          hash: sha256(JSON.stringify(payload)),
+          author: { kind: 'agent', subject: targetCtx.assignment.subject, assignmentId: targetCtx.assignment.id },
+          sourceKind: 'report', payload,
+        };
+        const ev: Event = {
+          id: randomUUID(), scope: targetCtx.scope, type: 'source.captured', version: 1,
+          recordRef: { id: sourceId, revision: 1 },
+        };
+        const claim: ActiveClaim = {
+          id: claimId, scope: targetCtx.scope, revision: 1, type: 'outcome', metric: 'inquiries', subject: 'campaign',
+          value, units: 'count', validPeriod: { start: '2026-11-01T00:00:00Z', end: '2026-12-01T00:00:00Z' },
+          recordedAt: '2026-11-29T08:00:00Z', author: src.author, trustStatus: 'proposed', conflicted: false,
+          evidence: { id: sourceId, revision: 1, locator: '$.value' },
+        };
+        return { src, ev, claim };
+      };
+
+      const capA = makeCapture(projACtx, 12);
+      const capB = makeCapture(projBCtx, 99);
+      await realStorage.capture(projACtx, capA.src, capA.ev, 'req-a', [capA.claim]);
+      await realStorage.capture(projBCtx, capB.src, capB.ev, 'req-b', [capB.claim]);
+      await realStorage.redact(projBCtx, { id: capB.claim.id, revision: 1 }, 'sensitive');
+
+      const hostRegistry = new ProviderRegistry();
+      hostRegistry.register(scope, manifest('storage', 'storage'), { storage: realStorage });
+      hostRegistry.register(foreignScope, manifest('storage', 'storage'), { storage: realStorage });
+
+      const lineageA = await hostRegistry.readClaimLineage(projACtx);
+      expect(lineageA).toHaveLength(1);
+      expect(lineageA[0]?.id).toBe(capA.claim.id);
+      expect(lineageA.some(item => item.scope.level === 'project' && item.scope.projectId === foreignScope.projectId)).toBe(false);
+
+      const lineageB = await hostRegistry.readClaimLineage(projBCtx);
+      expect(lineageB).toHaveLength(1);
+      expect(lineageB[0]?.id).toBe(capB.claim.id);
+      expect('type' in lineageB[0]!).toBe(false);
+
+      // Foreign project context trying to read Project A's lineage through host is rejected
+      await expect(hostRegistry.readClaimLineage({ ...projBCtx, scope })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      await expect(hostRegistry.runOperation(scope, 'readClaimLineage', () =>
+        hostRegistry.runRequired(scope, 'storage', p => p.readClaimLineage({ ...projBCtx, scope }))))
+        .rejects.toMatchObject({ code: 'NOT_FOUND' });
+
+      // Redacted lineage from Project B cannot affect Project A condition evaluation
+      expect(evaluateCondition({
+        metric: 'inquiries', subject: 'campaign', operator: '>=', value: 10, units: 'count',
+        period: { start: '2026-11-01T00:00:00Z', end: '2026-12-01T00:00:00Z' }, aggregation: 'latest',
+      }, lineageA).pendingPremises).toEqual([]);
+      expect(reduceReviewLifecycle({
+        id: randomUUID(), scope, revision: 1, recordedAt: '2026-11-29T08:00:00Z',
+        owner: 'owner', status: 'approved', action: 'repeat', evidenceRefs: [], alternatives: ['pause'],
+      }, null, {
+        triggeringRevision: { id: capA.claim.id, revision: 1 }, recordedAt: '2026-11-29T08:00:00Z',
+        trustStatus: 'proposed', materialChange: true,
+      }, []).action).toBe('no-op');
+    } finally {
+      await realStorage.close();
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows native lock cleanup */ }
+    }
   });
 });
