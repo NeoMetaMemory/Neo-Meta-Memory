@@ -87,6 +87,27 @@ function bindingContext(entry: Registration, context: OperationContext): Operati
   return deepFreeze({ assignment: structuredClone(context.assignment), scope: structuredClone(entry.scope) });
 }
 
+/** True when `record` is the requested scope or lies inside it (company contains teams contain projects). */
+function scopeWithin(record: Scope, requested: Scope): boolean {
+  if (record.companyId !== requested.companyId) return false;
+  if (requested.level === 'company') return true;
+  if (record.level === 'company' || record.teamId !== requested.teamId) return false;
+  if (requested.level === 'team') return true;
+  return record.level === 'project' && record.projectId === requested.projectId;
+}
+
+/**
+ * Defense in depth: a provider that returns a record outside the verified scope is treated as unavailable,
+ * so no caller can receive it even if the provider ignores the scope on its context.
+ */
+function requireWithinScope(requested: Scope, records: Iterable<{ readonly scope: Scope }>): void {
+  for (const record of records) {
+    if (!scopeWithin(record.scope, requested)) {
+      throw new MemoryError('PROVIDER_UNAVAILABLE', 'Provider returned a record outside the verified scope');
+    }
+  }
+}
+
 function authorizeContext(
   context: OperationContext,
   operation: Assignment['operations'][number],
@@ -408,14 +429,16 @@ export class ProviderRegistry {
     if (!assignment.success || !selected.success) throw new MemoryError('NOT_FOUND');
     const grant = assignment.data;
     const scope: Scope = { level: 'project', companyId: grant.companyId, teamId: grant.teamId, projectId: grant.projectId };
-    if (!grant.operations.includes('capture') || scopeKey(selected.data) !== scopeKey(scope)) {
+    // A correction needs only `correct`; a first capture needs only `capture`. Decide before validating the body.
+    const correcting = typeof input === 'object' && input !== null && Reflect.get(input, 'previous') !== undefined;
+    if (!grant.operations.includes(correcting ? 'correct' : 'capture') || scopeKey(selected.data) !== scopeKey(scope)) {
       throw new MemoryError('NOT_FOUND');
     }
     const requestContext = snapshot({ assignment: grant, scope });
     const parsed = captureInputSchema.safeParse(input);
     if (!parsed.success) throw new MemoryError('INVALID', 'Invalid capture input');
     const request = snapshot(parsed.data);
-    if (request.previous && !grant.operations.includes('correct')) throw new MemoryError('NOT_FOUND');
+    if ((request.previous !== undefined) !== correcting) throw new MemoryError('INVALID', 'Invalid capture input');
     return this.runOperation(scope, request.previous ? 'correct' : 'capture', async () => {
       const sanitized = await this.runRequired(scope, 'secretScanner', async scanner => {
         // Scan metadata as well as source content. The request key is hashed by storage.
@@ -444,7 +467,8 @@ export class ProviderRegistry {
       const captureEntry = captureEntries[0]!;
       const deterministic = captureEntry.providers.capture === this.#captureTrust?.deterministicProvider;
       const drafts = await this.facade(captureEntry, 'capture').extract(requestContext, source);
-      const eligible = deterministic && source.sourceKind !== 'agent-note' &&
+      // System confirmation is a capture authority: a correct-only assignment keeps its claims proposed.
+      const eligible = deterministic && grant.operations.includes('capture') && source.sourceKind !== 'agent-note' &&
         this.#captureTrust?.systemOfRecordKinds(scope.companyId).includes(source.sourceKind) &&
         this.#captureTrust.ingestionRoles(scope.companyId).includes(grant.role) &&
         source.payload !== null && typeof source.payload === 'object' && !Array.isArray(source.payload) &&
@@ -554,8 +578,11 @@ export class ProviderRegistry {
           ...(parsedAsOf.data.recordedAt !== undefined ? { recordedAt: parsedAsOf.data.recordedAt } : {}),
         }
       : undefined;
-    return this.runOperation(scope, 'cite', () =>
-      this.runRequired(scope, 'storage', storage => storage.cite(requestContext, snapshot(ref.data), cleanAsOf)));
+    return this.runOperation(scope, 'cite', async () => {
+      const source = await this.runRequired(scope, 'storage', storage => storage.cite(requestContext, snapshot(ref.data), cleanAsOf));
+      requireWithinScope(scope, [source]);
+      return source;
+    });
   }
 
   async recall(context: OperationContext, query: RetrievalQuery): Promise<RecallResult> {
@@ -565,7 +592,9 @@ export class ProviderRegistry {
     const tokenBudget = Math.min(parsed.data.tokenBudget, grant.tokenBudget);
     return this.runOperation(scope, 'recall', async () => {
       const matches = await this.retrieve(requestContext, { task: parsed.data.task, tokenBudget });
-      return this.runRequired(scope, 'wiki', wiki => wiki.recall(requestContext, matches, tokenBudget));
+      const result = await this.runRequired(scope, 'wiki', wiki => wiki.recall(requestContext, matches, tokenBudget));
+      requireWithinScope(scope, [...result.cards.flatMap(card => card.claims), ...result.credentials]);
+      return result;
     });
   }
 
@@ -575,8 +604,11 @@ export class ProviderRegistry {
     const parsedEntry = workInputSchema.safeParse(entry);
     if (!parsedProject.success || !parsedEntry.success) throw new MemoryError('INVALID', 'Invalid work log entry');
     if (parsedProject.data !== grant.projectId) throw new MemoryError('NOT_FOUND');
-    return this.runOperation(scope, 'recordWork', () =>
-      this.runRequired(scope, 'handoff', handoff => handoff.recordWork(requestContext, parsedProject.data, snapshot(parsedEntry.data))));
+    return this.runOperation(scope, 'recordWork', async () => {
+      const saved = await this.runRequired(scope, 'handoff', handoff => handoff.recordWork(requestContext, parsedProject.data, snapshot(parsedEntry.data)));
+      requireWithinScope(scope, [saved]);
+      return saved;
+    });
   }
 
   async handoff(context: OperationContext, projectId: string): Promise<HandoffResult> {
@@ -584,8 +616,11 @@ export class ProviderRegistry {
     const parsedProject = idSchema.safeParse(projectId);
     if (!parsedProject.success) throw new MemoryError('INVALID', 'Invalid project identifier');
     if (scope.level === 'project' && parsedProject.data !== scope.projectId) throw new MemoryError('NOT_FOUND');
-    return this.runOperation(scope, 'handoff', () =>
-      this.runRequired(scope, 'handoff', handoff => handoff.handoff(requestContext, parsedProject.data)));
+    return this.runOperation(scope, 'handoff', async () => {
+      const result = await this.runRequired(scope, 'handoff', handoff => handoff.handoff(requestContext, parsedProject.data));
+      requireWithinScope(scope, [...result.decisions, ...result.workLog]);
+      return result;
+    });
   }
 
   async recordDecision(context: OperationContext, decision: DecisionInput): Promise<Decision> {
@@ -599,12 +634,16 @@ export class ProviderRegistry {
       action: parsed.data.action,
       ...(parsed.data.condition !== undefined ? { condition: parsed.data.condition } : {}),
     };
-    return this.runOperation(scope, 'recordDecision', () =>
-      this.runRequired(scope, 'decisionReview', dr => dr.recordDecision(requestContext, snapshot(cleanDecision))));
+    return this.runOperation(scope, 'recordDecision', async () => {
+      const saved = await this.runRequired(scope, 'decisionReview', dr => dr.recordDecision(requestContext, snapshot(cleanDecision)));
+      requireWithinScope(scope, [saved]);
+      return saved;
+    });
   }
 
   async listReviews(context: OperationContext, filter: ReviewFilter = {}): Promise<Review[]> {
-    const { scope, requestContext } = authorizeContext(context, 'read', true);
+    // Listing reviews is a review operation. Its grants never extend to read-only scopes.
+    const { scope, requestContext } = authorizeContext(context, 'review', false);
     const parsed = reviewFilterSchema.safeParse(filter);
     if (!parsed.success) throw new MemoryError('INVALID', 'Invalid review filter');
     const cleanFilter: ReviewFilter = {
@@ -612,8 +651,11 @@ export class ProviderRegistry {
       ...(parsed.data.owner !== undefined ? { owner: parsed.data.owner } : {}),
       ...(parsed.data.escalationLevel !== undefined ? { escalationLevel: parsed.data.escalationLevel } : {}),
     };
-    return this.runOperation(scope, 'listReviews', () =>
-      this.runRequired(scope, 'decisionReview', dr => dr.listReviews(requestContext, snapshot(cleanFilter))));
+    return this.runOperation(scope, 'listReviews', async () => {
+      const reviews = await this.runRequired(scope, 'decisionReview', dr => dr.listReviews(requestContext, snapshot(cleanFilter)));
+      requireWithinScope(scope, reviews);
+      return reviews;
+    });
   }
 
   async updateReview(context: OperationContext, reviewId: string, action: ReviewAction): Promise<Review> {
@@ -621,7 +663,10 @@ export class ProviderRegistry {
     const parsedId = idSchema.safeParse(reviewId);
     const parsedAction = reviewActionSchema.safeParse(action);
     if (!parsedId.success || !parsedAction.success) throw new MemoryError('INVALID', 'Invalid review update');
-    return this.runOperation(scope, 'updateReview', () =>
-      this.runRequired(scope, 'decisionReview', dr => dr.updateReview(requestContext, parsedId.data, snapshot(parsedAction.data))));
+    return this.runOperation(scope, 'updateReview', async () => {
+      const review = await this.runRequired(scope, 'decisionReview', dr => dr.updateReview(requestContext, parsedId.data, snapshot(parsedAction.data)));
+      requireWithinScope(scope, [review]);
+      return review;
+    });
   }
 }

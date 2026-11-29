@@ -193,9 +193,9 @@ export class LibsqlStorage implements StorageProvider {
   }
 
   async findCaptureReceipt(context: OperationContext, input: CaptureInput, inputSource: SourceRevision): Promise<RecordRef | undefined> {
-    const { db, scope } = await this.scoped(context, 'capture');
     const request = parse(captureInputSchema, input);
-    if (request.previous && !context.assignment.operations.includes('correct')) throw new MemoryError('NOT_FOUND');
+    // A correction is authorized by `correct` alone; a first capture by `capture` alone.
+    const { db, scope } = await this.scoped(context, request.previous ? 'correct' : 'capture');
     const key = this.captureKey(context, request.requestKey);
     const source = parse(sourceRevisionSchema, inputSource);
     sameScope(context.scope, source.scope);

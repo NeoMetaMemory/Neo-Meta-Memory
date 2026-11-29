@@ -321,6 +321,32 @@ describe('host capture pipeline', () => {
     expect(await host.storage.listSources(ctx)).toEqual([]);
   });
 
+  it('F9(b): a correction needs only `correct`, a first capture only `capture`, and neither borrows the other', async () => {
+    const first = await host.registry.capture(ctx, input('company-a-april-correction-11'));
+    const as = (operations: OperationContext['assignment']['operations'], subject: string): OperationContext =>
+      ({ ...ctx, assignment: { ...ctx.assignment, id: randomUUID(), subject, operations } });
+    const correctOnly = as(['read', 'correct'], 'corrector');
+    const captureOnly = as(['read', 'capture'], 'capturer');
+    const correction = { ...input('company-a-april-correction-9'), previous: first.ref };
+
+    // Without `correct`, a capture-only assignment cannot correct, and the failure is indistinguishable from a missing record.
+    await expect(host.registry.capture(captureOnly, correction)).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    // Without `capture`, a correct-only assignment cannot create a new source.
+    await expect(host.registry.capture(correctOnly, input('company-a-april'))).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    expect(await host.storage.listSources(ctx)).toHaveLength(1);
+
+    // `correct` alone is enough, through the real storage provider, and replays idempotently.
+    const corrected = await host.registry.capture(correctOnly, correction);
+    expect(corrected).toEqual({ ref: { id: first.ref.id, revision: 2 }, status: 'corrected' });
+    expect(await host.registry.capture(correctOnly, correction)).toEqual(corrected);
+    expect(await host.storage.getCurrent(ctx, first.ref.id)).toMatchObject({ revision: 2, payload: { value: 9 },
+      author: { kind: 'agent', subject: 'corrector' } });
+    // System confirmation is a capture authority, so correct-only claims stay proposed.
+    expect(await host.storage.queryClaims(ctx, { metric: 'qualified_inquiries' })).toEqual([
+      expect.objectContaining({ value: 9, trustStatus: 'proposed', author: expect.objectContaining({ kind: 'agent', subject: 'corrector' }) }),
+    ]);
+  });
+
   it('disabling capture stops writes while the remaining storage path stays available', async () => {
     const saved = await host.registry.capture(ctx, input('company-a-april'));
     host.registry.disable(ctx.scope, captureManifest.id);
