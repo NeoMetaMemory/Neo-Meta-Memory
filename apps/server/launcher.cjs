@@ -17,7 +17,7 @@ const FORWARDED_SIGNALS = ['SIGINT', 'SIGTERM'];
  * }} deps
  */
 function launch({ spawn, process: proc, signals, execPath, entry, argv }) {
-  const child = spawn(execPath, ['--experimental-wasm-modules', entry, ...argv], { stdio: 'inherit', windowsHide: true });
+  const child = spawn(execPath, ['--expose-gc', '--experimental-wasm-modules', entry, ...argv], { stdio: 'inherit', windowsHide: true });
 
   const handlers = FORWARDED_SIGNALS.map(signal => [signal, () => {
     if (child.exitCode === null && child.signalCode === null) child.kill(signal);
