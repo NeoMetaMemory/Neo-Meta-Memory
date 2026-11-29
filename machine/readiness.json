@@ -1,8 +1,8 @@
 {
   "updated": "2026-11-29",
   "milestones": {
-    "M0": "in_progress",
-    "M1": "not_started",
+    "M0": "done",
+    "M1": "in_progress",
     "M2": "not_started",
     "M3": "not_started",
     "M4": "not_started"
@@ -33,38 +33,41 @@
       "id": "NMM-4",
       "milestone": "M0",
       "title": "auth package and local issuer command from the NMM-2 spike",
-      "status": "in_progress"
+      "status": "done",
+      "note": "Two security reviews (5 CLI fixes, then 2 store fixes: live MAC-key check and a 30 s lock lease) plus a Windows delete-pending lock retry. PM rerun: 113 vitest, 21 auth and 4 CLI node tests; CLI tests passed 30 of 30 repeated runs from Git Bash. Known limitation: a writer killed between the anchor and primary snapshot updates needs manual reconciliation."
     },
     {
       "id": "NMM-5",
       "milestone": "M0",
       "title": "storage-libsql provider and schema from the NMM-3 spike; two company stores; offline start",
-      "status": "in_progress"
+      "status": "done",
+      "note": "Three review rounds (15 + 6 fixes, plus a PM fix superseding reviews whose triggering evidence is redacted). Single initial schema version 1; no migration, because storage never shipped. Author identity and kind come only from the verified assignment: only human or person roles map to a person, and agents can't create confirmed claims. PM rerun: 150 vitest and 21 auth node tests. Unverified: cross-process contention and durable dispatch (M2). Backups made before a redaction keep the content until the company key is crypto-shredded."
     },
     {
       "id": "NMM-6",
       "milestone": "M1",
       "title": "Capture with secret scanner and deterministic campaign-report extraction",
-      "status": "in_progress",
-      "note": "NMM-6a merged (fixtures, deterministic extractor, secret scanner, untrusted-content wrapper; 6 review findings fixed). Remaining: wire capture to storage (after NMM-5)."
+      "status": "done",
+      "note": "NMM-6a: fixtures, deterministic extractor, secret scanner, untrusted-content wrapper. NMM-6b: host capture wired to storage. Auto-confirm works through a host-attested system capability, and only when the source kind is on the company's system-of-record list and the role is on its ingestion-role list. Replay identity is scope, subject, request key and canonical request hash, bound to the persisted source hash. Detected secrets are rejected until credential handles are wired. Provider API bumped to 0.2.0. Three review rounds; the final N1/N2 fixes were verified by the PM (regression tests fail without the fixes). PM rerun: 172 vitest and 21 node tests."
     },
     {
       "id": "NMM-7",
       "milestone": "M1",
       "title": "Keyword recall, cards, token budget, cite",
-      "status": "not_started"
+      "status": "in_progress"
     },
     {
       "id": "NMM-8",
       "milestone": "M1",
       "title": "Decisions, structured conditions, correct, single review",
-      "status": "not_started"
+      "status": "in_progress",
+      "note": "NMM-8a (pure evaluation and review lifecycle) is in review fixes. For M2: aggregation design (additive contributions versus competing measurements); M1 supports only single-value ('latest' or no aggregation)."
     },
     {
       "id": "NMM-9",
       "milestone": "M1",
       "title": "Handoff and recordWork",
-      "status": "not_started"
+      "status": "in_progress"
     },
     {
       "id": "NMM-10",

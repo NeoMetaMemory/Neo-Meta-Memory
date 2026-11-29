@@ -1,10 +1,10 @@
 import { z } from 'zod';
 import {
-  claimSchema, credentialRecordSchema, decisionSchema, evidenceRefSchema, jsonValueSchema,
+  activeClaimSchema, claimSchema, credentialRecordSchema, decisionSchema, evidenceRefSchema, jsonValueSchema,
   recordRefSchema, reviewSchema, sourceRevisionSchema, workLogEntrySchema,
 } from './entities.js';
 import type {
-  Assignment, Claim, Condition, CredentialRecord, Decision, EvidenceRef, Event,
+  Assignment, ActiveClaim, Claim, Condition, CredentialRecord, Decision, EvidenceRef, Event,
   RecordRef, Review, Scope, SourceRevision, ValidPeriod, WorkLogEntry, ExportRecord, LearningRecord,
 } from './entities.js';
 import type { ProviderRole } from './manifest.js';
@@ -20,7 +20,25 @@ export interface Provider {
 }
 
 export type SourceInput = Pick<SourceRevision, 'sourceKind' | 'attachment' | 'payload'>;
+export const claimDraftSchema = activeClaimSchema.omit({ id: true, revision: true, supersedes: true, conflicted: true });
+export type ClaimDraft = z.infer<typeof claimDraftSchema>;
+export const captureInputSchema = z.object({
+  sourceKind: z.string().min(1), payload: jsonValueSchema, requestKey: z.string().min(1),
+  previous: recordRefSchema.optional(),
+}).strict();
+export type CaptureInput = z.infer<typeof captureInputSchema>;
+export interface CaptureResult {
+  ref: RecordRef;
+  status: 'captured' | 'corrected';
+}
 export type AsOf = { validPeriod?: ValidPeriod; recordedAt?: string };
+/** Filters for storage queryClaims. By default only claims from the current source revision
+ * (as of recordedAt, if supplied) are returned. Set history to include every non-redacted revision. */
+export interface ClaimQuery extends AsOf {
+  metric?: string;
+  subject?: string;
+  history?: boolean;
+}
 export type WorkInput = Pick<WorkLogEntry, 'done' | 'open' | 'nextSessionNotes' | 'referencedRecords'>;
 export interface DecisionInput {
   owner: string;
@@ -68,17 +86,18 @@ export interface HandoffResult {
 }
 
 export interface StorageProvider extends Provider {
-  capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string): Promise<SourceRevision>;
+  capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string, claims: readonly ActiveClaim[], attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision>;
+  /** Look up a receipt in the verified project and caller subject. Both the request and sanitized source must match. */
+  findCaptureReceipt(context: OperationContext, request: CaptureInput, source: SourceRevision): Promise<RecordRef | undefined>;
   cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
-  correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event): Promise<SourceRevision>;
+  correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims: readonly ActiveClaim[], requestKey?: string, attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision>;
   recordWork(context: OperationContext, entry: WorkLogEntry): Promise<WorkLogEntry>;
   recordDecision(context: OperationContext, decision: Decision): Promise<Decision>;
   listReviews(context: OperationContext, filter: ReviewFilter): Promise<Review[]>;
   updateReview(context: OperationContext, review: Review, expectedState: Review['state']): Promise<Review>;
 }
 export interface CaptureProvider extends Provider {
-  capture(context: OperationContext, source: SourceInput, requestKey: string): Promise<SourceRevision>;
-  correct(context: OperationContext, sourceId: string, expectedRevision: number, replacement: SourceInput): Promise<SourceRevision>;
+  extract(context: OperationContext, source: SourceRevision): Promise<ClaimDraft[]>;
 }
 export interface SecretScannerProvider extends Provider {
   scan(context: OperationContext, source: SourceInput): Promise<SourceInput>;
@@ -174,11 +193,11 @@ export const credentialExecutorResultSchema = z.string().optional();
 
 export const providerResultSchemas = {
   storage: {
-    capture: sourceRevisionSchema, cite: sourceRevisionSchema, correct: sourceRevisionSchema,
+    capture: sourceRevisionSchema, findCaptureReceipt: recordRefSchema.optional(), cite: sourceRevisionSchema, correct: sourceRevisionSchema,
     recordWork: workLogEntrySchema, recordDecision: decisionSchema,
     listReviews: z.array(reviewSchema), updateReview: reviewSchema,
   },
-  capture: { capture: sourceRevisionSchema, correct: sourceRevisionSchema },
+  capture: { extract: z.array(claimDraftSchema) },
   secretScanner: { scan: sourceInputSchema },
   retrieval: { retrieve: retrievalMatchesSchema },
   wiki: { recall: recallResultSchema, cite: sourceRevisionSchema },

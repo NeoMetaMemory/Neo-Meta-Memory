@@ -14,7 +14,7 @@ function setup(checkpoint = new InMemoryCheckpoint()) {
   const registry = new ProviderRegistry({ wiki: '@nmm/wiki', handoff: '@nmm/handoff', future: '@nmm/future' });
   function register(id: string, scope = event.scope, eventVersions = versions, notification: NotificationProvider = { notifyReview: vi.fn() }, dependencies = {}) {
     registry.register(scope, {
-      id, version: '0.1.0', hostApi: '^0.1.0', roles: ['notification'], required: { notification: false },
+      id, version: '0.1.0', hostApi: '^0.2.0', roles: ['notification'], required: { notification: false },
       dependencies, capabilities: [], eventVersions, stateSchemaVersion: 1, firstParty: true,
     }, { notification }, '@nmm/' + id);
   }
