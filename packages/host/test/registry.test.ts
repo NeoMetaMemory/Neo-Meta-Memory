@@ -4,7 +4,7 @@ import { MemoryError } from '@nmm/contracts';
 import type {
   Manifest, OperationContext, ProviderBindings, ProviderRole, RetrievalMatch, Scope, StorageProvider,
 } from '@nmm/contracts';
-import { ProviderRegistry } from '../src/index.js';
+import { ProviderRegistry as HostRegistry } from '../src/index.js';
 
 const scope: Scope = { level: 'project', companyId: randomUUID(), teamId: randomUUID(), projectId: randomUUID() };
 const foreignScope: Scope = { ...scope, projectId: randomUUID() };
@@ -18,10 +18,20 @@ const context: OperationContext = {
 };
 const query = { task: 'campaign', tokenBudget: 100 };
 
+class ProviderRegistry extends HostRegistry {
+  constructor() {
+    super(Object.fromEntries(['storage', 'future', 'optional-storage', 'one', 'two', 'keyword', 'semantic',
+      'failed', 'offline', 'credentials', 'policy', 'policy2', 'dependency', 'dependent', 'other'].map(id => [id, '@nmm/' + id])));
+  }
+  override register(scope: Scope, input: Manifest, providers: ProviderBindings, packageName = '@nmm/' + input.id) {
+    return super.register(scope, input, providers, packageName);
+  }
+}
+
 function manifest(id: string, role: ProviderRole, required = true): Manifest {
   return {
     id, version: '0.1.0', hostApi: '^0.1.0', roles: [role], required: { [role]: required },
-    dependencies: {}, capabilities: [], eventVersions: {}, stateSchemaVersion: 1, firstParty: true,
+    dependencies: {}, capabilities: [], providedCapabilities: id === 'keyword' ? { retrieval: ['keyword'] } : {}, eventVersions: {}, stateSchemaVersion: 1, firstParty: true,
   };
 }
 function storage(isAvailable = true): StorageProvider {
@@ -55,7 +65,6 @@ describe('provider registry', () => {
     expect(() => registry.register(scope, { ...valid, hostApi: 'nonsense' }, { storage: storage() })).toThrow(/Invalid version or host API range/);
     expect(() => registry.register(scope, valid, {})).toThrow(/Missing implementation/);
     expect(() => registry.register(scope, valid, { storage: {} as StorageProvider })).toThrow(/Missing method "capture"/);
-    expect(() => registry.register(scope, manifest('optional-storage', 'storage', false), { storage: storage() })).toThrow(/Authoritative storage must be required/);
     expect(() => registry.register(scope, valid, { storage: storage(), retrieval: { retrieve: vi.fn() } })).toThrow(/Undeclared provider role/);
   });
 
@@ -141,11 +150,92 @@ describe('provider registry', () => {
     const registry = new ProviderRegistry();
     registry.register(scope, manifest('storage', 'storage'), { storage: storage() });
     registerKeyword(registry);
+    registry.configureScope(scope, { credentialsExist: true });
     registry.register(scope, manifest('credentials', 'credentials'), {
       credentials: { isAvailable: () => false, listRecords: vi.fn() },
     });
     const execute = vi.fn(async () => 'ok');
     await expect(registry.runOperation(scope, 'recall', execute)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
     expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+describe('review regressions', () => {
+  it('requires host trust for both provider ID and loader package', () => {
+    const registry = new HostRegistry({ trusted: '@nmm/trusted' });
+    const binding = { retrieval: { retrieve: vi.fn() } };
+    expect(() => registry.register(scope, manifest('impostor', 'retrieval'), binding, '@nmm/trusted')).toThrow(/first-party/);
+    expect(() => registry.register(scope, manifest('trusted', 'retrieval'), binding, '@nmm/impostor')).toThrow(/first-party/);
+    expect(registry.register(scope, manifest('trusted', 'retrieval'), binding, '@nmm/trusted').id).toBe('trusted');
+  });
+
+  it('normalizes UUID scope keys before registering, resolving and disabling', async () => {
+    const registry = new ProviderRegistry();
+    const upper = { ...scope, companyId: scope.companyId.toUpperCase(), teamId: scope.teamId.toUpperCase(), projectId: scope.projectId.toUpperCase() };
+    const binding = storage();
+    registry.register(upper, manifest('one', 'storage'), { storage: binding });
+    expect(() => registry.register(scope, manifest('two', 'storage'), { storage: storage() })).toThrow(/authoritative storage/);
+    expect(await registry.runRequired(scope, 'storage', async provider => provider)).toBe(binding);
+    registry.disable(upper, 'one');
+    await expect(registry.runRequired(scope, 'storage', async provider => provider)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(() => registry.disable({ ...scope, companyId: 'invalid' }, 'one')).toThrow();
+  });
+
+  it('enforces dependency presence, version and enabled state and falls back after disable', async () => {
+    const registry = new ProviderRegistry();
+    const baseline = match('keyword');
+    registerKeyword(registry, [baseline]);
+    const dependency = manifest('dependency', 'notification', false);
+    const dependent = { ...manifest('dependent', 'retrieval', false), dependencies: { dependency: '^0.1.0' } };
+    const retrieval = { retrieve: vi.fn(async () => [match('dependent')]) };
+    expect(() => registry.register(scope, dependent, { retrieval })).toThrow(/Dependency/);
+    registry.register(foreignScope, dependency, { notification: { notifyReview: vi.fn() } });
+    expect(() => registry.register(scope, dependent, { retrieval })).toThrow(/Dependency/);
+    registry.register(scope, { ...dependency, version: '2.0.0' }, { notification: { notifyReview: vi.fn() } });
+    expect(() => registry.register(scope, dependent, { retrieval })).toThrow(/Dependency/);
+    registry.disable(scope, 'dependency');
+    registry.register(scope, dependency, { notification: { notifyReview: vi.fn() } });
+    registry.register(scope, dependent, { retrieval });
+    expect(await registry.retrieve(context, query)).toHaveLength(2);
+    registry.disable(scope, 'dependency');
+    expect(await registry.retrieve(context, query)).toEqual([baseline]);
+    await expect(registry.runRequired(scope, 'retrieval', async provider => provider, 'dependent')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(() => registry.register(scope, dependent, { retrieval })).toThrow(/Dependency/);
+  });
+
+  it('enforces host capabilities and conditional roles independently of provider required flags', async () => {
+    const registry = new ProviderRegistry();
+    const execute = vi.fn(async () => 'ok');
+    registry.register(scope, manifest('storage', 'storage', false), { storage: storage() });
+    registry.register(scope, manifest('semantic', 'retrieval', true), { retrieval: { retrieve: vi.fn(async () => []) } });
+    await expect(registry.runOperation(scope, 'recall', execute)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    registry.register(scope, manifest('keyword', 'retrieval', false), { retrieval: { retrieve: vi.fn(async () => []) } });
+    expect(await registry.runOperation(scope, 'recall', execute)).toBe('ok');
+    registry.configureScope(scope, { credentialsExist: true });
+    await expect(registry.runOperation(scope, 'recall', execute)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    registry.configureScope(scope, { sharingEnabled: true });
+    await expect(registry.runOperation(scope, 'cite', execute)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    registry.register(scope, manifest('policy', 'sharingPolicy', false), { sharingPolicy: { authorizeExport: vi.fn(), authorizeGroupRead: vi.fn() } });
+    expect(await registry.runOperation(scope, 'cite', execute)).toBe('ok');
+    registry.configureScope(scope, { requiredCapabilities: { retrieval: ['semantic'] } });
+    await expect(registry.runOperation(scope, 'recall', execute)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    registry.disable(scope, 'semantic');
+    registry.register(scope, { ...manifest('semantic', 'retrieval', false), providedCapabilities: { retrieval: ['semantic'] } }, { retrieval: { retrieve: vi.fn(async () => []) } });
+    expect(await registry.runOperation(scope, 'recall', execute)).toBe('ok');
+  });
+
+  it('allows only one sharing policy per normalized scope', () => {
+    const registry = new ProviderRegistry();
+    const sharingPolicy = { authorizeExport: vi.fn(), authorizeGroupRead: vi.fn() };
+    registry.register(scope, manifest('policy', 'sharingPolicy'), { sharingPolicy });
+    expect(() => registry.register(scope, manifest('policy2', 'sharingPolicy'), { sharingPolicy })).toThrow(/sharing policy/);
+    expect(registry.register(foreignScope, manifest('policy2', 'sharingPolicy'), { sharingPolicy }).id).toBe('policy2');
+  });
+
+  it.each([' ', '|| ^0.1.0', '^0.1.0 ||', '^0.1.0 || || ^2.0.0'])('rejects blank semver range alternatives (%s)', range => {
+    const registry = new ProviderRegistry();
+    const retrieval = { retrieve: vi.fn() };
+    expect(() => registry.register(scope, { ...manifest('keyword', 'retrieval'), hostApi: range }, { retrieval })).toThrow(/Invalid version or host API range/);
+    expect(() => registry.register(scope, { ...manifest('keyword', 'retrieval'), dependencies: { dependency: range } }, { retrieval })).toThrow(/Invalid dependency range/);
   });
 });

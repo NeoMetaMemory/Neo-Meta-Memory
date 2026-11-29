@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "alias": "workspace:@nmm/target@^"
+  }
+}

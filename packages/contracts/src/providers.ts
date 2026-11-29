@@ -1,6 +1,6 @@
 import type {
   Assignment, Claim, Condition, CredentialRecord, Decision, EvidenceRef, Event,
-  RecordRef, Review, Scope, SourceRevision, ValidPeriod, WorkLogEntry,
+  RecordRef, Review, Scope, SourceRevision, ValidPeriod, WorkLogEntry, ExportRecord, LearningRecord,
 } from './entities.js';
 import type { ProviderRole } from './manifest.js';
 
@@ -97,6 +97,20 @@ export interface DecisionReviewProvider extends Provider {
 export interface CredentialsProvider extends Provider {
   listRecords(context: OperationContext, task: string): Promise<CredentialRecord[]>;
 }
+/** Executor-only interface; never exposed through agent-facing provider bindings or MCP. */
+export interface CredentialExecutor {
+  useCredential(assignment: string, handle: string, tool: string, action: string): Promise<string | void>;
+}
+
+export interface SharingPolicyProvider extends Provider {
+  authorizeExport(context: OperationContext, outcome: RecordRef): Promise<boolean>;
+  authorizeGroupRead(context: OperationContext, sourceScope: Scope): Promise<boolean>;
+}
+export interface LearningExportProvider extends Provider {
+  exportOutcome(context: OperationContext, outcome: ExportRecord): Promise<void>;
+  storeLearning(context: OperationContext, record: LearningRecord): Promise<void>;
+}
+
 export interface NotificationProvider extends Provider {
   notifyReview(context: OperationContext, review: Review): Promise<void>;
 }
@@ -110,13 +124,15 @@ export interface ProviderMap {
   decisionReview: DecisionReviewProvider;
   credentials: CredentialsProvider;
   notification: NotificationProvider;
+  sharingPolicy: SharingPolicyProvider;
+  learningExport: LearningExportProvider;
 }
 export type ProviderBindings = { [Role in ProviderRole]?: ProviderMap[Role] };
 
 /** The implementation can persist these checkpoints later without changing dispatch. */
 export interface SubscriberCheckpoint {
-  hasProcessed(subscriberId: string, eventId: string): Promise<boolean>;
-  markProcessed(subscriberId: string, eventId: string): Promise<void>;
+  hasProcessed(subscriberId: string, eventId: string, scope: Scope): Promise<boolean>;
+  markProcessed(subscriberId: string, eventId: string, scope: Scope): Promise<void>;
 }
 export interface EventSubscriber {
   id: string;

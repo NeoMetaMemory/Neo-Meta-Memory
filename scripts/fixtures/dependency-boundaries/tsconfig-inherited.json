@@ -1,0 +1,15 @@
+{
+  "tsconfig": {
+    "extends": "../../tsconfig.base.json"
+  },
+  "rootConfig": {
+    "compilerOptions": {
+      "baseUrl": ".",
+      "paths": {
+        "@hidden/*": [
+          "packages/target/src/*"
+        ]
+      }
+    }
+  }
+}

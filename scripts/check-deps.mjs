@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
+const root = process.argv[2] === '--root' && process.argv[3] ? path.resolve(process.argv[3]) : fileURLToPath(new URL('../', import.meta.url));
 const ignored = new Set(['node_modules', 'dist', 'coverage', '.git']);
 const packages = [];
 for (const group of ['packages', 'apps']) {
@@ -39,6 +39,43 @@ function workspaceTarget(specifier, filename) {
   }
   return packages.find(pkg => specifier === pkg.manifest.name || specifier.startsWith(pkg.manifest.name + '/'));
 }
+function dependencyTarget(specifier, filename) {
+  if (specifier.startsWith('file:') || specifier.startsWith('link:')) {
+    const target = specifier.slice(specifier.indexOf(':') + 1);
+    const destination = specifier.startsWith('file://')
+      ? fileURLToPath(specifier) : path.resolve(path.dirname(filename), target);
+    return packages.find(pkg => contains(pkg.dir, destination));
+  }
+  if (specifier.startsWith('workspace:') || specifier.startsWith('npm:')) {
+    const target = specifier.slice(specifier.indexOf(':') + 1);
+    return packages.find(pkg => target === pkg.manifest.name || target.startsWith(pkg.manifest.name + '@'))
+      ?? workspaceTarget(target, filename);
+  }
+}
+
+function configOptions(filename) {
+  const config = ts.readConfigFile(filename, ts.sys.readFile);
+  if (config.error) throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, '\n'));
+  return ts.parseJsonConfigFileContent(config.config, ts.sys, path.dirname(filename), undefined, filename).options;
+}
+
+function aliasTargets(target, base) {
+  const absolute = path.resolve(base, target);
+  const direct = packages.find(pkg => contains(pkg.dir, absolute));
+  if (direct) return [direct];
+  const star = absolute.indexOf('*');
+  if (star === -1) return [];
+  const prefix = absolute.slice(0, star);
+  const suffix = absolute.slice(star + 1);
+  // A wildcard can select a package directory, or a file within it.
+  return packages.filter(pkg => {
+    if (!pkg.dir.startsWith(prefix)) return false;
+    const capture = pkg.dir.slice(prefix.length);
+    return contains(pkg.dir, prefix + capture + suffix) ||
+      (suffix && pkg.dir.endsWith(suffix) && pkg.dir.length >= prefix.length + suffix.length);
+  });
+}
+
 function imports(filename) {
   const source = ts.createSourceFile(filename, readFileSync(filename, 'utf8'), ts.ScriptTarget.Latest, true);
   const specifiers = [];
@@ -68,15 +105,37 @@ for (const pkg of packages) {
   for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
     for (const [name, version] of Object.entries(pkg.manifest[field] ?? {})) {
       check(workspaceTarget(name, path.join(pkg.dir, 'package.json')), path.join(pkg.dir, 'package.json'));
-      if (typeof version === 'string' && version.startsWith('workspace:')) {
-        const alias = version.slice('workspace:'.length);
-        const target = packages.find(other => alias.startsWith(other.manifest.name + '@'));
-        check(target ?? workspaceTarget(alias, path.join(pkg.dir, 'package.json')), path.join(pkg.dir, 'package.json'));
+      if (typeof version === 'string') {
+        const source = path.join(pkg.dir, 'package.json');
+        check(dependencyTarget(version, source), source);
       }
     }
   }
+  const config = path.join(pkg.dir, 'tsconfig.json');
+  const options = existsSync(config) ? configOptions(config) : {};
+  const base = options.baseUrl ?? options.pathsBasePath ?? pkg.dir;
+  for (const targets of Object.values(options.paths ?? {})) {
+    for (const target of targets) {
+      for (const dependency of aliasTargets(target, base)) check(dependency, config);
+    }
+  }
   for (const filename of files(pkg.dir)) {
-    for (const specifier of imports(filename)) check(workspaceTarget(specifier, filename), filename);
+    for (const specifier of imports(filename)) {
+      check(workspaceTarget(specifier, filename), filename);
+      for (const [alias, targets] of Object.entries(options.paths ?? {})) {
+        const star = alias.indexOf('*');
+        const prefix = star === -1 ? alias : alias.slice(0, star);
+        const suffix = star === -1 ? '' : alias.slice(star + 1);
+        if (star === -1 ? specifier !== alias :
+          !specifier.startsWith(prefix) || !specifier.endsWith(suffix) || specifier.length < prefix.length + suffix.length) continue;
+        const capture = star === -1 ? '' : specifier.slice(prefix.length, specifier.length - suffix.length);
+        for (const target of targets) {
+          for (const dependency of aliasTargets(target.replace('*', capture), base)) check(dependency, filename);
+        }
+      }
+      const resolved = ts.resolveModuleName(specifier, filename, options, ts.sys).resolvedModule?.resolvedFileName;
+      if (resolved) check(packages.find(other => contains(other.dir, resolved)), filename);
+    }
   }
 }
 if (violations.length) {

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const idSchema = z.string().uuid().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, 'Expected UUIDv4');
+export const idSchema = z.string().uuid().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, 'Expected UUIDv4').transform(value => value.toLowerCase());
 const text = z.string().min(1);
 const timestamp = z.string().datetime({ offset: true });
 const revision = z.number().int().positive();
@@ -75,6 +75,10 @@ export const sourceRevisionSchema = z.object({
   payload: jsonValueSchema.optional(),
   tombstone: tombstoneSchema.optional(),
 }).strict().superRefine((source, context) => {
+  if (source.revision === 1 ? source.predecessor !== undefined :
+    source.predecessor?.id !== source.id || source.predecessor.revision !== source.revision - 1) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ['predecessor'], message: 'Predecessor must be the immediately preceding revision of the same source' });
+  }
   const contentCount = [source.attachment, source.payload, source.tombstone].filter(item => item !== undefined).length;
   if (contentCount !== 1) {
     context.addIssue({ code: z.ZodIssueCode.custom, message: 'A revision requires exactly one attachment, payload or tombstone' });
@@ -84,7 +88,7 @@ export type SourceRevision = z.infer<typeof sourceRevisionSchema>;
 
 export const claimTypeSchema = z.enum(['action', 'outcome', 'interpretation']);
 export const trustStatusSchema = z.enum(['proposed', 'confirmed', 'rejected']);
-export const claimSchema = z.object({
+export const activeClaimSchema = z.object({
   id: idSchema,
   scope: scopeSchema,
   revision,
@@ -101,6 +105,13 @@ export const claimSchema = z.object({
   evidence: evidenceRefSchema,
   supersedes: recordRefSchema.optional(),
 }).strict();
+export const redactedClaimSchema = tombstoneSchema.extend({
+  id: idSchema,
+  scope: scopeSchema,
+  revision,
+  hash: text,
+}).strict();
+export const claimSchema = z.union([activeClaimSchema, redactedClaimSchema]);
 export type Claim = z.infer<typeof claimSchema>;
 
 export const conditionSchema = z.object({
@@ -154,7 +165,9 @@ export const reviewSchema = z.object({
   owner: text,
   escalationLevel: z.number().int().nonnegative(),
   deadline: timestamp,
-}).strict().refine(review => (review.state === 'resolved') === (review.outcome !== undefined), 'Only resolved reviews have an outcome');
+}).strict().refine(review => (review.state === 'resolved') === (review.outcome !== undefined), 'Only resolved reviews have an outcome')  .refine(review => new Set(review.entries.map(entry => JSON.stringify([
+    entry.triggeringRevision.id, entry.triggeringRevision.revision,
+  ]))).size === review.entries.length, 'Duplicate triggering revision');
 export type Review = z.infer<typeof reviewSchema>;
 export type ReviewEntry = z.infer<typeof reviewEntrySchema>;
 
@@ -168,7 +181,7 @@ export const workLogEntrySchema = z.object({
   open: z.array(text),
   nextSessionNotes: z.array(text),
   referencedRecords: z.array(recordRefSchema),
-}).strict();
+}).strict().refine(entry => entry.scope.level === 'project' && entry.scope.projectId === entry.projectId, 'Work log project must match scope');
 export type WorkLogEntry = z.infer<typeof workLogEntrySchema>;
 
 export const credentialRecordSchema = z.object({
@@ -207,7 +220,7 @@ export const auditEventSchema = z.object({
 }).strict();
 export type AuditEvent = z.infer<typeof auditEventSchema>;
 
-export const wikiPageSchema = z.object({
+const derivedPageSchema = z.object({
   id: idSchema,
   scope: scopeSchema,
   version: revision,
@@ -218,4 +231,64 @@ export const wikiPageSchema = z.object({
   owner: text,
   rebuildCheckpoint: text.optional(),
 }).strict();
+function containsScope(page: Scope, source: Scope): boolean {
+  if (page.companyId !== source.companyId) return false;
+  if (page.level === 'company') return true;
+  if (source.level === 'company' || page.teamId !== source.teamId) return false;
+  return page.level === 'team' || (source.level === 'project' && page.projectId === source.projectId);
+}
+
+// TODO(NMM-7): authorize every contributing source against the caller's grant.
+const scopedPageSchema = derivedPageSchema.superRefine((page, context) => {
+  const scopes = page.contributingScopes;
+  if (!scopes.every(source => containsScope(page.scope, source))) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ['contributingScopes'], message: 'Source scope falls outside page scope' });
+    return;
+  }
+  const first = scopes[0];
+  if (!first) return;
+  const sameTeam = first.level !== 'company' && scopes.every(source =>
+    source.level !== 'company' && source.teamId === first.teamId);
+  const sameProject = first.level === 'project' && scopes.every(source =>
+    source.level === 'project' && source.projectId === first.projectId && source.teamId === first.teamId);
+  const narrowest = sameProject ? 'project' : sameTeam ? 'team' : 'company';
+  if (page.scope.level !== narrowest) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ['scope'], message: 'Page must use the narrowest containing scope' });
+  }
+});
+export const wikiPageSchema = scopedPageSchema;
+export const handoffPageSchema = scopedPageSchema;
 export type WikiPage = z.infer<typeof wikiPageSchema>;
+export type HandoffPage = z.infer<typeof handoffPageSchema>;
+
+const outcomeFields = {
+  workflowType: text,
+  actionCategory: text,
+  metric: text,
+  value: z.number().finite(),
+  units: text,
+  period: validPeriodSchema,
+};
+export const exportRecordSchema = z.object({
+  outcomeId: idSchema,
+  revision,
+  ...outcomeFields,
+}).strict();
+export type ExportRecord = z.infer<typeof exportRecordSchema>;
+
+export const learningRecordSchema = z.object({
+  id: idSchema,
+  store: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('platform') }).strict(),
+    z.object({ kind: z.literal('group'), groupId: idSchema }).strict(),
+  ]),
+  generalization: z.object({
+    ...outcomeFields,
+    aggregation: text,
+    sampleCount: z.number().int().positive(),
+  }).strict(),
+  contributingOutcomes: z.array(recordRefSchema).min(1),
+  contributingCompanies: z.array(idSchema).min(1),
+  rebuildCheckpoint: text,
+}).strict();
+export type LearningRecord = z.infer<typeof learningRecordSchema>;
