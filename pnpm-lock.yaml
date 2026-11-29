@@ -176,6 +176,12 @@ importers:
         specifier: ^3.2.4
         version: 3.2.7(@types/node@22.20.7)
 
+  packages/capture:
+    dependencies:
+      '@nmm/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
   packages/contracts:
     dependencies:
       zod:

@@ -1,0 +1,29 @@
+{
+  "id": "00000000-0000-4000-8000-000000000107",
+  "scope": {
+    "level": "project",
+    "companyId": "00000000-0000-4000-8000-000000000001",
+    "teamId": "00000000-0000-4000-8000-000000000003",
+    "projectId": "00000000-0000-4000-8000-000000000005"
+  },
+  "revision": 1,
+  "recordedAt": "2026-05-07T10:00:00Z",
+  "hash": "423edb78df44057d7db830a5fa0af64152730f055be8159c731e1f640ac23076",
+  "author": {
+    "kind": "agent",
+    "subject": "synthetic-agent",
+    "assignmentId": "00000000-0000-4000-8000-000000000007"
+  },
+  "sourceKind": "agent-note",
+  "payload": {
+    "format": "campaign-note",
+    "company": "00000000-0000-4000-8000-000000000001",
+    "campaign": "campaign-a",
+    "validPeriod": {
+      "start": "2026-04-01T00:00:00Z",
+      "end": "2026-05-01T00:00:00Z"
+    },
+    "sourceKind": "agent-note",
+    "text": "The campaign generated 999 qualified inquiries."
+  }
+}

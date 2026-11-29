@@ -1,0 +1,31 @@
+{
+  "id": "00000000-0000-4000-8000-000000000105",
+  "scope": {
+    "level": "project",
+    "companyId": "00000000-0000-4000-8000-000000000001",
+    "teamId": "00000000-0000-4000-8000-000000000003",
+    "projectId": "00000000-0000-4000-8000-000000000005"
+  },
+  "revision": 1,
+  "recordedAt": "2026-05-06T09:00:00Z",
+  "hash": "b11ddaa540a1c80785489aba22e5523a8d183818db24664b3c0d33e9f56ef6b0",
+  "author": {
+    "kind": "person",
+    "subject": "synthetic-reporter",
+    "assignmentId": "00000000-0000-4000-8000-000000000007"
+  },
+  "sourceKind": "manual-report",
+  "payload": {
+    "format": "campaign-report",
+    "company": "00000000-0000-4000-8000-000000000001",
+    "campaign": "campaign-a",
+    "metric": "qualified_inquiries",
+    "value": 13,
+    "units": "count",
+    "validPeriod": {
+      "start": "2026-04-01T00:00:00Z",
+      "end": "2026-05-01T00:00:00Z"
+    },
+    "sourceKind": "manual-report"
+  }
+}
