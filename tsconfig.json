@@ -23,6 +23,12 @@
       "path": "./packages/handoff"
     },
     {
+      "path": "./packages/retrieval-keyword"
+    },
+    {
+      "path": "./apps/recall"
+    },
+    {
       "path": "./apps/cli"
     }
   ]

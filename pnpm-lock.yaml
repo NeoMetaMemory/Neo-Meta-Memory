@@ -185,6 +185,18 @@ importers:
         specifier: workspace:*
         version: link:../../packages/contracts
 
+  apps/recall:
+    dependencies:
+      '@nmm/capture':
+        specifier: workspace:*
+        version: link:../../packages/capture
+      '@nmm/retrieval-keyword':
+        specifier: workspace:*
+        version: link:../../packages/retrieval-keyword
+      js-tiktoken:
+        specifier: 1.0.21
+        version: 1.0.21
+
   packages/auth:
     dependencies:
       '@biscuit-auth/biscuit-wasm':
@@ -239,6 +251,12 @@ importers:
       '@types/semver':
         specifier: ^7.7.1
         version: 7.8.0
+
+  packages/retrieval-keyword:
+    dependencies:
+      '@nmm/contracts':
+        specifier: workspace:*
+        version: link:../contracts
 
   packages/storage-libsql:
     dependencies:
@@ -672,6 +690,9 @@ packages:
     resolution: {integrity: sha512-Izi8RQcffqCeNVgFigKli1ssklIbpHnCYc6AknXGYoB6grJqyeby7jv12JUQgmTAnIDnbck1uxksT4dzN3PWBA==}
     engines: {node: '>=12'}
 
+  base64-js@1.5.1:
+    resolution: {integrity: sha512-AKpaYlHn8t4SVbOHCy+b5+KKgvR4vrsD8vbvrbiQJps7fKDTkjkDry6ji0rUJjC0kzbNePLwzxq8iypo41qeWA==}
+
   cac@6.7.14:
     resolution: {integrity: sha512-b6Ilus+c3RrdDk+JhLKUAQfzzgLEPy6wcXqS7f/xe1EETvsDP6GORG7SFuOs6cID5YkqchW/LXZbX5bc8j7ZcQ==}
     engines: {node: '>=8'}
@@ -744,6 +765,9 @@ packages:
 
   js-base64@3.9.8:
     resolution: {integrity: sha512-7NWSBPIxE0LY7ShjVwJYA2YnuzNghaxIj6S6hUbbAOqTf89Kp5UoJCVQ+3rKy1Wa+oK76bGtg/d8kgmTlXQtlw==}
+
+  js-tiktoken@1.0.21:
+    resolution: {integrity: sha512-biOj/6M5qdgx5TKjDnFT1ymSpM5tbd3ylwDtrQvFQSu0Z7bBYko2dF+W/aUkXUPuk6IVpRxk/3Q2sHOzGlS36g==}
 
   js-tokens@9.0.1:
     resolution: {integrity: sha512-mxa9E9ITFOt0ban3j6L5MpjwegGz6lBQmM1IJkWeBZGcMxto50+eWdjC/52xDbS2vy0k7vIMK0Fe2wfL9OQSpQ==}
@@ -1239,6 +1263,8 @@ snapshots:
 
   assertion-error@2.0.1: {}
 
+  base64-js@1.5.1: {}
+
   cac@6.7.14: {}
 
   chai@5.3.3:
@@ -1315,6 +1341,10 @@ snapshots:
     optional: true
 
   js-base64@3.9.8: {}
+
+  js-tiktoken@1.0.21:
+    dependencies:
+      base64-js: 1.5.1
 
   js-tokens@9.0.1: {}
 
