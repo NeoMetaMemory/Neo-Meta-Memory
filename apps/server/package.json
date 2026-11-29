@@ -12,6 +12,9 @@
       "import": "./dist/index.js"
     }
   },
+  "scripts": {
+    "openapi": "node scripts/openapi.mjs"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@nmm/auth": "workspace:*",
@@ -20,5 +23,8 @@
     "@nmm/host": "workspace:*",
     "js-tiktoken": "^1.0.21",
     "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "zod-to-json-schema": "3.25.2"
   }
 }
