@@ -2,7 +2,7 @@ import ts from 'typescript';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import type { CredentialExecutor, CredentialsProvider, ProviderMap } from '../src/index.js';
+import type { Assignment, CredentialExecutor, CredentialsProvider, ProviderMap } from '../src/index.js';
 import { claimSchema, wikiPageSchema, handoffPageSchema, workLogEntrySchema, exportRecordSchema, learningRecordSchema, providerRoleSchema, idSchema, recordRefSchema, conditionSchema, credentialRecordSchema, MemoryError, reviewSchema, sourceRevisionSchema } from '../src/index.js';
 
 const scope = { level: 'company', companyId: randomUUID() };
@@ -86,7 +86,7 @@ describe('review regressions', () => {
     expect(learningRecordSchema.safeParse({ ...learning, contributingOutcomes: [] }).success).toBe(false);
     expect(providerRoleSchema.parse('sharingPolicy')).toBe('sharingPolicy');
     expect(providerRoleSchema.parse('learningExport')).toBe('learningExport');
-    expectTypeOf<CredentialExecutor['useCredential']>().parameters.toEqualTypeOf<[string, string, string, string]>();
+    expectTypeOf<CredentialExecutor['useCredential']>().parameters.toEqualTypeOf<[Assignment, string, string, string]>();
     expectTypeOf<CredentialsProvider>().not.toHaveProperty('useCredential');
     expectTypeOf<ProviderMap>().not.toHaveProperty('credentialExecutor');
   });

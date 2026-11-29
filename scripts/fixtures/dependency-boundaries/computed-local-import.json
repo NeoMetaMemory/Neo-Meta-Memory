@@ -1,0 +1,4 @@
+{
+  "source": "const name = 'index'; import('./' + name + '.js'); const r = require; r(`./${name}.js`);",
+  "allowed": true
+}

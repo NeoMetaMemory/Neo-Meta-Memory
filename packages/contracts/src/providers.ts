@@ -1,3 +1,8 @@
+import { z } from 'zod';
+import {
+  claimSchema, credentialRecordSchema, decisionSchema, evidenceRefSchema, jsonValueSchema,
+  recordRefSchema, reviewSchema, sourceRevisionSchema, workLogEntrySchema,
+} from './entities.js';
 import type {
   Assignment, Claim, Condition, CredentialRecord, Decision, EvidenceRef, Event,
   RecordRef, Review, Scope, SourceRevision, ValidPeriod, WorkLogEntry, ExportRecord, LearningRecord,
@@ -99,7 +104,7 @@ export interface CredentialsProvider extends Provider {
 }
 /** Executor-only interface; never exposed through agent-facing provider bindings or MCP. */
 export interface CredentialExecutor {
-  useCredential(assignment: string, handle: string, tool: string, action: string): Promise<string | void>;
+  useCredential(assignment: Assignment, handle: string, tool: string, action: string): Promise<string | void>;
 }
 
 export interface SharingPolicyProvider extends Provider {
@@ -139,3 +144,48 @@ export interface EventSubscriber {
   eventVersions: Record<string, readonly number[]>;
   handle(event: Event): Promise<void>;
 }
+
+/** Runtime result contracts for the in-process provider boundary. */
+export const retrievalMatchSchema = z.object({
+  evidenceRef: evidenceRefSchema, score: z.number().finite(), reason: z.string(),
+}).strict();
+export const retrievalMatchesSchema = z.array(retrievalMatchSchema);
+export const sourceInputSchema = z.object({
+  sourceKind: z.string().min(1),
+  attachment: z.object({ reference: z.string().min(1), hash: z.string().min(1) }).strict().optional(),
+  payload: jsonValueSchema.optional(),
+}).strict();
+export const recallResultSchema = z.object({
+  cards: z.array(z.object({
+    text: z.string(), claims: z.array(claimSchema), evidenceRefs: z.array(evidenceRefSchema),
+    matchReasons: z.array(z.string()), overviewRef: recordRefSchema.optional(),
+  }).strict()),
+  context: z.string(), tokensUsed: z.number().int().nonnegative(),
+  omittedRefs: z.array(evidenceRefSchema), credentials: z.array(credentialRecordSchema),
+}).strict();
+export const handoffResultSchema = z.object({
+  decisions: z.array(decisionSchema), stalePremises: z.array(recordRefSchema),
+  openQuestions: z.array(z.string()), openWork: z.array(z.string()),
+  workLog: z.array(workLogEntrySchema), pendingUpdate: z.boolean(),
+}).strict();
+export const availabilityResultSchema = z.boolean();
+export const voidResultSchema = z.undefined();
+export const credentialExecutorResultSchema = z.string().optional();
+
+export const providerResultSchemas = {
+  storage: {
+    capture: sourceRevisionSchema, cite: sourceRevisionSchema, correct: sourceRevisionSchema,
+    recordWork: workLogEntrySchema, recordDecision: decisionSchema,
+    listReviews: z.array(reviewSchema), updateReview: reviewSchema,
+  },
+  capture: { capture: sourceRevisionSchema, correct: sourceRevisionSchema },
+  secretScanner: { scan: sourceInputSchema },
+  retrieval: { retrieve: retrievalMatchesSchema },
+  wiki: { recall: recallResultSchema, cite: sourceRevisionSchema },
+  handoff: { recordWork: workLogEntrySchema, handoff: handoffResultSchema },
+  decisionReview: { recordDecision: decisionSchema, listReviews: z.array(reviewSchema), updateReview: reviewSchema },
+  credentials: { listRecords: z.array(credentialRecordSchema) },
+  notification: { notifyReview: voidResultSchema },
+  sharingPolicy: { authorizeExport: z.boolean(), authorizeGroupRead: z.boolean() },
+  learningExport: { exportOutcome: voidResultSchema, storeLearning: voidResultSchema },
+} satisfies { [Role in ProviderRole]: Record<Exclude<keyof ProviderMap[Role], 'isAvailable'>, { parse(value: unknown): unknown }> };

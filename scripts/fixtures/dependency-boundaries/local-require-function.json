@@ -1,0 +1,4 @@
+{
+  "source": "function require(name: string) { return name; } require('@nmm/target');",
+  "allowed": true
+}

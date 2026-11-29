@@ -138,3 +138,15 @@ describe('event availability regression', () => {
     expect(await checkpoint.hasProcessed(identity, event.id, event.scope)).toBe(true);
   });
 });
+
+it('does not checkpoint an event if the subscriber becomes unavailable during delivery', async () => {
+  const { registry, dispatcher, register, checkpoint } = setup();
+  registry.disable(event.scope, 'wiki');
+  let available = true;
+  register('wiki', event.scope, versions, { notifyReview: vi.fn(), isAvailable: () => available });
+  const handle = vi.fn(async () => { available = false; });
+  dispatcher.subscribe('wiki', event.scope, { id: 'wiki', eventVersions: versions, handle });
+  await dispatcher.dispatch(event);
+  expect(handle).toHaveBeenCalledOnce();
+  expect(await checkpoint.hasProcessed(JSON.stringify(['wiki', 'wiki']), event.id, event.scope)).toBe(false);
+});

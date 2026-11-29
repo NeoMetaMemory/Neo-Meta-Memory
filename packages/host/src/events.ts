@@ -1,4 +1,4 @@
-import { eventSchema, idSchema, MemoryError, scopeSchema } from '@nmm/contracts';
+import { eventSchema, idSchema, MemoryError, scopeSchema, voidResultSchema } from '@nmm/contracts';
 import type { Event, EventSubscriber, Scope, SubscriberCheckpoint } from '@nmm/contracts';
 import { ProviderRegistry, scopeKey } from './registry.js';
 
@@ -79,7 +79,12 @@ export class EventDispatcher {
       if (this.subscribers.get(key) !== subscription || !this.registry.subscriptionManifest(event.scope, providerId)) return;
       if (await this.checkpoint.hasProcessed(identity, event.id, event.scope)) return;
       if (!await this.registry.subscriptionAvailable(event.scope, providerId) || this.subscribers.get(key) !== subscription) return;
-      await subscriber.handle(deepFreeze(structuredClone(event)));
+      try {
+        voidResultSchema.parse(await subscriber.handle(deepFreeze(structuredClone(event))));
+      } catch {
+        throw new MemoryError('PROVIDER_UNAVAILABLE', 'Event subscriber is unavailable');
+      }
+      if (!await this.registry.subscriptionAvailable(event.scope, providerId) || this.subscribers.get(key) !== subscription) return;
       await this.checkpoint.markProcessed(identity, event.id, event.scope);
     });
     this.queues.set(key, next);

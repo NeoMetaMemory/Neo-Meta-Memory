@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryError } from '@nmm/contracts';
 import type {
-  Manifest, OperationContext, ProviderBindings, ProviderRole, RetrievalMatch, Scope, StorageProvider,
+  Manifest, OperationContext, ProviderBindings, ProviderRole, RetrievalMatch, RetrievalQuery, Scope, SourceRevision, StorageProvider,
 } from '@nmm/contracts';
 import { ProviderRegistry as HostRegistry } from '../src/index.js';
 
@@ -38,10 +38,17 @@ function manifest(id: string, role: ProviderRole, required = true): Manifest {
     dependencies: {}, capabilities: [], providedCapabilities: id === 'keyword' ? { retrieval: ['keyword'] } : {}, eventVersions: {}, stateSchemaVersion: 1, firstParty: true,
   };
 }
+function sourceRevision(): SourceRevision {
+  return {
+    id: randomUUID(), scope, revision: 1, recordedAt: '2026-11-29T00:00:00Z',
+    hash: 'hash', author: { kind: 'agent', subject: 'worker', assignmentId: context.assignment.id },
+    sourceKind: 'report', payload: { inquiries: 12 },
+  };
+}
 function storage(isAvailable = true): StorageProvider {
   return {
     isAvailable: () => isAvailable,
-    capture: vi.fn(), cite: vi.fn(), correct: vi.fn(), recordWork: vi.fn(),
+    capture: vi.fn(), cite: vi.fn(async () => sourceRevision()), correct: vi.fn(), recordWork: vi.fn(),
     recordDecision: vi.fn(), listReviews: vi.fn(), updateReview: vi.fn(),
   };
 }
@@ -301,7 +308,7 @@ describe('independent review regressions', () => {
     const registry = new ProviderRegistry();
     const credentials = {
       listRecords: vi.fn(async (_ctx: OperationContext, _task: string) => []),
-      useCredential: vi.fn(async () => 'synthetic-secret'),
+      useCredential: vi.fn(async (_assignment: OperationContext['assignment'], _handle: string, _tool: string, _action: string) => 'synthetic-secret'),
       privateValue: 'synthetic-secret',
     };
     registry.register(scope, manifest('credentials', 'credentials'), { credentials });
@@ -315,11 +322,10 @@ describe('independent review regressions', () => {
       expect(Object.isFrozen(passedContext)).toBe(true);
     });
     expect(credentials.useCredential).not.toHaveBeenCalled();
-    expect(await registry.runCredentialExecutor(scope, async executor => {
-      expect(Object.keys(executor)).toEqual(['useCredential']);
-      return executor.useCredential('signed-assignment', 'handle', 'git', 'push');
-    })).toBe('synthetic-secret');
-    expect(credentials.useCredential).toHaveBeenCalledWith('signed-assignment', 'handle', 'git', 'push');
+    const assignment = { ...context.assignment, operations: ['use_credential' as const] };
+    expect(await registry.runCredentialExecutor(scope, assignment, 'handle', 'git', 'push')).toBe('synthetic-secret');
+    expect(credentials.useCredential).toHaveBeenCalledWith(assignment, 'handle', 'git', 'push');
+    expect(Object.isFrozen(credentials.useCredential.mock.calls[0]?.[0])).toBe(true);
   });
 
   it('removes transitive dependents before notifying and reports each throwing listener', () => {
@@ -359,5 +365,129 @@ describe('independent review regressions', () => {
       return [match('stale keyword')];
     } } });
     await expect(registry.retrieve(context, query)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+  });
+});
+
+
+describe('ADR 0002 provider integrity', () => {
+  it('snapshots retrieval budgets and nested capture arguments before provider calls', async () => {
+    const registry = new ProviderRegistry();
+    const original = { task: 'campaign', tokenBudget: 10 };
+    registry.register(scope, manifest('keyword', 'retrieval'), { retrieval: { async retrieve(_ctx, input) {
+      expect(Object.isFrozen(input)).toBe(true);
+      expect(Reflect.set(input, 'tokenBudget', 999999)).toBe(false);
+      return [match('keyword')];
+    } } });
+    const retrieve = vi.fn(async (_ctx: OperationContext, input: RetrievalQuery) => {
+      expect(input.tokenBudget).toBe(10);
+      return [];
+    });
+    registry.register(scope, manifest('semantic', 'retrieval', false), { retrieval: { retrieve } });
+    expect(await registry.retrieve(context, original)).toHaveLength(1);
+    expect(original.tokenBudget).toBe(10);
+    expect(retrieve).toHaveBeenCalledOnce();
+
+    const source = sourceRevision();
+    const capture = vi.fn(async (_ctx: OperationContext, input: SourceRevision) => {
+      expect(input).not.toBe(source);
+      expect(Object.isFrozen(input.payload)).toBe(true);
+      expect(Reflect.set(input.payload as object, 'inquiries', 999)).toBe(false);
+      return input;
+    });
+    registry.register(scope, manifest('storage', 'storage'), { storage: { ...storage(), capture } });
+    const event = { id: randomUUID(), scope, type: 'source.captured', version: 1, recordRef: { id: source.id, revision: 1 } };
+    expect(await registry.runRequired(scope, 'storage', provider => provider.capture(context, source, event, 'request'))).toEqual(source);
+    expect(source.payload).toEqual({ inquiries: 12 });
+  });
+
+  it('reconstructs detached retrieval matches and credentials and rejects invalid results', async () => {
+    const registry = new ProviderRegistry();
+    const raw = match('keyword');
+    registerKeyword(registry, [raw]);
+    const credential = {
+      handle: randomUUID(), name: 'deploy', scope, allowedUses: [{ tool: 'git', actions: ['push'] }],
+      usageNotes: '', owner: 'operator', storage: { kind: 'local' as const },
+    };
+    const credentials = {
+      async listRecords() { return Object.assign([], { binding: this }); },
+      useCredential: vi.fn(),
+    };
+    registry.register(scope, manifest('credentials', 'credentials'), { credentials });
+    const records = await registry.runRequired(scope, 'credentials', provider => provider.listRecords(context, 'deploy'));
+    expect(records).toEqual([]);
+    expect(Reflect.get(records, 'binding')).toBeUndefined();
+    registry.disable(scope, 'credentials');
+    registry.register(scope, manifest('credentials', 'credentials'), {
+      credentials: { async listRecords() { return [credential]; } },
+    });
+    const detached = await registry.runRequired(scope, 'credentials', provider => provider.listRecords(context, 'deploy'));
+    expect(detached).toEqual([credential]);
+    expect(detached[0]).not.toBe(credential);
+    expect(detached[0]?.allowedUses[0]?.actions).not.toBe(credential.allowedUses[0]?.actions);
+    credential.allowedUses[0]!.actions.push('delete');
+    expect(detached[0]?.allowedUses[0]?.actions).toEqual(['push']);
+    const result = await registry.retrieve(context, query);
+    expect(result).toEqual([raw]);
+    expect(result[0]).not.toBe(raw);
+    expect(result[0]?.evidenceRef).not.toBe(raw.evidenceRef);
+    raw.evidenceRef.locator = 'changed';
+    expect(result[0]?.evidenceRef.locator).toBe('count');
+    registry.disable(scope, 'keyword');
+    registerKeyword(registry, [{ ...raw, score: NaN }]);
+    await expect(registry.retrieve(context, query)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+  });
+
+  it('rechecks availability at invocation and discards results if availability changes in flight', async () => {
+    const registry = new ProviderRegistry();
+    let online = true;
+    const cite = vi.fn(async () => { online = false; return sourceRevision(); });
+    registry.register(scope, manifest('storage', 'storage'), { storage: { ...storage(), isAvailable: () => online, cite } });
+    await expect(registry.runRequired(scope, 'storage', async provider => {
+      online = false;
+      return provider.cite(context, match('source').evidenceRef);
+    })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(cite).not.toHaveBeenCalled();
+    online = true;
+    await expect(registry.runRequired(scope, 'storage', provider => provider.cite(context, match('source').evidenceRef)))
+      .rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(cite).toHaveBeenCalledOnce();
+    const baseline = match('keyword');
+    registerKeyword(registry, [baseline]);
+    online = true;
+    registry.register(scope, manifest('semantic', 'retrieval', false), { retrieval: {
+      isAvailable: () => online,
+      async retrieve() { online = false; return [match('stale')]; },
+    } });
+    expect(await registry.retrieve(context, query)).toEqual([baseline]);
+  });
+
+  it('binds credential executor to the verified assignment scope and rejects foreign or read-only grants', async () => {
+    const registry = new ProviderRegistry();
+    const useCredential = vi.fn(async () => 'synthetic');
+    const credentials = { listRecords: vi.fn(async () => []), useCredential };
+    registry.register(scope, manifest('credentials', 'credentials'), { credentials });
+    const assignment = { ...context.assignment, operations: ['use_credential' as const] };
+    for (const grant of [
+      { ...assignment, companyId: randomUUID() },
+      { ...assignment, teamId: randomUUID() },
+      { ...assignment, projectId: randomUUID() },
+      context.assignment,
+    ]) {
+      await expect(registry.runCredentialExecutor(scope, grant, 'handle', 'git', 'push')).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    }
+    expect(useCredential).not.toHaveBeenCalled();
+    const company: Scope = { level: 'company', companyId: scope.companyId };
+    registry.register(company, manifest('credentials', 'credentials'), { credentials });
+    expect(await registry.runCredentialExecutor(company, assignment, 'handle', 'git', 'push')).toBe('synthetic');
+    expect(useCredential).toHaveBeenCalledOnce();
+  });
+
+  it('converts a throwing facade getter into PROVIDER_UNAVAILABLE', async () => {
+    const registry = new ProviderRegistry();
+    const binding = storage();
+    registry.register(scope, manifest('storage', 'storage'), { storage: binding });
+    Object.defineProperty(binding, 'cite', { get() { throw new MemoryError('INVALID', 'getter failure'); } });
+    await expect(registry.runRequired(scope, 'storage', provider => provider.cite(context, match('source').evidenceRef)))
+      .rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
   });
 });

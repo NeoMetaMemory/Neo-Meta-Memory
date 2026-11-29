@@ -19,7 +19,7 @@ describe('dependency boundary fixtures', () => {
           mkdirSync(join(dir, 'src'), { recursive: true });
           writeFileSync(join(dir, 'package.json'), JSON.stringify({
             name: '@nmm/' + pkg, version: '1.0.0',
-            ...(pkg === 'source' ? { dependencies: fixture.dependencies ?? {} } : {}),
+            ...(pkg === 'source' ? { dependencies: fixture.dependencies ?? {}, imports: fixture.imports } : {}),
           }));
           const target = join(root, 'packages', 'target', 'src', 'index.ts');
           const source = (fixture.source ?? 'export {};')

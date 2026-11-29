@@ -1,0 +1,9 @@
+{
+  "source": "import '#target';",
+  "imports": {
+    "#target": {
+      "node": "@nmm/target",
+      "default": "./src/index.js"
+    }
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "source": "function local(require: (name: string) => string) { return require('@nmm/target'); }",
+  "allowed": true
+}
