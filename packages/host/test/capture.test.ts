@@ -111,6 +111,38 @@ describe('host capture pipeline', () => {
     expect(await host.storage.listReviews(reviewer)).toEqual([]);
   });
 
+  it('M2 serializes resolution with reconciliation and retains every entry', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    const d = await decision();
+    const corrected = await host.registry.capture(ctx, correction);
+    const [review] = await host.storage.listReviews(reviewer);
+    const original = host.storage.updateReview.bind(host.storage);
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const blocked = vi.spyOn(host.storage, 'updateReview').mockImplementationOnce(async (...args) => {
+      entered();
+      await gate;
+      return original(...args);
+    });
+    const nextInput = { ...input('company-a-april-correction-9'), previous: corrected.ref };
+    const capture = host.registry.capture(ctx, nextInput);
+    await waiting;
+    const resolution = host.registry.updateReview(reviewer, review!.id, { type: 'resolve', outcome: 'revise' });
+    try {
+      const completedEarly = await Promise.race([resolution.then(() => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 50))]);
+      expect(completedEarly).toBe(false);
+    } finally { release(); blocked.mockRestore(); }
+    await capture;
+    const resolved = await resolution;
+    expect(resolved).toMatchObject({ state: 'resolved', outcome: 'revise' });
+    expect(resolved.entries).toHaveLength(2);
+    expect(await host.storage.listReviews(reviewer)).toEqual([resolved]);
+    expect((await host.storage.listDecisions(reviewer)).filter(item => item.id === d.id).map(item => item.revision).sort()).toEqual([1, 2]);
+    await expect(host.registry.updateReview(reviewer, review!.id, { type: 'resolve', outcome: 'revise' })).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+
   it('M4 the first trigger after decision-review re-enables catches up disabled captures', async () => {
     const { reviewer, decision, correction } = await reviewFixture();
     const d = await decision();

@@ -16,21 +16,23 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
   const ingestionRoles = (companyId: string): readonly string[] => policies.get(companyId)?.ingestionRoles ?? [];
   const capability = Object.freeze(Object.create(null) as object);
   const storage = new LibsqlStorage(directory, { systemOfRecordKinds, ingestionRoles, systemCaptureCapability: capability });
-  const reviewQueues = new Map<string, Promise<void>>();
-  // Only a successful host capture can enter this internal, capture-scoped review path.
-  const afterCapture = async (context: OperationContext, ref: RecordRef): Promise<void> => {
-    const key = scopeKey(context.scope);
+  const reviewQueues = new Map<string, Promise<unknown>>();
+  async function serializeReview<T>(scope: Scope, operation: () => Promise<T>): Promise<T> {
+    const key = scopeKey(scope);
     const previous = reviewQueues.get(key) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(async () => {
+    const next = previous.catch(() => undefined).then(operation);
+    reviewQueues.set(key, next);
+    try { return await next; } finally { if (reviewQueues.get(key) === next) reviewQueues.delete(key); }
+  }
+  // Only a successful host capture can enter this internal, capture-scoped review path.
+  const afterCapture = (context: OperationContext, ref: RecordRef): Promise<void> =>
+    serializeReview(context.scope, async () => {
       if (!await registry.subscriptionAvailable(context.scope, decisionReviewManifest.id)) return;
       const internal: OperationContext = { scope: context.scope, assignment: {
         ...context.assignment, operations: ['read', 'review'], readScopes: [],
       } };
       await reviewCapture(viewStorage, internal, ref);
     });
-    reviewQueues.set(key, next);
-    try { await next; } finally { if (reviewQueues.get(key) === next) reviewQueues.delete(key); }
-  };
   const registry = new ProviderRegistry({
     [storageManifest.id]: '@nmm/storage-libsql',
     [captureManifest.id]: '@nmm/capture',
@@ -57,9 +59,13 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
   };
   const retrieval = createKeywordProvider(viewStorage);
   const wiki = createWikiProvider(viewStorage, wrapUntrustedContent);
-  const decisionReview = createDecisionReviewProvider(viewStorage, value => {
+  const reviewProvider = createDecisionReviewProvider(viewStorage, value => {
     if (scanJsonSecrets(value).length) throw new MemoryError('INVALID', 'Decision or review requires secret handling');
   });
+  const decisionReview: typeof reviewProvider = {
+    ...reviewProvider,
+    updateReview: (ctx, id, action) => serializeReview(ctx.scope, () => reviewProvider.updateReview(ctx, id, action)),
+  };
   const handoff = createHandoffProvider(viewStorage, scanSecrets, wrapUntrustedContent, (decisions, claims) =>
     decisions.filter(decision => decision.condition && !decisions.some(other => other.id === decision.id && other.revision > decision.revision))
       .flatMap(decision => evaluateCondition(decision.condition!, claims).pendingPremises.flatMap(premise => {
