@@ -2,12 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, constants, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
-  auditEventSchema, claimSchema, decisionSchema, eventSchema, idSchema, MemoryError,
+  activeClaimSchema, auditEventSchema, redactedClaimSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
   reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema,
 } from '@nmm/contracts';
 import type {
   AsOf, AuditEvent, Claim, Decision, Event, EvidenceRef, OperationContext, RecordRef,
-  Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, ValidPeriod, WorkLogEntry,
+  Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, SubscriberCheckpoint, ValidPeriod, WorkLogEntry,
 } from '@nmm/contracts';
 import { Database, canonical, sha256 } from './database.js';
 import { KeyStore, companyId } from './keys.js';
@@ -45,9 +45,10 @@ export interface ClaimQuery {
 }
 export interface BackupManifest { companyId: string; schemaVersion: 1; digest: string }
 export interface Redaction { reason: string; redactedBy: string; redactedAt: string }
-type ClaimTombstone = { id: string; revision: number; scope: Scope; hash: string; tombstone: Redaction; evidence: EvidenceRef };
-type StoredClaim = Claim | ClaimTombstone;
-const isRedacted = (claim: StoredClaim): claim is ClaimTombstone => 'tombstone' in claim;
+type ActiveClaim = Extract<Claim, { type: string }>;
+type ClaimTombstone = Exclude<Claim, ActiveClaim>;
+type StoredClaim = Claim;
+const isRedacted = (claim: StoredClaim): claim is ClaimTombstone => !('type' in claim);
 
 export class LibsqlStorage implements StorageProvider {
   private readonly keys: KeyStore;
@@ -59,7 +60,11 @@ export class LibsqlStorage implements StorageProvider {
   private async open(name: string, create = false): Promise<Database> {
     if (this.closed) throw new MemoryError('PROVIDER_UNAVAILABLE');
     if (name !== 'audit') name = companyId(name);
-    if (!create && !this.keys.has(name)) throw new MemoryError('NOT_FOUND');
+    if (!this.keys.has(name)) {
+      const cached = this.stores.get(name);
+      if (cached) { await (await cached).close(); this.stores.delete(name); }
+      if (!create) throw new MemoryError('NOT_FOUND');
+    }
     let pending = this.stores.get(name);
     if (!pending) {
       const key = this.keys.get(name, create);
@@ -84,6 +89,8 @@ export class LibsqlStorage implements StorageProvider {
   private async scoped(context: OperationContext): Promise<{ db: Database; scope: string }> {
     const selected = parse(scopeSchema, context.scope);
     if (companyId(selected.companyId) !== companyId(context.assignment.companyId)) throw new MemoryError('NOT_FOUND');
+    const project: Scope = { level: 'project', companyId: context.assignment.companyId, teamId: context.assignment.teamId, projectId: context.assignment.projectId };
+    if (![project, ...(context.assignment.readScopes ?? [])].some(grant => scopeKey(grant) === scopeKey(selected))) throw new MemoryError('NOT_FOUND');
     return { db: await this.open(selected.companyId), scope: scopeKey(selected) };
   }
 
@@ -96,9 +103,9 @@ export class LibsqlStorage implements StorageProvider {
     if (source.payload !== undefined && sha256(JSON.stringify(source.payload)) !== source.hash) invalid();
     if (source.attachment && source.attachment.hash !== source.hash) invalid();
     const claims = inputs.map(inputClaim => {
-      const claim = parse(claimSchema, inputClaim);
+      const claim = parse(activeClaimSchema, inputClaim);
       sameScope(context.scope, claim.scope);
-      if (isRedacted(claim) || claim.evidence.id !== source.id || claim.evidence.revision !== source.revision) invalid();
+      if (claim.evidence.id !== source.id || claim.evidence.revision !== source.revision) invalid();
       return claim;
     });
     return { source, event, claims };
@@ -138,8 +145,9 @@ export class LibsqlStorage implements StorageProvider {
   async getCurrent(context: OperationContext, id: string): Promise<SourceRevision> {
     const { db, scope } = await this.scoped(context);
     return db.run(async () => {
-      const head = required(await db.get<Head>('source_heads', scope, parse(idSchema, id), 1));
-      return required(await db.get<SourceRevision>('source_revisions', scope, id, head.revision));
+      const normalized = parse(idSchema, id);
+      const head = required(await db.get<Head>('source_heads', scope, normalized, 1));
+      return required(await db.get<SourceRevision>('source_revisions', scope, normalized, head.revision));
     });
   }
 
@@ -174,10 +182,10 @@ export class LibsqlStorage implements StorageProvider {
     return db.run(() => db.list<SourceRevision>('source_revisions', scope));
   }
 
-  async queryClaims(context: OperationContext, query: ClaimQuery = {}): Promise<Claim[]> {
+  async queryClaims(context: OperationContext, query: ClaimQuery = {}): Promise<ActiveClaim[]> {
     const { db, scope } = await this.scoped(context);
     return db.run(async () => (await db.list<StoredClaim>('claims', scope))
-      .filter((claim): claim is Claim => !isRedacted(claim))
+      .filter((claim): claim is ActiveClaim => !isRedacted(claim))
       .filter(claim => (query.metric === undefined || query.metric === claim.metric)
         && (query.subject === undefined || query.subject === claim.subject)
         && (query.validPeriod === undefined || overlaps(claim.validPeriod, query.validPeriod))
@@ -312,7 +320,10 @@ export class LibsqlStorage implements StorageProvider {
 
   async redact(context: OperationContext, ref: RecordRef, reason: string, eventInput?: Event): Promise<SourceRevision> {
     if (!reason.trim()) invalid();
+    ref = parse(recordRefSchema, ref);
+    if (!context.assignment.operations.includes('redact') && !context.assignment.operations.includes('admin')) throw new MemoryError('NOT_FOUND');
     const { db, scope } = await this.scoped(context);
+    await db.run(async () => required(await db.get('source_revisions', scope, ref.id, ref.revision)));
     const tombstone: Redaction = { reason, redactedBy: context.assignment.subject, redactedAt: new Date().toISOString() };
     await this.audit(context, 'redact', 'requested', ref);
     const redacted = await db.transaction(async () => {
@@ -324,8 +335,8 @@ export class LibsqlStorage implements StorageProvider {
       for (const claim of await db.list<StoredClaim>('claims', scope)) {
         if (isRedacted(claim) || claim.evidence.id !== ref.id || claim.evidence.revision !== ref.revision) continue;
         await db.put('claims', scope, claim.id, claim.revision, {
-          id: claim.id, revision: claim.revision, scope: claim.scope, evidence: claim.evidence,
-          hash: sha256(JSON.stringify(claim)), tombstone,
+          id: claim.id, revision: claim.revision, scope: claim.scope,
+          hash: sha256(JSON.stringify(claim)), ...tombstone,
         } satisfies ClaimTombstone, true);
       }
       const event = parse(eventSchema, eventInput ?? { id: randomUUID(), scope: context.scope, type: 'source.redacted', version: 1, recordRef: ref });
@@ -396,8 +407,8 @@ export class LibsqlStorage implements StorageProvider {
     if (confirmation !== id) invalid();
     if (!this.keys.has(id)) throw new MemoryError('NOT_FOUND');
     await this.audit(context, 'purge', 'requested');
-    await this.closeCompany(id);
     this.keys.purge(id);
+    await this.closeCompany(id);
     await this.audit(context, 'purge', 'completed');
   }
 
