@@ -11,6 +11,9 @@ interface ParsedTimestamp {
 }
 
 function parseTimestampParts(iso: string): ParsedTimestamp {
+  if (typeof iso !== 'string') {
+    throw new MemoryError('INVALID', 'Invalid timestamp');
+  }
   const match = TIMESTAMP_RE.exec(iso);
   if (!match) {
     throw new MemoryError('INVALID', 'Invalid timestamp');
@@ -116,6 +119,9 @@ export function resolveNarrowestScope(
   contributingScopes: readonly Scope[],
   allowedScopes?: readonly Scope[],
 ): { readonly viewScope: Scope; readonly contributingScopes: Scope[] } {
+  if (!Array.isArray(contributingScopes)) {
+    throw new MemoryError('INVALID', 'Contributing scopes must be an array');
+  }
   const normalizedScopes: Scope[] = [];
   for (const rawScope of contributingScopes) {
     const parsed = scopeSchema.safeParse(rawScope);
@@ -130,7 +136,14 @@ export function resolveNarrowestScope(
   }
 
   const distinctScopes = deduplicateScopes(normalizedScopes);
+  const hasBroaderScope = distinctScopes.some(item => !scopesEqual(item, projectScope));
+  if (hasBroaderScope && allowedScopes === undefined) {
+    throw new MemoryError('NOT_FOUND', 'Permission denied');
+  }
   if (allowedScopes !== undefined) {
+    if (!Array.isArray(allowedScopes)) {
+      throw new MemoryError('INVALID', 'allowedScopes must be an array');
+    }
     const parsedGrants = allowedScopes.map(grant => {
       const parsed = scopeSchema.safeParse(grant);
       if (!parsed.success) {
@@ -167,6 +180,9 @@ export function resolveNarrowestScope(
 }
 
 export function normalizeAndSortRecordRefs(refs: readonly RecordRef[]): RecordRef[] {
+  if (!Array.isArray(refs)) {
+    throw new MemoryError('INVALID', 'Record references must be an array');
+  }
   const byKey = new Map<string, RecordRef>();
   for (const raw of refs) {
     const parsed = recordRefSchema.safeParse(raw);
