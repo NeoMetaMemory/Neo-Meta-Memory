@@ -3,12 +3,12 @@ import { existsSync, renameSync, rmSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import {
-  activeClaimSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
+  activeClaimSchema, captureInputSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
   reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema, normalizeCondition,
   compareTimestamps, isValidTimestamp, validPeriodSchema,
 } from '@nmm/contracts';
 import type {
-  AsOf, AuditEvent, Claim, Condition, Decision, Event, EvidenceRef, OperationContext, RecordRef,
+  AsOf, AuditEvent, CaptureInput, Claim, ClaimQuery, Condition, Decision, Event, EvidenceRef, OperationContext, RecordRef,
   Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, ValidPeriod, WorkLogEntry,
 } from '@nmm/contracts';
 import { Database, canonical, sha256, schemaVersion } from './database.js';
@@ -49,7 +49,7 @@ function conditionIdentity(condition: Condition | undefined): string {
 }
 
 interface Head { revision: number }
-interface CaptureReceipt { fingerprint: string; ref: RecordRef }
+interface CaptureReceipt { fingerprint: string; sourceHash: string; resultHash: string; ref: RecordRef }
 interface StoredReview { decisionId: string; conditionKey: string; review: Review; supersededReason?: 'redacted' }
 interface RedactionLineage { table: string; id: string; revision: number }
 interface PendingErasure { refs: RecordRef[] }
@@ -57,18 +57,16 @@ interface Checkpoint { consumer: string; eventId: string }
 interface StoredEntry { reviewId: string; decisionId: string; conditionKey: string; entry: ReviewEntry; supersession?: true }
 export interface ConsumerCapability { claimCheckpoint(scope: Scope, eventId: string): Promise<boolean>; markProcessed(scope: Scope, eventId: string): Promise<void> }
 export interface StorageOptions {
-  /** Retained for caller compatibility; source kind alone cannot authorize agent confirmation. */
+  /** Company policy supplied by the trusted composition root. */
   systemOfRecordKinds?: (companyId: string) => readonly string[];
+  ingestionRoles?: (companyId: string) => readonly string[];
+  /** Identity is injected by the trusted host at composition time. */
+  systemCaptureCapability?: object;
   restoreVerificationTimeoutMs?: number;
 }
 export interface RedactionResult { record: SourceRevision | ClaimTombstone; physicalErasureStatus: PhysicalErasureStatus }
 export type PhysicalErasureStatus = 'completed' | 'pending physical erasure';
-export interface ClaimQuery {
-  metric?: string;
-  subject?: string;
-  validPeriod?: ValidPeriod;
-  recordedAt?: string;
-}
+export type { ClaimQuery } from '@nmm/contracts';
 export interface BackupManifest { companyId: string; schemaVersion: typeof schemaVersion; digest: string }
 export interface Redaction { reason: string; redactedBy: string; redactedAt: string }
 type ActiveClaim = Extract<Claim, { type: string }>;
@@ -80,8 +78,15 @@ export class LibsqlStorage implements StorageProvider {
   private readonly keys: KeyStore;
   private readonly stores = new Map<string, Promise<Database>>();
   private closed = false;
+  readonly #systemCaptureCapability: object | undefined;
+  private readonly options: Omit<StorageOptions, 'systemCaptureCapability'>;
 
-  constructor(directory: string, private readonly options: StorageOptions = {}) { this.keys = new KeyStore(directory); }
+  constructor(directory: string, options: StorageOptions = {}) {
+    this.keys = new KeyStore(directory);
+    const { systemCaptureCapability, ...rest } = options;
+    this.#systemCaptureCapability = systemCaptureCapability;
+    this.options = rest;
+  }
 
   private async open(name: string, create = false): Promise<Database> {
     if (this.closed) throw new MemoryError('PROVIDER_UNAVAILABLE');
@@ -123,12 +128,19 @@ export class LibsqlStorage implements StorageProvider {
     return { db: await this.open(selected.companyId), scope: scopeKey(selected) };
   }
 
-  private validateSource(context: OperationContext, input: SourceRevision, inputEvent: Event, inputs: readonly ActiveClaim[], type: string) {
+  private validateSource(context: OperationContext, input: SourceRevision, inputEvent: Event, inputs: readonly ActiveClaim[], type: string, attestation?: object) {
     const source = parse(sourceRevisionSchema, input);
     const event = parse(eventSchema, inputEvent);
     sameScope(context.scope, source.scope);
     sameScope(context.scope, event.scope);
     const author = assignmentAuthor(context.assignment);
+    if (attestation !== undefined && attestation !== this.#systemCaptureCapability) invalid();
+    const systemAllowed = attestation !== undefined && attestation === this.#systemCaptureCapability &&
+      context.assignment.operations.includes('capture') &&
+      this.options.systemOfRecordKinds?.(context.scope.companyId).includes(source.sourceKind) &&
+      this.options.ingestionRoles?.(context.scope.companyId).includes(context.assignment.role) &&
+      source.sourceKind !== 'agent-note' && source.payload !== null && typeof source.payload === 'object' &&
+      !Array.isArray(source.payload) && source.payload.format === 'campaign-report';
     if (canonical(source.author) !== canonical(author)) invalid();
     if (event.type !== type || event.version !== 1 || source.tombstone || event.recordRef.id !== source.id || event.recordRef.revision !== source.revision) invalid();
     if (source.payload !== undefined && sha256(JSON.stringify(source.payload)) !== source.hash) invalid();
@@ -137,36 +149,90 @@ export class LibsqlStorage implements StorageProvider {
     const claims = inputs.map(inputClaim => {
       const claim = parse(activeClaimSchema, inputClaim);
       sameScope(context.scope, claim.scope);
-      if (canonical(claim.author) !== canonical(author)) invalid();
-      if (author.kind === 'agent' && claim.trustStatus !== 'proposed') invalid();
+      const systemAuthor = { ...author, kind: 'system' as const };
+      if (claim.author.kind === 'system') {
+        if (!systemAllowed || canonical(claim.author) !== canonical(systemAuthor) ||
+          claim.type !== 'outcome' || claim.trustStatus !== 'confirmed') invalid();
+      } else {
+        if (canonical(claim.author) !== canonical(author)) invalid();
+        if (author.kind === 'agent' && claim.trustStatus !== 'proposed') invalid();
+      }
       if (claim.evidence.id !== source.id || claim.evidence.revision !== source.revision) invalid();
-      return { ...claim, author };
+      return { ...claim, author: claim.author.kind === 'system' ? systemAuthor : author };
     });
     return { source: { ...source, author }, event, claims };
   }
 
-  async capture(context: OperationContext, input: SourceRevision, inputEvent: Event, requestKey: string, inputs: readonly ActiveClaim[]): Promise<SourceRevision> {
-    const { source, event, claims } = this.validateSource(context, input, inputEvent, inputs, 'source.captured');
-    if (!requestKey || source.revision !== 1 || source.predecessor) invalid();
-    const { db, scope } = await this.scoped(context, 'capture');
-    const key = sha256(requestKey);
-    // Request identity excludes server-generated IDs and arrival time.
-    const fingerprint = sha256(canonical({
-      sourceKind: source.sourceKind, payload: source.payload, attachment: source.attachment, author: source.author,
-      claims: claims.map(({ id, recordedAt, evidence, ...claim }) => ({ ...claim, locator: evidence.locator })),
-      eventType: event.type, eventVersion: event.version,
+  private captureKey(context: OperationContext, requestKey: string): string {
+    return sha256(canonical([context.assignment.subject, requestKey]));
+  }
+
+  private captureFingerprint(request: Pick<CaptureInput, 'sourceKind' | 'previous'> & { payload?: SourceRevision['payload']; attachment?: SourceRevision['attachment'] }): string {
+    return sha256(canonical({
+      sourceKind: request.sourceKind, payload: request.payload, previous: request.previous, attachment: request.attachment,
     }));
+  }
+
+  private writeFingerprint(source: SourceRevision, requestKey: string | undefined, originalRequest?: CaptureInput): string {
+    if (originalRequest !== undefined) {
+      const request = parse(captureInputSchema, originalRequest);
+      if (request.requestKey !== requestKey || canonical(request.previous ?? null) !== canonical(source.predecessor ?? null)) invalid();
+      return this.captureFingerprint(request);
+    }
+    return this.captureFingerprint({ sourceKind: source.sourceKind, payload: source.payload,
+      attachment: source.attachment, previous: source.predecessor });
+  }
+
+  private sourceFingerprint(source: SourceRevision): string {
+    // Generated IDs, timestamps and assignment IDs can differ across honest retries.
+    return this.captureFingerprint({ sourceKind: source.sourceKind, payload: source.payload,
+      attachment: source.attachment, previous: source.predecessor });
+  }
+
+  private captureReceipt(fingerprint: string, source: SourceRevision, claims: readonly ActiveClaim[]): CaptureReceipt {
+    return { fingerprint, sourceHash: this.sourceFingerprint(source),
+      resultHash: sha256(canonical({ source, claims })), ref: { id: source.id, revision: source.revision } };
+  }
+
+  private checkReceipt(receipt: CaptureReceipt, fingerprint: string, source: SourceRevision): void {
+    // Extraction and trust policy can change: the receipt identifies the original stored claims.
+    // Compare only the deterministic sanitized source on replay, together with the original request.
+    if (receipt.fingerprint !== fingerprint || receipt.sourceHash !== this.sourceFingerprint(source)) conflict();
+  }
+
+  async findCaptureReceipt(context: OperationContext, input: CaptureInput, inputSource: SourceRevision): Promise<RecordRef | undefined> {
+    const { db, scope } = await this.scoped(context, 'capture');
+    const request = parse(captureInputSchema, input);
+    if (request.previous && !context.assignment.operations.includes('correct')) throw new MemoryError('NOT_FOUND');
+    const key = this.captureKey(context, request.requestKey);
+    const source = parse(sourceRevisionSchema, inputSource);
+    sameScope(context.scope, source.scope);
+    if (source.tombstone || canonical(source.predecessor ?? null) !== canonical(request.previous ?? null)) invalid();
+    const fingerprint = this.captureFingerprint(request);
+    return db.run(async () => {
+      const receipt = await db.get<CaptureReceipt>('capture_idempotency', scope, key, 1);
+      if (receipt) this.checkReceipt(receipt, fingerprint, source);
+      return receipt?.ref;
+    });
+  }
+
+  async capture(context: OperationContext, input: SourceRevision, inputEvent: Event, requestKey: string, inputs: readonly ActiveClaim[], attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision> {
+    const { db, scope } = await this.scoped(context, 'capture');
+    const { source, event, claims } = this.validateSource(context, input, inputEvent, inputs, 'source.captured', attestation);
+    if (!requestKey || source.revision !== 1 || source.predecessor) invalid();
+    const key = this.captureKey(context, requestKey);
+    const fingerprint = this.writeFingerprint(source, requestKey, originalRequest);
     return db.transaction(async () => {
       const receipt = await db.get<CaptureReceipt>('capture_idempotency', scope, key, 1);
       if (receipt) {
-        if (receipt.fingerprint !== fingerprint) conflict();
+        this.checkReceipt(receipt, fingerprint, source);
         return required(await db.get<SourceRevision>('source_revisions', scope, receipt.ref.id, receipt.ref.revision));
       }
       await db.put('source_heads', scope, source.id, 1, { revision: 1 });
       await db.put('source_revisions', scope, source.id, 1, source);
       for (const claim of claims) await db.put('claims', scope, claim.id, claim.revision, claim);
       await db.put('outbox_events', scope, event.id, 1, event);
-      await db.put('capture_idempotency', scope, key, 1, { fingerprint, ref: { id: source.id, revision: 1 } });
+      await db.put('capture_idempotency', scope, key, 1, this.captureReceipt(fingerprint, source, claims));
       return source;
     });
   }
@@ -192,25 +258,50 @@ export class LibsqlStorage implements StorageProvider {
     if (asOf?.validPeriod || asOf?.recordedAt !== undefined) {
       const refersToEvidence = (claim: ActiveClaim) => claim.evidence.id === source.id &&
         claim.evidence.revision === source.revision && claim.evidence.locator === evidenceRef.locator;
-      const claims = await this.queryClaims(context, asOf);
-      const requiresClaim = asOf.validPeriod || (await this.queryClaims(context)).some(refersToEvidence);
+      const claims = await this.queryClaims(context, { ...asOf, history: true });
+      const requiresClaim = asOf.validPeriod || (await this.queryClaims(context, { history: true })).some(refersToEvidence);
       if (requiresClaim && !claims.some(refersToEvidence)) throw new MemoryError('NOT_FOUND');
     }
     return source;
   }
 
-  async correct(context: OperationContext, expectedRevision: number, input: SourceRevision, inputEvent: Event, inputs: readonly ActiveClaim[]): Promise<SourceRevision> {
-    const { source, event, claims } = this.validateSource(context, input, inputEvent, inputs, 'source.corrected');
-    if (source.revision !== expectedRevision + 1 || source.predecessor?.id !== source.id || source.predecessor.revision !== expectedRevision) invalid();
+  async correct(context: OperationContext, expectedRevision: number, input: SourceRevision, inputEvent: Event, inputs: readonly ActiveClaim[], requestKey?: string, attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision> {
     const { db, scope } = await this.scoped(context, 'correct');
+    if (attestation !== undefined && !context.assignment.operations.includes('capture')) throw new MemoryError('NOT_FOUND');
+    const { source, event, claims } = this.validateSource(context, input, inputEvent, inputs, 'source.corrected', attestation);
+    if (source.revision !== expectedRevision + 1 || source.predecessor?.id !== source.id || source.predecessor.revision !== expectedRevision) invalid();
+    if (requestKey !== undefined && !requestKey) invalid();
+    const key = requestKey === undefined ? undefined : this.captureKey(context, requestKey);
+    const fingerprint = this.writeFingerprint(source, requestKey, originalRequest);
     return db.transaction(async () => {
+      if (key !== undefined) {
+        const receipt = await db.get<CaptureReceipt>('capture_idempotency', scope, key, 1);
+        if (receipt) {
+          this.checkReceipt(receipt, fingerprint, source);
+          return required(await db.get<SourceRevision>('source_revisions', scope, receipt.ref.id, receipt.ref.revision));
+        }
+      }
       const head = required(await db.get<Head>('source_heads', scope, source.id, 1));
-      if (head.revision !== expectedRevision) conflict();
       required(await db.get<SourceRevision>('source_revisions', scope, source.id, expectedRevision));
+      if (head.revision !== expectedRevision) conflict();
       await db.put('source_revisions', scope, source.id, source.revision, source);
-      for (const claim of claims) await db.put('claims', scope, claim.id, claim.revision, claim);
+      const prior = key === undefined ? [] : (await db.list<StoredClaim>('claims', scope))
+        .filter((claim): claim is ActiveClaim => !isRedacted(claim) &&
+          claim.evidence.id === source.id && claim.evidence.revision === expectedRevision);
+      const persistedClaims: ActiveClaim[] = [];
+      for (const claim of claims) {
+        const previous = prior.find(candidate => candidate.evidence.locator === claim.evidence.locator &&
+          candidate.type === claim.type && candidate.metric === claim.metric && candidate.subject === claim.subject &&
+          canonical(candidate.validPeriod) === canonical(claim.validPeriod));
+        const next = previous ? { ...claim, id: previous.id, revision: previous.revision + 1,
+          supersedes: { id: previous.id, revision: previous.revision } } : claim;
+        await db.put('claims', scope, next.id, next.revision, next);
+        persistedClaims.push(next);
+      }
       await db.put('source_heads', scope, source.id, 1, { revision: source.revision }, true);
       await db.put('outbox_events', scope, event.id, 1, event);
+      if (key !== undefined) await db.put('capture_idempotency', scope, key, 1,
+        this.captureReceipt(fingerprint, source, persistedClaims));
       return source;
     });
   }
@@ -220,15 +311,26 @@ export class LibsqlStorage implements StorageProvider {
     return db.run(() => db.list<SourceRevision>('source_revisions', scope));
   }
 
+  /** Current claims by default; history includes all non-redacted revisions matching the filters. */
   async queryClaims(context: OperationContext, query: ClaimQuery = {}): Promise<ActiveClaim[]> {
     const { db, scope } = await this.scoped(context);
     validateAsOf(query);
-    return db.run(async () => (await db.list<StoredClaim>('claims', scope))
-      .filter((claim): claim is ActiveClaim => !isRedacted(claim))
-      .filter(claim => (query.metric === undefined || query.metric === claim.metric)
-        && (query.subject === undefined || query.subject === claim.subject)
-        && (query.validPeriod === undefined || overlaps(claim.validPeriod, query.validPeriod))
-        && (query.recordedAt === undefined || compareTimestamps(claim.recordedAt, query.recordedAt) <= 0)));
+    return db.run(async () => {
+      const current = new Map<string, number>();
+      if (!query.history) {
+        for (const source of await db.list<SourceRevision>('source_revisions', scope)) {
+          if (query.recordedAt !== undefined && compareTimestamps(source.recordedAt, query.recordedAt) > 0) continue;
+          current.set(source.id, Math.max(current.get(source.id) ?? 0, source.revision));
+        }
+      }
+      return (await db.list<StoredClaim>('claims', scope))
+        .filter((claim): claim is ActiveClaim => !isRedacted(claim))
+        .filter(claim => (query.history || current.get(claim.evidence.id) === claim.evidence.revision)
+          && (query.metric === undefined || query.metric === claim.metric)
+          && (query.subject === undefined || query.subject === claim.subject)
+          && (query.validPeriod === undefined || overlaps(claim.validPeriod, query.validPeriod))
+          && (query.recordedAt === undefined || compareTimestamps(claim.recordedAt, query.recordedAt) <= 0));
+    });
   }
 
   /** Read all scoped revisions, including value-free tombstones, for lineage-aware evaluation. */

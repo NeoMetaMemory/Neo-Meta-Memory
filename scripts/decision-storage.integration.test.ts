@@ -155,7 +155,9 @@ describe('encrypted storage and decision-review integration', () => {
     for (const field of ['type', 'metric', 'subject', 'value', 'units', 'evidence', 'author', 'validPeriod']) {
       expect(tombstone).not.toHaveProperty(field);
     }
-    expect(await store.queryClaims(ctx)).toEqual([original.claim]);
+    // queryClaims defaults to claims of the current source revision (NMM-6b); history lists every
+    // non-redacted revision. The original survives as history, but lineage evaluation never revives it.
+    expect(await store.queryClaims(ctx, { history: true })).toEqual([original.claim]);
     expect(evaluateCondition(condition, lineage)).toMatchObject({
       status: 'not_evaluable', reason: 'no_confirmed_value', usedClaims: [],
       conflictingClaims: [], pendingPremises: [],

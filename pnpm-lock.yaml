@@ -214,9 +214,15 @@ importers:
 
   packages/host:
     dependencies:
+      '@nmm/capture':
+        specifier: workspace:*
+        version: link:../capture
       '@nmm/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@nmm/storage-libsql':
+        specifier: workspace:*
+        version: link:../storage-libsql
       semver:
         specifier: ^7.7.2
         version: 7.8.6
@@ -224,9 +230,6 @@ importers:
       '@nmm/decision-review':
         specifier: workspace:*
         version: link:../decision-review
-      '@nmm/storage-libsql':
-        specifier: workspace:*
-        version: link:../storage-libsql
       '@types/semver':
         specifier: ^7.7.1
         version: 7.8.0
