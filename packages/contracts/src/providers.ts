@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  claimSchema, credentialRecordSchema, decisionSchema, evidenceRefSchema, jsonValueSchema,
+  activeClaimSchema, claimSchema, credentialRecordSchema, decisionSchema, evidenceRefSchema, jsonValueSchema,
   recordRefSchema, reviewSchema, sourceRevisionSchema, workLogEntrySchema,
 } from './entities.js';
 import type {
@@ -20,6 +20,17 @@ export interface Provider {
 }
 
 export type SourceInput = Pick<SourceRevision, 'sourceKind' | 'attachment' | 'payload'>;
+export const claimDraftSchema = activeClaimSchema.omit({ id: true, revision: true, supersedes: true, conflicted: true });
+export type ClaimDraft = z.infer<typeof claimDraftSchema>;
+export const captureInputSchema = z.object({
+  sourceKind: z.string().min(1), payload: jsonValueSchema, requestKey: z.string().min(1),
+  previous: recordRefSchema.optional(),
+}).strict();
+export type CaptureInput = z.infer<typeof captureInputSchema>;
+export interface CaptureResult {
+  ref: RecordRef;
+  status: 'captured' | 'corrected';
+}
 export type AsOf = { validPeriod?: ValidPeriod; recordedAt?: string };
 export type WorkInput = Pick<WorkLogEntry, 'done' | 'open' | 'nextSessionNotes' | 'referencedRecords'>;
 export interface DecisionInput {
@@ -68,17 +79,16 @@ export interface HandoffResult {
 }
 
 export interface StorageProvider extends Provider {
-  capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string, claims: readonly ActiveClaim[]): Promise<SourceRevision>;
+  capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string, claims: readonly ActiveClaim[], attestation?: object): Promise<SourceRevision>;
   cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
-  correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims: readonly ActiveClaim[]): Promise<SourceRevision>;
+  correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims: readonly ActiveClaim[], requestKey?: string, attestation?: object): Promise<SourceRevision>;
   recordWork(context: OperationContext, entry: WorkLogEntry): Promise<WorkLogEntry>;
   recordDecision(context: OperationContext, decision: Decision): Promise<Decision>;
   listReviews(context: OperationContext, filter: ReviewFilter): Promise<Review[]>;
   updateReview(context: OperationContext, review: Review, expectedState: Review['state']): Promise<Review>;
 }
 export interface CaptureProvider extends Provider {
-  capture(context: OperationContext, source: SourceInput, requestKey: string): Promise<SourceRevision>;
-  correct(context: OperationContext, sourceId: string, expectedRevision: number, replacement: SourceInput): Promise<SourceRevision>;
+  extract(context: OperationContext, source: SourceRevision): Promise<ClaimDraft[]>;
 }
 export interface SecretScannerProvider extends Provider {
   scan(context: OperationContext, source: SourceInput): Promise<SourceInput>;
@@ -178,7 +188,7 @@ export const providerResultSchemas = {
     recordWork: workLogEntrySchema, recordDecision: decisionSchema,
     listReviews: z.array(reviewSchema), updateReview: reviewSchema,
   },
-  capture: { capture: sourceRevisionSchema, correct: sourceRevisionSchema },
+  capture: { extract: z.array(claimDraftSchema) },
   secretScanner: { scan: sourceInputSchema },
   retrieval: { retrieve: retrievalMatchesSchema },
   wiki: { recall: recallResultSchema, cite: sourceRevisionSchema },

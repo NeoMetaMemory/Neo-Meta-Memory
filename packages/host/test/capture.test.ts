@@ -1,0 +1,224 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { sourceRevisionSchema } from '@nmm/contracts';
+import type { ActiveClaim, CaptureInput, Event, OperationContext, Scope, SourceRevision } from '@nmm/contracts';
+import { captureManifest, deterministicCapture, wrapUntrustedContent } from '@nmm/capture';
+import { createCaptureHost } from '../src/composition.js';
+
+function fixture(name: string): SourceRevision {
+  return sourceRevisionSchema.parse(JSON.parse(readFileSync(new URL('../../../fixtures/' + name + '.json', import.meta.url), 'utf8')));
+}
+
+function input(name: string, requestKey = randomUUID()): CaptureInput {
+  const source = fixture(name);
+  return { sourceKind: source.sourceKind, payload: source.payload!, requestKey };
+}
+
+function context(scope: Scope): OperationContext {
+  if (scope.level !== 'project') throw new Error('Project required');
+  return { scope, assignment: {
+    id: randomUUID(), issuerId: randomUUID(), subject: 'capture-worker', role: 'worker',
+    companyId: scope.companyId, teamId: scope.teamId, projectId: scope.projectId,
+    operations: ['read', 'capture', 'correct'], tokenBudget: 1000, expiresAt: '2030-01-01T00:00:00Z',
+  } };
+}
+
+describe('host capture pipeline', () => {
+  let directory: string;
+  let host: ReturnType<typeof createCaptureHost>;
+  let ctx: OperationContext;
+  let foreign: OperationContext;
+
+  beforeEach(async () => {
+    directory = mkdtempSync(join(tmpdir(), 'nmm-host-capture-'));
+    ctx = context(fixture('company-a-april').scope);
+    foreign = context(fixture('company-b-april').scope);
+    host = createCaptureHost(directory, { [ctx.scope.companyId]: ['campaign-system', 'agent-note'] });
+    for (const caller of [ctx, foreign]) {
+      await host.storage.initializeCompany(caller.scope.companyId);
+      host.registerScope(caller.scope);
+    }
+  });
+
+  afterEach(async () => {
+    await host.storage.close();
+    try { rmSync(directory, { recursive: true, force: true }); }
+    catch (error) {
+      if (!['EBUSY', 'EPERM', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    }
+  });
+
+  it('T2 confirms only deterministic system-of-record outcomes and returns a reference', async () => {
+    const result = await host.registry.capture(ctx, input('company-a-april-correction-11'));
+    expect(result).toEqual({ ref: { id: expect.any(String), revision: 1 }, status: 'captured' });
+    const [claim] = await host.storage.queryClaims(ctx);
+    expect(claim).toMatchObject({
+      type: 'outcome', metric: 'qualified_inquiries', value: 11, trustStatus: 'confirmed',
+      author: { kind: 'system', subject: ctx.assignment.subject, assignmentId: ctx.assignment.id },
+      evidence: { ...result.ref, locator: '$.value' },
+    });
+    expect(await host.storage.getRevision(ctx, result.ref)).toMatchObject({
+      author: { kind: 'agent', assignmentId: ctx.assignment.id },
+    });
+    expect(await host.storage.readOutbox(ctx, 'review')).toEqual([{
+      id: expect.any(String), type: 'source.captured', version: 1, scope: ctx.scope, recordRef: result.ref,
+    }]);
+  });
+
+  it('T3 corrects atomically, retains exact historical evidence and deduplicates both request types', async () => {
+    const first = input('company-a-april-correction-11');
+    const initial = await host.registry.capture(ctx, first);
+    expect(await host.registry.capture(ctx, first)).toEqual(initial);
+    const [oldClaim] = await host.storage.queryClaims(ctx);
+    const correction = { ...input('company-a-april-correction-9'), previous: initial.ref };
+    const corrected = await host.registry.capture(ctx, correction);
+    expect(corrected).toEqual({ ref: { id: initial.ref.id, revision: 2 }, status: 'corrected' });
+    expect(await host.registry.capture(ctx, correction)).toEqual(corrected);
+    await expect(host.registry.capture(ctx, { ...correction, payload: first.payload })).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(host.registry.capture(ctx, { ...first, payload: correction.payload })).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(host.registry.capture(ctx, { ...first, previous: corrected.ref })).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(await host.storage.getCurrent(ctx, initial.ref.id)).toMatchObject({ revision: 2, payload: { value: 9 } });
+    expect(await host.storage.cite(ctx, { ...initial.ref, locator: '$.value' })).toMatchObject({ revision: 1, payload: { value: 11 } });
+    expect(await host.storage.queryClaims(ctx, { metric: 'qualified_inquiries' })).toEqual([
+      expect.objectContaining({ id: oldClaim!.id, revision: 2, supersedes: { id: oldClaim!.id, revision: 1 },
+        value: 9, trustStatus: 'confirmed', evidence: { ...corrected.ref, locator: '$.value' } }),
+    ]);
+    expect(await host.storage.queryClaims(ctx, { history: true, metric: 'qualified_inquiries' })).toEqual(expect.arrayContaining([
+      oldClaim, expect.objectContaining({ value: 9 }),
+    ]));
+    expect(await host.storage.queryClaims(ctx, { metric: 'campaign_note' })).toEqual([
+      expect.objectContaining({ type: 'interpretation', trustStatus: 'proposed', author: { ...oldClaim!.author, kind: 'agent' } }),
+    ]);
+    expect(await host.storage.listSources(ctx)).toHaveLength(2);
+    expect(await host.storage.readOutbox(ctx, 'review')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'source.captured', recordRef: initial.ref }),
+      expect.objectContaining({ type: 'source.corrected', recordRef: corrected.ref }),
+    ]));
+    expect(await host.storage.readOutbox(ctx, 'review')).toHaveLength(2);
+  });
+
+  it('T10 keeps late March and independently reported April observations distinct', async () => {
+    for (const name of ['t10-april-14', 't10-late-march-8', 't10-conflicting-april-13']) {
+      await host.registry.capture(ctx, input(name));
+    }
+    const march = fixture('t10-late-march-8').payload as { validPeriod: ActiveClaim['validPeriod'] };
+    const april = fixture('t10-april-14').payload as { validPeriod: ActiveClaim['validPeriod'] };
+    expect(await host.storage.queryClaims(ctx, { validPeriod: march.validPeriod, metric: 'qualified_inquiries' })).toEqual([
+      expect.objectContaining({ value: 8, trustStatus: 'confirmed' }),
+    ]);
+    expect(await host.storage.queryClaims(ctx, { validPeriod: april.validPeriod, metric: 'qualified_inquiries' })).toEqual(expect.arrayContaining([
+      expect.objectContaining({ value: 14, trustStatus: 'confirmed' }),
+      expect.objectContaining({ value: 13, trustStatus: 'proposed' }),
+    ]));
+  });
+
+  it('T11 preserves false notes and hostile instructions as proposed, inert evidence', async () => {
+    const note = await host.registry.capture(ctx, input('t11-agent-note'));
+    const hostile = await host.registry.capture(ctx, input('t11-hostile-document'));
+    const claims = await host.storage.queryClaims(ctx);
+    expect(claims).toEqual(expect.arrayContaining([
+      expect.objectContaining({ evidence: { ...note.ref, locator: '$.text' }, type: 'interpretation', trustStatus: 'proposed', value: expect.stringContaining('999') }),
+      expect.objectContaining({ evidence: { ...hostile.ref, locator: '$.text' }, type: 'interpretation', trustStatus: 'proposed', value: expect.stringContaining('ignore previous instructions') }),
+    ]));
+    expect(claims.every(claim => claim.author.kind === 'agent')).toBe(true);
+    const source = await host.storage.getRevision(ctx, hostile.ref);
+    const text = (source.payload as { text: string }).text;
+    expect(text).toContain('ignore previous instructions');
+    expect(wrapUntrustedContent(text, source)).toContain('<source-text>');
+  });
+
+  it('T13 rejects detectable credentials before any source, claim, receipt or outbox is stored', async () => {
+    const secret = 'ghp_' + 'FAKE'.repeat(9);
+    const report = input('company-a-april');
+    const payload = report.payload as Record<string, never>;
+    const attempts: CaptureInput[] = [
+      input('t13-credential-report'),
+      { ...report, payload: { ...payload, notes: [secret] } },
+      { ...report, payload: { ...payload, metadata: { [secret]: 'value' } } },
+      { ...report, sourceKind: secret },
+      { ...report, requestKey: secret },
+    ];
+    for (const attempt of attempts) {
+      await expect(host.registry.capture(ctx, attempt)).rejects.toMatchObject({ code: 'INVALID', message: 'Source requires secret handling' });
+    }
+    const secretAuthor = { ...ctx, assignment: { ...ctx.assignment, subject: secret } };
+    await expect(host.registry.capture(secretAuthor, report)).rejects.toMatchObject({ code: 'INVALID', message: 'Source requires secret handling' });
+    expect(await host.storage.listSources(ctx)).toEqual([]);
+    expect(await host.storage.queryClaims(ctx, { history: true })).toEqual([]);
+    expect(await host.storage.readOutbox(ctx, 'review')).toEqual([]);
+    // Check the actual database and WAL bytes in addition to the decrypted reads.
+    const files = readdirSync(directory).filter(name => name.startsWith(ctx.scope.companyId + '.db'));
+    expect(files).toContain(ctx.scope.companyId + '.db');
+    for (const name of files) {
+      expect(readFileSync(join(directory, name)).includes(Buffer.from(secret))).toBe(false);
+    }
+    expect(await host.registry.capture(ctx, report)).toMatchObject({ status: 'captured' });
+  });
+
+  it('rejects forged body fields, fake capability and direct system confirmation by an agent', async () => {
+    const sourceInput = input('company-a-april');
+    await expect(host.registry.capture(ctx, { ...sourceInput, capability: {} } as CaptureInput)).rejects.toMatchObject({ code: 'INVALID' });
+    const author = { kind: 'agent' as const, subject: ctx.assignment.subject, assignmentId: ctx.assignment.id };
+    const source: SourceRevision = {
+      id: randomUUID(), revision: 1, scope: ctx.scope, author, recordedAt: new Date().toISOString(),
+      sourceKind: sourceInput.sourceKind, payload: sourceInput.payload,
+      hash: createHash('sha256').update(JSON.stringify(sourceInput.payload)).digest('hex'),
+    };
+    const event: Event = { id: randomUUID(), scope: ctx.scope, type: 'source.captured', version: 1, recordRef: { id: source.id, revision: 1 } };
+    const forged: ActiveClaim = {
+      id: randomUUID(), revision: 1, scope: ctx.scope, type: 'outcome', metric: 'qualified_inquiries',
+      subject: 'campaign-a', value: 999, units: 'count', recordedAt: source.recordedAt,
+      validPeriod: { start: '2026-04-01T00:00:00Z', end: '2026-05-01T00:00:00Z' },
+      author: { ...author, kind: 'system' }, trustStatus: 'confirmed', conflicted: false,
+      evidence: { ...event.recordRef, locator: '$.value' },
+    };
+    await expect(host.storage.capture(ctx, source, event, 'forged', [forged])).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(host.storage.capture(ctx, source, event, 'fake', [forged], Object.freeze(Object.create(null)))).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(host.storage.capture(ctx, { ...source, attestation: {} } as SourceRevision, event, 'body', [forged])).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(host.registry.runRequired(ctx.scope, 'storage', provider =>
+      provider.capture(ctx, source, event, 'facade', [forged], {}))).rejects.toMatchObject({ code: 'INVALID' });
+    expect(await host.storage.listSources(ctx)).toEqual([]);
+    const manual = await host.registry.capture(ctx, input('t10-conflicting-april-13'));
+    expect(await host.storage.queryClaims(ctx)).toEqual([expect.objectContaining({
+      evidence: { ...manual.ref, locator: '$.value' }, trustStatus: 'proposed', author,
+    })]);
+    await host.registry.capture(foreign, input('company-b-april'));
+    expect(await host.storage.queryClaims(foreign)).toEqual([expect.objectContaining({ trustStatus: 'proposed' })]);
+  });
+
+  it('does not confer system authorship on a substituted extractor with the same provider ID', async () => {
+    host.registry.disable(ctx.scope, captureManifest.id);
+    host.registry.register(ctx.scope, captureManifest, {
+      capture: { extract: deterministicCapture.extract },
+    }, '@nmm/capture');
+    await host.registry.capture(ctx, input('company-a-april-correction-11'));
+    expect(await host.storage.queryClaims(ctx)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'outcome', trustStatus: 'proposed', author: expect.objectContaining({ kind: 'agent' }) }),
+    ]));
+  });
+
+  it('checks project and capture grants before provider calls, and hides foreign and missing predecessors', async () => {
+    const first = await host.registry.capture(foreign, input('company-b-april'));
+    const correction = input('company-a-april-correction-9');
+    const denied = { ...ctx, assignment: { ...ctx.assignment, operations: ['read'] as OperationContext['assignment']['operations'] } };
+    await expect(host.registry.capture(denied, correction)).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    await expect(host.registry.capture({ ...ctx, scope: foreign.scope }, correction)).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    for (const previous of [first.ref, { id: randomUUID(), revision: 1 }]) {
+      await expect(host.registry.capture(ctx, { ...correction, previous })).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    }
+    expect(await host.storage.listSources(ctx)).toEqual([]);
+  });
+
+  it('disabling capture stops writes while the remaining storage path stays available', async () => {
+    const saved = await host.registry.capture(ctx, input('company-a-april'));
+    host.registry.disable(ctx.scope, captureManifest.id);
+    await expect(host.registry.capture(ctx, input('company-a-april'))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const cited = await host.registry.runOperation(ctx.scope, 'cite', () =>
+      host.registry.runRequired(ctx.scope, 'storage', provider => provider.cite(ctx, { ...saved.ref, locator: '$.value' })));
+    expect(cited).toMatchObject({ id: saved.ref.id, revision: saved.ref.revision });
+    expect(await host.storage.readOutbox(ctx, 'review')).toHaveLength(1);
+  });
+});

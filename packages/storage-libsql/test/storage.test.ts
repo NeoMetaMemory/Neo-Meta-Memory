@@ -689,6 +689,26 @@ describe('encrypted libSQL storage', () => {
     expect(await store.listSources(ctx)).toEqual([]);
   });
 
+  it('requires company system-of-record policy and outcome type even with a valid host attestation', async () => {
+    const caller = { ...ctx, assignment: { ...ctx.assignment, role: 'worker' } };
+    const fixture = record(caller);
+    const capability = Object.freeze(Object.create(null) as object);
+    const trusted = new LibsqlStorage(directory, {
+      systemOfRecordKinds: () => ['campaign-system'],
+      systemCaptureCapability: capability,
+    });
+    connections.push(trusted);
+    const author = { ...fixture.source.author, kind: 'agent' as const };
+    const payload = { format: 'campaign-report', value: fixture.claim.value };
+    const source = { ...fixture.source, author, payload, hash: sha256(JSON.stringify(payload)) };
+    const claim = { ...fixture.claim, author: { ...author, kind: 'system' as const } };
+    await expect(trusted.capture(caller, source, fixture.event, 'unlisted-source', [claim], capability))
+      .rejects.toMatchObject({ code: 'INVALID' });
+    await expect(trusted.capture(caller, { ...source, sourceKind: 'campaign-system' }, fixture.event,
+      'interpretation', [{ ...claim, type: 'interpretation' }], capability)).rejects.toMatchObject({ code: 'INVALID' });
+    expect(await store.listSources(ctx)).toEqual([]);
+  });
+
   it('F06 times out a hanging restore verifier, waits for its exit and removes temporary files', async () => {
     await capture();
     const backup = join(directory, 'hanging-backup.db');
