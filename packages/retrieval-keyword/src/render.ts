@@ -1,5 +1,5 @@
 import type { EvidenceRef } from '@nmm/contracts';
-import { evidenceKey, isScopeFilteredRankedMatches, ScopeFilteredRankedMatches } from './ranking.js';
+import { evidenceKey, readAuthorizedMatches, ScopeFilteredRankedMatches } from './ranking.js';
 import type { RecallCandidate, RecallEvidence, SourceProvenance } from './ranking.js';
 
 export type TokenizerHint = 'o200k_base' | 'cl100k_base';
@@ -10,7 +10,7 @@ export interface RecallOptions {
   safetyFactor?: number;
   /**
    * 'context' (default): budgets the rendered `context` string only.
-   * 'full_response': budgets the full serialized JSON response (context, references, omittedRefs, counts),
+   * 'full_response': budgets the full serialized JSON response, including all accounting fields,
    * intended for MCP tool responses.
    */
   budgetMode?: BudgetMode;
@@ -34,20 +34,7 @@ export interface RenderedRecall {
   omittedRefs: EvidenceRef[];
   matchedCount: number;
   renderedCount: number;
-}
-
-/**
- * Neutralize renderer-reserved citation markers (`[digits]`), `@nmm-meta` lines,
- * and XML delimiter characters inside provider-supplied fields.
- */
-function neutralizeCitationAndMeta(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replace(/[<＜﹤]/g, '&lt;')
-    .replace(/[>＞﹥]/g, '&gt;')
-    .replace(/\[(\s*\d+\s*)\]/g, '&#91;$1&#93;')
-    .replace(/［(\s*\d+\s*)］/g, '&#91;$1&#93;')
-    .replace(/@nmm-meta/gi, '&#64;nmm-meta');
+  omittedRefsTruncated?: true;
 }
 
 function sourceText(item: RecallEvidence): string | undefined {
@@ -79,16 +66,24 @@ function selectOrderedEvidence(candidate: RecallCandidate): {
 
 /** Pure renderer, with tokenizer and source-safety services supplied by the composition root. */
 export function renderRecall(
+  input: ScopeFilteredRankedMatches, tokenBudget: number, dependencies: RecallRenderingDependencies,
+  options?: RecallOptions & { budgetMode?: 'context' },
+): RenderedRecall;
+export function renderRecall(
+  input: ScopeFilteredRankedMatches, tokenBudget: number, dependencies: RecallRenderingDependencies,
+  options: RecallOptions,
+): RenderedRecall | null;
+export function renderRecall(
   input: ScopeFilteredRankedMatches,
   tokenBudget: number,
   dependencies: RecallRenderingDependencies,
   options: RecallOptions = {},
-): RenderedRecall {
-  if (!isScopeFilteredRankedMatches(input)) throw new TypeError('Scope-filtered matches required');
+): RenderedRecall | null {
+  const matches = readAuthorizedMatches(input);
   if (!Number.isSafeInteger(tokenBudget) || tokenBudget < 0) throw new RangeError('Invalid token budget');
   const tokenizer = options.tokenizer ?? 'o200k_base';
   const safetyFactor = options.safetyFactor ?? 1.10;
-  const budgetMode: BudgetMode = options.budgetMode ?? 'context';
+  const budgetMode = options.budgetMode ?? 'context';
   if (!Number.isFinite(safetyFactor) || safetyFactor < 1) throw new RangeError('Invalid safety factor');
 
   const count = (text: string) => {
@@ -98,62 +93,90 @@ export function renderRecall(
   };
   const wrap = dependencies.wrapUntrustedContent;
 
-  const matches = input.matches;
-  const prepared: Array<{
-    candidate: RecallCandidate;
-    reason: string;
-    primary: RecallEvidence;
-    ordered: RecallEvidence[];
-  }> = [];
-  for (const { candidate, reason } of matches) {
+  const prepared = matches.flatMap(({ candidate, reason }) => {
     const selected = selectOrderedEvidence(candidate);
-    if (selected) prepared.push({ candidate, reason, ...selected });
-  }
-
+    return selected ? [{ candidate, reason, ...selected }] : [];
+  });
   const references: Record<number, EvidenceRef> = {};
   const numbers = new Map<string, number>();
+  // Reserve every omitted reference from the outset, including shared evidence.
   const omitted = new Map<string, EvidenceRef>();
-  const unrenderedDetails = new Map<string, EvidenceRef>();
+  for (const item of prepared) {
+    for (const ev of item.ordered) {
+      // Exact locators are opaque structured data, but must pass secret scanning.
+      wrap(JSON.stringify(ev.ref), ev.source);
+      omitted.set(evidenceKey(ev.ref), ev.ref);
+    }
+  }
+  const skipped = new Set<string>();
   const renderedDetails = new Set<string>();
   let context = '';
-  let rawTokens = 0;
   let renderedCount = 0;
+  const history: RenderedRecall[] = [];
 
-  function serializeForBudget(
-    nextContext: string,
-    nextRefs: Record<number, EvidenceRef>,
-    nextOmitted: Map<string, EvidenceRef>,
-    nextRenderedCount: number,
-  ): string {
-    if (budgetMode === 'context') return nextContext;
-    return JSON.stringify({
+  function response(
+    nextContext: string, nextRefs: Record<number, EvidenceRef>, nextOmitted: EvidenceRef[],
+    nextRenderedCount: number, rawTokens: number, truncated = false,
+  ): RenderedRecall {
+    const tokensUsed = Math.ceil(rawTokens * safetyFactor);
+    return {
       context: nextContext,
+      tokensUsed,
       references: nextRefs,
-      omittedRefs: [...nextOmitted.values()],
+      omittedRefs: nextOmitted,
       matchedCount: matches.length,
       renderedCount: nextRenderedCount,
-    });
+      budget: {
+        limit: tokenBudget, rawTokens, remaining: tokenBudget - tokensUsed,
+        tokenizer, safetyFactor, mode: budgetMode,
+      },
+      ...(truncated ? { omittedRefsTruncated: true as const } : {}),
+    };
+  }
+
+  function fits(
+    nextContext: string, nextRefs: Record<number, EvidenceRef>, nextOmitted: EvidenceRef[],
+    nextRenderedCount: number, truncated = false,
+  ): RenderedRecall | undefined {
+    if (budgetMode === 'context') {
+      const result = response(nextContext, nextRefs, nextOmitted, nextRenderedCount, count(nextContext), truncated);
+      return result.tokensUsed <= tokenBudget ? result : undefined;
+    }
+    // Accounting numbers themselves occupy tokens. Seek a fixed point on the
+    // actual wire object, and reject a candidate if no exact accounting fits.
+    const make = (raw: number) => response(nextContext, nextRefs, nextOmitted, nextRenderedCount, raw, truncated);
+    let raw = count(JSON.stringify(make(0)));
+    const seen = new Set<number>();
+    for (let attempt = 0; attempt < 8 && !seen.has(raw); attempt++) {
+      seen.add(raw);
+      const result = make(raw);
+      const actual = count(JSON.stringify(result));
+      if (actual === raw) return result.tokensUsed <= tokenBudget ? result : undefined;
+      raw = actual;
+    }
+    // Token boundaries around numeric fields can oscillate. Test nearby
+    // counts explicitly before dropping this candidate.
+    for (let candidate = Math.max(0, raw - 6); candidate <= raw + 6; candidate++) {
+      const result = make(candidate);
+      if (result.tokensUsed <= tokenBudget && count(JSON.stringify(result)) === candidate) return result;
+    }
+    return undefined;
   }
 
   function tryAppend(
-    block: string,
-    nextRefs: Record<number, EvidenceRef>,
-    nextOmitted: Map<string, EvidenceRef>,
+    block: string, nextRefs: Record<number, EvidenceRef>, nextOmitted: Map<string, EvidenceRef>,
     nextRenderedCount: number,
   ): boolean {
     const nextContext = context ? context + '\n\n' + block : block;
-    const raw = count(serializeForBudget(nextContext, nextRefs, nextOmitted, nextRenderedCount));
-    if (Math.ceil(raw * safetyFactor) > tokenBudget) return false;
+    const result = fits(nextContext, nextRefs, [...nextOmitted.values()], nextRenderedCount);
+    if (!result) return false;
     context = nextContext;
-    rawTokens = raw;
+    history.push(result);
     return true;
   }
 
   const acceptedEvidence: RecallEvidence[] = [];
-  for (let index = 0; index < prepared.length; index++) {
-    const item = prepared[index]!;
-    const { candidate, reason, primary, ordered } = item;
-
+  for (const { candidate, reason, primary, ordered } of prepared) {
     const pending = new Map<string, { number: number; ref: EvidenceRef }>();
     const labels = ordered.map(({ ref }) => {
       const key = evidenceKey(ref);
@@ -164,18 +187,17 @@ export function renderRecall(
       return '[' + number + ']';
     });
 
-    const safeReason = neutralizeCitationAndMeta(reason).replace(/[\r\n]+/g, ' ');
     let block: string;
     if (candidate.kind === 'card') {
       const cardMeta = JSON.stringify({
         revision: { id: candidate.page.id, revision: candidate.page.version },
-        owner: neutralizeCitationAndMeta(candidate.page.owner),
       });
-      const cardBody = JSON.stringify({ card: neutralizeCitationAndMeta(candidate.page.card) });
+      const cardBody = JSON.stringify({
+        reasonToOpen: reason, owner: candidate.page.owner, card: candidate.page.card,
+      });
       block = [
         'Card ' + [...new Set(labels)].join(' '),
         '@nmm-meta ' + cardMeta,
-        'Reason to open: ' + safeReason,
         wrap(cardBody, primary.source),
       ].join('\n');
     } else {
@@ -185,51 +207,30 @@ export function renderRecall(
         trustStatus: claim.trustStatus,
         conflicted: claim.conflicted,
         type: claim.type,
-        metric: neutralizeCitationAndMeta(claim.metric),
-        subject: neutralizeCitationAndMeta(claim.subject),
-        units: neutralizeCitationAndMeta(claim.units),
         period: claim.validPeriod,
         revision: { id: claim.id, revision: claim.revision },
         evidenceRevision: { id: claim.evidence.id, revision: claim.evidence.revision },
       });
-      const safeValue = typeof claim.value === 'string' ? neutralizeCitationAndMeta(claim.value) : claim.value;
-      const claimBody = JSON.stringify({ value: safeValue });
+      const claimBody = JSON.stringify({
+        reasonToOpen: reason, metric: claim.metric, subject: claim.subject,
+        units: claim.units, value: claim.value,
+      });
       block = [
         'Claim ' + [...new Set(labels)].join(' '),
         '@nmm-meta ' + claimMeta,
-        'Reason to open: ' + safeReason,
         wrap(claimBody, primary.source),
       ].join('\n');
     }
 
-    // Validate all referenced source locators as data before returning structured references.
-    for (const ev of ordered) wrap(JSON.stringify(ev.ref), ev.source);
-
     const nextRefs = { ...references };
     for (const entry of pending.values()) nextRefs[entry.number] = entry.ref;
-
-    const speculativeOmitted = new Map([...omitted, ...unrenderedDetails]);
-    if (budgetMode === 'full_response') {
-      for (const ev of ordered) speculativeOmitted.set(evidenceKey(ev.ref), ev.ref);
-      for (let later = index + 1; later < prepared.length; later++) {
-        for (const ev of prepared[later]!.ordered) {
-          speculativeOmitted.set(evidenceKey(ev.ref), ev.ref);
-        }
-      }
-    }
-
-    if (!tryAppend(block, nextRefs, speculativeOmitted, renderedCount + 1)) {
-      for (const ev of ordered) omitted.set(evidenceKey(ev.ref), ev.ref);
+    if (!tryAppend(block, nextRefs, omitted, renderedCount + 1)) {
+      for (const ev of ordered) skipped.add(evidenceKey(ev.ref));
       continue;
     }
-
     for (const [key, entry] of pending) {
       numbers.set(key, entry.number);
       references[entry.number] = entry.ref;
-    }
-    for (const ev of ordered) {
-      const key = evidenceKey(ev.ref);
-      if (!renderedDetails.has(key)) unrenderedDetails.set(key, ev.ref);
     }
     renderedCount++;
     acceptedEvidence.push(...ordered);
@@ -240,43 +241,37 @@ export function renderRecall(
     const key = evidenceKey(item.ref);
     if (renderedDetails.has(key)) continue;
     const detail = sourceText(item);
-    if (detail === undefined) {
-      unrenderedDetails.delete(key);
-      omitted.set(key, item.ref);
-      continue;
-    }
+    if (detail === undefined) continue;
     const block = 'Source [' + numbers.get(key) + ']\n' + wrap(detail, item.source);
-    const speculativeOmitted = new Map([...omitted, ...unrenderedDetails]);
-    speculativeOmitted.delete(key);
-    if (tryAppend(block, references, speculativeOmitted, renderedCount)) {
+    const speculativeOmitted = new Map(omitted);
+    if (!skipped.has(key)) speculativeOmitted.delete(key);
+    if (tryAppend(block, { ...references }, speculativeOmitted, renderedCount)) {
       renderedDetails.add(key);
-      unrenderedDetails.delete(key);
-    } else {
-      unrenderedDetails.delete(key);
-      omitted.set(key, item.ref);
+      if (!skipped.has(key)) omitted.delete(key);
     }
   }
 
-  for (const [key, ref] of unrenderedDetails) omitted.set(key, ref);
-
-  if (budgetMode === 'full_response') {
-    rawTokens = count(serializeForBudget(context, references, omitted, renderedCount));
+  // Recount the exact returned object. If necessary discard the latest accepted
+  // block and restore its previous references, omissions and accounting.
+  while (history.length) {
+    const result = history.pop()!;
+    const raw = count(budgetMode === 'context' ? result.context : JSON.stringify(result));
+    if (raw === result.budget.rawTokens && Math.ceil(raw * safetyFactor) <= tokenBudget) return result;
   }
-  const tokensUsed = Math.ceil(rawTokens * safetyFactor);
-  return {
-    context,
-    tokensUsed,
-    references,
-    omittedRefs: [...omitted.values()],
-    matchedCount: matches.length,
-    renderedCount,
-    budget: {
-      limit: tokenBudget,
-      rawTokens,
-      remaining: tokenBudget - tokensUsed,
-      tokenizer,
-      safetyFactor,
-      mode: budgetMode,
-    },
-  };
+
+  // No blocks fit. Preserve as many omission references as the envelope allows.
+  const allRefs = new Map<string, EvidenceRef>();
+  for (const item of prepared) {
+    for (const ev of item.ordered) allRefs.set(evidenceKey(ev.ref), ev.ref);
+  }
+  const remainingRefs = [...allRefs.values()];
+  do {
+    const result = fits('', {}, remainingRefs.slice(), 0, remainingRefs.length < allRefs.size);
+    if (result) return result;
+  } while (remainingRefs.pop() !== undefined);
+
+  // JSON null is the smallest explicit no-result envelope. A smaller budget
+  // cannot carry even this valid JSON value, so reject before returning data.
+  if (Math.ceil(count('null') * safetyFactor) <= tokenBudget) return null;
+  throw new RangeError('Token budget cannot carry a JSON response');
 }

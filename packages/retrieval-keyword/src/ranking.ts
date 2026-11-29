@@ -94,21 +94,21 @@ function score(candidate: RecallCandidate, query: KeywordQuery): RankedMatch | u
 }
 
 const constructToken = Symbol('ScopeFilteredRankedMatches');
-const verifiedBrand = new WeakSet<ScopeFilteredRankedMatches>();
+const authorizedMatches = new WeakMap<ScopeFilteredRankedMatches, RankedMatch[]>();
 
 export function isScopeFilteredRankedMatches(value: unknown): value is ScopeFilteredRankedMatches {
-  return value instanceof ScopeFilteredRankedMatches && verifiedBrand.has(value);
+  return value instanceof ScopeFilteredRankedMatches && authorizedMatches.has(value);
 }
 
 /** A trusted host supplies the scope authorizer; all filtering precedes scoring. */
 export class ScopeFilteredRankedMatches {
-  readonly #matches: RankedMatch[];
+  declare private readonly authorizedBrand: void;
   private constructor(matches: RankedMatch[], token?: symbol) {
     if (token !== constructToken) {
       throw new TypeError('Use ScopeFilteredRankedMatches.rank()');
     }
-    this.#matches = structuredClone(matches);
-    verifiedBrand.add(this);
+    authorizedMatches.set(this, structuredClone(matches));
+    Object.freeze(this);
   }
 
   static rank(candidates: readonly RecallCandidate[], query: KeywordQuery, canRead: ScopeAuthorizer): ScopeFilteredRankedMatches {
@@ -126,10 +126,17 @@ export class ScopeFilteredRankedMatches {
 
   /** Return an isolated snapshot so callers cannot change the authorized contents. */
   get matches(): readonly RankedMatch[] {
-    return structuredClone(this.#matches);
+    return readAuthorizedMatches(this);
   }
 }
 
 export function rankKeywords(candidates: readonly RecallCandidate[], query: KeywordQuery, canRead: ScopeAuthorizer): ScopeFilteredRankedMatches {
   return ScopeFilteredRankedMatches.rank(candidates, query, canRead);
+}
+
+/** Read a detached copy directly from the private authorization store. */
+export function readAuthorizedMatches(input: ScopeFilteredRankedMatches): readonly RankedMatch[] {
+  const matches = authorizedMatches.get(input);
+  if (!matches) throw new TypeError('Scope-filtered matches required');
+  return structuredClone(matches);
 }

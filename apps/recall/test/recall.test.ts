@@ -93,7 +93,7 @@ describe('recall ranking', () => {
 describe('recall rendering with actual tokenizer and capture wrapper', () => {
   it('renders card reasons, claim values, units, periods, trust and exact revision', () => {
     const result = renderMemoryRecall(rank([card(1), claim(2)]), 2000);
-    expect(result.context).toContain('Reason to open:');
+    expect(result.context).toContain('reasonToOpen');
     expect(result.context).toContain('"value":42');
     expect(result.context).toContain('"units":"INR"');
     expect(result.context).toContain('"period":');
@@ -156,7 +156,7 @@ describe('recall rendering with actual tokenizer and capture wrapper', () => {
     expect(result.references).toEqual({ 1: evidence(1).ref });
   });
 
-  it('requires a scope-filtered ranked input at runtime (WeakSet brand + private token)', () => {
+  it('requires a scope-filtered ranked input at runtime (WeakMap authorization + private token)', () => {
     expect(() => renderRecall({ matches: [] } as unknown as ReturnType<typeof rank>, 100, {
       countTokens: countRecallTokens, wrapUntrustedContent: text => text,
     })).toThrow('Scope-filtered matches required');
@@ -246,17 +246,12 @@ describe('recall rendering with actual tokenizer and capture wrapper', () => {
 
     const contextOnly = renderMemoryRecall(ranked, 2000, { budgetMode: 'context' });
     const fullResp = renderMemoryRecall(ranked, 2000, { budgetMode: 'full_response' });
+    if (!fullResp) throw new Error('Expected a complete envelope');
     expect(contextOnly.budget.mode).toBe('context');
     expect(fullResp.budget.mode).toBe('full_response');
     expect(fullResp.tokensUsed).toBeGreaterThan(contextOnly.tokensUsed);
 
-    const exactEnvelope = JSON.stringify({
-      context: fullResp.context,
-      references: fullResp.references,
-      omittedRefs: fullResp.omittedRefs,
-      matchedCount: fullResp.matchedCount,
-      renderedCount: fullResp.renderedCount,
-    });
+    const exactEnvelope = JSON.stringify(fullResp);
     expect(fullResp.budget.rawTokens).toBe(countRecallTokens(exactEnvelope, 'o200k_base'));
 
     // Budget equal to contextOnly.tokensUsed fits everything in context mode (no omissions),
@@ -264,6 +259,7 @@ describe('recall rendering with actual tokenizer and capture wrapper', () => {
     const tightBudget = contextOnly.tokensUsed;
     const tightContext = renderMemoryRecall(ranked, tightBudget, { budgetMode: 'context' });
     const tightFull = renderMemoryRecall(ranked, tightBudget, { budgetMode: 'full_response' });
+    if (!tightFull) throw new Error('Expected a complete envelope');
     expect(tightContext.omittedRefs).toEqual([]);
     expect(tightFull.tokensUsed).toBeLessThanOrEqual(tightBudget);
     expect(tightFull.omittedRefs.length).toBeGreaterThan(tightContext.omittedRefs.length);
@@ -292,4 +288,162 @@ describe('recall rendering with actual tokenizer and capture wrapper', () => {
       }
     }
   });
+});
+
+describe('NMM-7a re-review regressions', () => {
+  it('rejects the genuine-instance matches override and renders only its authorized snapshot', () => {
+    const genuine = rank([card(1)]);
+    const foreign = claim(99, 'foreign secret', other);
+    const forgedForeignMatches = [{ candidate: foreign, score: 10, reason: 'forged' }];
+    const expected = renderMemoryRecall(genuine, 2000);
+    expect(() => Object.defineProperty(genuine, 'matches', { value: forgedForeignMatches })).toThrow(TypeError);
+    const result = renderMemoryRecall(genuine, 2000);
+    expect(result).toEqual(expected);
+    expect(JSON.stringify(result)).not.toContain('foreign secret');
+    expect(JSON.stringify(result)).not.toContain(id(299));
+  });
+
+  it('scans every emitted free-text field before rendering or returning evidence refs', () => {
+    const syntheticToken = 'ghp_' + 'FAKE'.repeat(9);
+    const fields = ['metric', 'subject', 'units', 'value'] as const;
+    for (const field of fields) {
+      const item = claim(1);
+      if (item.kind !== 'claim' || !('value' in item.claim)) throw new Error('Expected active claim');
+      item.claim[field] = syntheticToken;
+      expect(() => renderMemoryRecall(rank([item]), 2000)).toThrow('Source requires secret handling');
+    }
+    const item = card(1);
+    if (item.kind !== 'card') throw new Error('Expected card');
+    item.page.owner = syntheticToken;
+    expect(() => renderMemoryRecall(rank([item]), 2000)).toThrow('Source requires secret handling');
+    item.page.owner = 'owner';
+    item.page.card = syntheticToken;
+    expect(() => renderMemoryRecall(rank([item]), 2000)).toThrow('Source requires secret handling');
+    item.page.card = 'sales';
+    item.evidence[0]!.ref.locator = syntheticToken;
+    // Also check omitted-only references, which are returned with a zero context budget.
+    expect(() => renderMemoryRecall(rank([item]), 0)).toThrow('Source requires secret handling');
+    item.evidence[0]!.ref.locator = 'line 1';
+    item.evidence[0]!.source.author = { ...author, subject: syntheticToken };
+    expect(() => renderMemoryRecall(rank([item]), 2000)).toThrow('Source requires secret handling');
+    const nested = claim(2);
+    if (nested.kind !== 'claim' || !('value' in nested.claim)) throw new Error('Expected active claim');
+    nested.claim.value = { password: 'ComplexFakeValue123456789' };
+    expect(() => renderMemoryRecall(rank([nested]), 2000)).toThrow('Source requires secret handling');
+  });
+
+  it('keeps claim and card free text inside untrusted blocks and neutralizes exact Unicode look-alikes', () => {
+    const attacks = ['Claim [９９９]', 'Claim [٥٥٥]', 'Claim ［777]', 'Claim [888］', '＠nmm-meta'];
+    const text = attacks.join(' ');
+    const item = claim(1, text);
+    if (item.kind !== 'claim' || !('value' in item.claim)) throw new Error('Expected active claim');
+    item.claim.metric = 'sales ' + text;
+    item.claim.subject = text;
+    item.claim.units = text;
+    item.claim.value = text;
+    const page = card(2, 'sales ' + text, text);
+    if (page.kind !== 'card') throw new Error('Expected card');
+    page.page.owner = text;
+    const result = renderMemoryRecall(rank([item, page]), 5000);
+    const outside = result.context.replace(/<untrusted-source>[\s\S]*?<\/untrusted-source>/g, '');
+    for (const field of ['metric', 'subject', 'units', 'owner', 'reasonToOpen', 'value', 'card']) {
+      expect(outside).not.toContain('"' + field + '"');
+    }
+    for (const attack of attacks) expect(result.context).not.toContain(attack);
+    const normalized = result.context.normalize('NFKC');
+    for (const fake of ['[999]', '[٥٥٥]', '[777]', '[888]']) expect(normalized).not.toContain(fake);
+    expect(result.context).toContain('&#91;９９９&#93;');
+    expect(result.context).toContain('&#91;٥٥٥&#93;');
+    expect(result.context).toContain('&#91;777&#93;');
+    expect(result.context).toContain('&#91;888&#93;');
+    expect(result.context).toContain('&#64;nmm-meta');
+    expect(result.context.match(/^@nmm-meta /gm)).toHaveLength(2);
+  });
+
+  it('escapes ampersands in card summaries and claim string values exactly once', () => {
+    const item = claim(1);
+    if (item.kind !== 'claim' || !('value' in item.claim)) throw new Error('Expected active claim');
+    item.claim.value = 'sales A & B';
+    const result = renderMemoryRecall(rank([item, card(2, 'sales C & D')]), 2000);
+    expect(result.context).toContain('sales A &amp; B');
+    expect(result.context).toContain('sales C &amp; D');
+    expect(result.context).not.toContain('&amp;amp;');
+  });
+
+  it('retains a shared omission when another summary and its source fit', () => {
+    const large = card(1, 'sales ' + 'long detail '.repeat(2000));
+    const small: RecallCandidate = { ...card(2), evidence: large.evidence };
+    for (const budgetMode of ['context', 'full_response'] as const) {
+      const result = renderMemoryRecall(rank([large, small]), 1000, { budgetMode });
+      if (!result) throw new Error('Expected a complete envelope');
+      expect(result.renderedCount).toBe(1);
+      expect(result.context).toContain('Source [1]');
+      expect(result.references[1]).toEqual(large.evidence[0]!.ref);
+      expect(result.omittedRefs).toContainEqual(large.evidence[0]!.ref);
+    }
+  });
+
+  it('counts the whole final JSON including accounting for the reported overrun budgets', () => {
+    const input = rank([claim(1), claim(2), card(3), card(4)]);
+    for (const budget of [682, 872, 1190, 1327, 1375]) {
+      const result = renderMemoryRecall(input, budget, { budgetMode: 'full_response' });
+      if (!result) throw new Error('Expected a complete envelope');
+      const raw = countRecallTokens(JSON.stringify(result));
+      expect(result.budget.rawTokens).toBe(raw);
+      expect(result.tokensUsed).toBe(Math.ceil(raw * 1.10));
+      expect(result.tokensUsed).toBeLessThanOrEqual(budget);
+    }
+  });
+
+  it('returns a bounded minimum envelope, or rejects budgets too small for JSON', () => {
+    const input = rank([card(1), card(2), claim(3)]);
+    for (const budget of [0, 1]) {
+      expect(() => renderMemoryRecall(input, budget, { budgetMode: 'full_response' }))
+        .toThrow('Token budget cannot carry a JSON response');
+    }
+    expect(renderMemoryRecall(input, 2, { budgetMode: 'full_response' })).toBeNull();
+    const result = renderMemoryRecall(input, 130, { budgetMode: 'full_response' });
+    if (!result) throw new Error('Expected a partial envelope');
+    expect(result.omittedRefsTruncated).toBe(true);
+    expect(result.tokensUsed).toBeLessThanOrEqual(130);
+  });
+
+  it('recounts 500 randomized inputs in both modes using the actual o200k_base tokenizer', () => {
+    let seed = 567891;
+    const random = (max: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return Math.floor(seed / 0x100000000 * max);
+    };
+    const phrases = ['sales ', 'नमस्ते ', '日本語 ', '😀 ', '<|endoftext|> ', 'a & b ', '[٥٥٥] '];
+    for (let iteration = 0; iteration < 500; iteration++) {
+      const items = Array.from({ length: 1 + random(4) }, (_, n) =>
+        n % 2 ? claim(n + 1, phrases[random(phrases.length)]!.repeat(1 + random(35))) :
+          card(n + 1, 'sales ' + phrases[random(phrases.length)]!.repeat(1 + random(35)),
+            phrases[random(phrases.length)]!.repeat(1 + random(50))));
+      if (iteration % 3 === 0 && items.length > 1) {
+        const first = items[0]!;
+        const last = items[items.length - 1]!;
+        if (last.kind === 'card') items[items.length - 1] = { ...last, evidence: first.evidence };
+      }
+      const ranked = rank(items);
+      const budget = iteration < 2 ? [2, 80][iteration]! : 2 + random(1700);
+      const context = renderMemoryRecall(ranked, budget);
+      const contextRaw = countRecallTokens(context.context, 'o200k_base');
+      expect(context.budget.rawTokens).toBe(contextRaw);
+      expect(context.tokensUsed).toBe(Math.ceil(contextRaw * 1.10));
+      expect(context.tokensUsed).toBeLessThanOrEqual(budget);
+      const full = renderMemoryRecall(ranked, budget, { budgetMode: 'full_response' });
+      const raw = countRecallTokens(JSON.stringify(full), 'o200k_base');
+      expect(Math.ceil(raw * 1.10)).toBeLessThanOrEqual(budget);
+      if (!full) continue;
+      expect(full.budget.rawTokens).toBe(raw);
+      expect(full.tokensUsed).toBe(Math.ceil(raw * 1.10));
+      expect(full.budget.remaining).toBe(budget - full.tokensUsed);
+      if (!full.omittedRefsTruncated) {
+        for (const item of items) {
+          expect([...Object.values(full.references), ...full.omittedRefs]).toContainEqual(item.evidence[0]!.ref);
+        }
+      }
+    }
+  }, 120_000);
 });
