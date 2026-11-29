@@ -1,9 +1,9 @@
 import { z } from 'zod';
-import { compareTimestamps } from './timestamps.js';
+import { compareTimestamps, isValidTimestamp } from './timestamps.js';
 
 export const idSchema = z.string().uuid().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, 'Expected UUIDv4').transform(value => value.toLowerCase());
 const text = z.string().min(1);
-const timestamp = z.string().datetime({ offset: true });
+const timestamp = z.string().refine(isValidTimestamp, 'Invalid timestamp');
 const revision = z.number().int().positive();
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 export const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
@@ -48,7 +48,8 @@ export const evidenceRefSchema = recordRefSchema.extend({ locator: text });
 export type EvidenceRef = z.infer<typeof evidenceRefSchema>;
 
 export const validPeriodSchema = z.object({ start: timestamp, end: timestamp }).strict()
-  .refine(period => compareTimestamps(period.start, period.end) <= 0, 'Period end must not precede start');
+  .refine(period => !isValidTimestamp(period.start) || !isValidTimestamp(period.end)
+    || compareTimestamps(period.start, period.end) <= 0, 'Period end must not precede start');
 export type ValidPeriod = z.infer<typeof validPeriodSchema>;
 
 export const authorSchema = z.object({
@@ -111,6 +112,7 @@ export const redactedClaimSchema = tombstoneSchema.extend({
   scope: scopeSchema,
   revision,
   hash: text,
+  supersedes: recordRefSchema.optional(),
 }).strict();
 export const claimSchema = z.union([activeClaimSchema, redactedClaimSchema]);
 export type Claim = z.infer<typeof claimSchema>;
@@ -122,7 +124,7 @@ export const conditionSchema = z.object({
   value: z.union([z.number().finite(), z.string(), z.tuple([z.number().finite(), z.number().finite()])]),
   units: text,
   period: validPeriodSchema,
-  aggregation: text,
+  aggregation: text.optional(),
 }).strict().superRefine((condition, context) => {
   const value = condition.value;
   const valid = condition.operator === 'between'
