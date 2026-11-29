@@ -394,6 +394,8 @@ export class ProviderRegistry {
     const request = snapshot(parsed.data);
     if (request.previous && !grant.operations.includes('correct')) throw new MemoryError('NOT_FOUND');
     return this.runOperation(scope, request.previous ? 'correct' : 'capture', async () => {
+      const receipt = await this.runRequired(scope, 'storage', storage => storage.findCaptureReceipt(requestContext, request));
+      if (receipt) return { ref: receipt, status: request.previous ? 'corrected' : 'captured' };
       const sanitized = await this.runRequired(scope, 'secretScanner', async scanner => {
         // Scan metadata as well as source content. The request key is hashed by storage.
         await scanner.scan(requestContext, { sourceKind: request.sourceKind,
@@ -449,8 +451,8 @@ export class ProviderRegistry {
     const bound = bindingContext(entry, context);
     const [record, outbox, active] = snapshot([source, event, claims] as const);
     return this.invoke(entry, 'storage', () => request.previous
-      ? storage.correct(bound, request.previous.revision, record, outbox, active, request.requestKey, capability)
-      : storage.capture(bound, record, outbox, request.requestKey, active, capability), sourceRevisionSchema);
+      ? storage.correct(bound, request.previous.revision, record, outbox, active, request.requestKey, capability, request)
+      : storage.capture(bound, record, outbox, request.requestKey, active, capability, request), sourceRevisionSchema);
   }
 
   /** Host-only executor entry point. The agent role facade never exposes this binding. */

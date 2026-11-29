@@ -3,11 +3,11 @@ import { existsSync, renameSync, rmSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import {
-  activeClaimSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
+  activeClaimSchema, captureInputSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
   reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema,
 } from '@nmm/contracts';
 import type {
-  AsOf, AuditEvent, Claim, Decision, Event, EvidenceRef, OperationContext, RecordRef,
+  AsOf, AuditEvent, CaptureInput, Claim, Decision, Event, EvidenceRef, OperationContext, RecordRef,
   Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, ValidPeriod, WorkLogEntry,
 } from '@nmm/contracts';
 import { Database, canonical, sha256, schemaVersion } from './database.js';
@@ -161,21 +161,45 @@ export class LibsqlStorage implements StorageProvider {
     return { source: { ...source, author }, event, claims };
   }
 
-  private captureFingerprint(source: SourceRevision, event: Event, claims: readonly ActiveClaim[]): string {
+  private captureKey(context: OperationContext, requestKey: string): string {
+    return sha256(canonical([context.assignment.subject, requestKey]));
+  }
+
+  private captureFingerprint(request: Pick<CaptureInput, 'sourceKind' | 'previous'> & { payload?: SourceRevision['payload']; attachment?: SourceRevision['attachment'] }): string {
     return sha256(canonical({
-      sourceKind: source.sourceKind, payload: source.payload, attachment: source.attachment, author: source.author,
-      predecessor: source.predecessor,
-      claims: claims.map(({ id, recordedAt, evidence, ...claim }) => ({ ...claim, locator: evidence.locator })),
-      eventType: event.type, eventVersion: event.version,
+      sourceKind: request.sourceKind, payload: request.payload, previous: request.previous, attachment: request.attachment,
     }));
   }
 
-  async capture(context: OperationContext, input: SourceRevision, inputEvent: Event, requestKey: string, inputs: readonly ActiveClaim[], attestation?: object): Promise<SourceRevision> {
+  private writeFingerprint(source: SourceRevision, requestKey: string | undefined, originalRequest?: CaptureInput): string {
+    if (originalRequest !== undefined) {
+      const request = parse(captureInputSchema, originalRequest);
+      if (request.requestKey !== requestKey || canonical(request.previous ?? null) !== canonical(source.predecessor ?? null)) invalid();
+      return this.captureFingerprint(request);
+    }
+    return this.captureFingerprint({ sourceKind: source.sourceKind, payload: source.payload,
+      attachment: source.attachment, previous: source.predecessor });
+  }
+
+  async findCaptureReceipt(context: OperationContext, input: CaptureInput): Promise<RecordRef | undefined> {
+    const { db, scope } = await this.scoped(context, 'capture');
+    const request = parse(captureInputSchema, input);
+    if (request.previous && !context.assignment.operations.includes('correct')) throw new MemoryError('NOT_FOUND');
+    const key = this.captureKey(context, request.requestKey);
+    const fingerprint = this.captureFingerprint(request);
+    return db.run(async () => {
+      const receipt = await db.get<CaptureReceipt>('capture_idempotency', scope, key, 1);
+      if (receipt && receipt.fingerprint !== fingerprint) conflict();
+      return receipt?.ref;
+    });
+  }
+
+  async capture(context: OperationContext, input: SourceRevision, inputEvent: Event, requestKey: string, inputs: readonly ActiveClaim[], attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision> {
     const { db, scope } = await this.scoped(context, 'capture');
     const { source, event, claims } = this.validateSource(context, input, inputEvent, inputs, 'source.captured', attestation);
     if (!requestKey || source.revision !== 1 || source.predecessor) invalid();
-    const key = sha256(requestKey);
-    const fingerprint = this.captureFingerprint(source, event, claims);
+    const key = this.captureKey(context, requestKey);
+    const fingerprint = this.writeFingerprint(source, requestKey, originalRequest);
     return db.transaction(async () => {
       const receipt = await db.get<CaptureReceipt>('capture_idempotency', scope, key, 1);
       if (receipt) {
@@ -218,17 +242,15 @@ export class LibsqlStorage implements StorageProvider {
     return source;
   }
 
-  async correct(context: OperationContext, expectedRevision: number, input: SourceRevision, inputEvent: Event, inputs: readonly ActiveClaim[], requestKey?: string, attestation?: object): Promise<SourceRevision> {
+  async correct(context: OperationContext, expectedRevision: number, input: SourceRevision, inputEvent: Event, inputs: readonly ActiveClaim[], requestKey?: string, attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision> {
     const { db, scope } = await this.scoped(context, 'correct');
     if (attestation !== undefined && !context.assignment.operations.includes('capture')) throw new MemoryError('NOT_FOUND');
     const { source, event, claims } = this.validateSource(context, input, inputEvent, inputs, 'source.corrected', attestation);
     if (source.revision !== expectedRevision + 1 || source.predecessor?.id !== source.id || source.predecessor.revision !== expectedRevision) invalid();
     if (requestKey !== undefined && !requestKey) invalid();
-    const key = requestKey === undefined ? undefined : sha256(requestKey);
-    const fingerprint = this.captureFingerprint(source, event, claims);
+    const key = requestKey === undefined ? undefined : this.captureKey(context, requestKey);
+    const fingerprint = this.writeFingerprint(source, requestKey, originalRequest);
     return db.transaction(async () => {
-      const head = required(await db.get<Head>('source_heads', scope, source.id, 1));
-      required(await db.get<SourceRevision>('source_revisions', scope, source.id, expectedRevision));
       if (key !== undefined) {
         const receipt = await db.get<CaptureReceipt>('capture_idempotency', scope, key, 1);
         if (receipt) {
@@ -236,6 +258,8 @@ export class LibsqlStorage implements StorageProvider {
           return required(await db.get<SourceRevision>('source_revisions', scope, receipt.ref.id, receipt.ref.revision));
         }
       }
+      const head = required(await db.get<Head>('source_heads', scope, source.id, 1));
+      required(await db.get<SourceRevision>('source_revisions', scope, source.id, expectedRevision));
       if (head.revision !== expectedRevision) conflict();
       await db.put('source_revisions', scope, source.id, source.revision, source);
       const prior = key === undefined ? [] : (await db.list<StoredClaim>('claims', scope))

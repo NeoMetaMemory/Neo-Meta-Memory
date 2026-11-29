@@ -135,6 +135,16 @@ describe('encrypted libSQL storage', () => {
     expect(await store.readOutbox(ctx, 'worker')).toHaveLength(1);
   });
 
+  it('deduplicates storage writes across assignment renewal and changed extraction output', async () => {
+    const first = record(ctx);
+    await store.capture(ctx, first.source, first.event, 'stable-request', [first.claim]);
+    const renewed = { ...ctx, assignment: { ...ctx.assignment, id: randomUUID() } };
+    const replay = record(renewed);
+    expect(await store.capture(renewed, replay.source, replay.event, 'stable-request', [])).toEqual(first.source);
+    expect(await store.queryClaims(ctx)).toEqual([first.claim]);
+    expect(await store.readOutbox(ctx, 'worker')).toEqual([first.event]);
+  });
+
   it('allows exactly one concurrent correction across two connections', async () => {
     const first = await capture();
     const a = record(ctx, 11, first.source);

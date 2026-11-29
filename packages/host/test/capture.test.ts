@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sourceRevisionSchema } from '@nmm/contracts';
 import type { ActiveClaim, CaptureInput, Event, OperationContext, Scope, SourceRevision } from '@nmm/contracts';
 import { captureManifest, deterministicCapture, wrapUntrustedContent } from '@nmm/capture';
@@ -108,6 +108,43 @@ describe('host capture pipeline', () => {
       expect.objectContaining({ type: 'source.captured', recordRef: initial.ref }),
       expect.objectContaining({ type: 'source.corrected', recordRef: corrected.ref }),
     ]));
+    expect(await host.storage.readOutbox(ctx, 'review')).toHaveLength(2);
+  });
+
+  it('replays capture and correction receipts after assignment renewal, company policy change and extractor change', async () => {
+    const request = input('company-a-april-correction-11');
+    const first = await host.registry.capture(ctx, request);
+    const correction = { ...input('company-a-april-correction-9'), previous: first.ref };
+    const corrected = await host.registry.capture(ctx, correction);
+    const renewed = { ...ctx, assignment: { ...ctx.assignment, id: randomUUID() } };
+    expect(await host.registry.capture(renewed, request)).toEqual(first);
+    expect(await host.registry.capture(renewed, correction)).toEqual(corrected);
+
+    await host.storage.close();
+    host = createCaptureHost(directory, {});
+    host.registerScope(ctx.scope);
+    expect(await host.registry.capture(renewed, request)).toEqual(first);
+    expect(await host.registry.capture(renewed, correction)).toEqual(corrected);
+
+    host.registry.disable(ctx.scope, captureManifest.id);
+    const extract = vi.fn(async () => []);
+    host.registry.register(ctx.scope, captureManifest, { capture: { extract } }, '@nmm/capture');
+    expect(await host.registry.capture(renewed, request)).toEqual(first);
+    expect(await host.registry.capture(renewed, correction)).toEqual(corrected);
+    await expect(host.registry.capture(renewed, { ...request, payload: correction.payload })).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(extract).not.toHaveBeenCalled();
+    expect(await host.storage.listSources(ctx)).toHaveLength(2);
+    expect(await host.storage.readOutbox(ctx, 'review')).toHaveLength(2);
+  });
+
+  it('scopes request keys to caller subjects and canonicalizes request content', async () => {
+    const request = input('company-a-april');
+    const first = await host.registry.capture(ctx, request);
+    const reversed = Object.fromEntries(Object.entries(request.payload as object).reverse());
+    expect(await host.registry.capture(ctx, { ...request, payload: reversed })).toEqual(first);
+    const other = { ...ctx, assignment: { ...ctx.assignment, id: randomUUID(), subject: 'another-caller' } };
+    const second = await host.registry.capture(other, request);
+    expect(second.ref.id).not.toBe(first.ref.id);
     expect(await host.storage.readOutbox(ctx, 'review')).toHaveLength(2);
   });
 

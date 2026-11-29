@@ -79,9 +79,11 @@ export interface HandoffResult {
 }
 
 export interface StorageProvider extends Provider {
-  capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string, claims: readonly ActiveClaim[], attestation?: object): Promise<SourceRevision>;
+  capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string, claims: readonly ActiveClaim[], attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision>;
+  /** Look up a receipt in the verified project and caller subject. A reused key with different canonical request content is a conflict. */
+  findCaptureReceipt(context: OperationContext, request: CaptureInput): Promise<RecordRef | undefined>;
   cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
-  correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims: readonly ActiveClaim[], requestKey?: string, attestation?: object): Promise<SourceRevision>;
+  correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims: readonly ActiveClaim[], requestKey?: string, attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision>;
   recordWork(context: OperationContext, entry: WorkLogEntry): Promise<WorkLogEntry>;
   recordDecision(context: OperationContext, decision: Decision): Promise<Decision>;
   listReviews(context: OperationContext, filter: ReviewFilter): Promise<Review[]>;
@@ -184,7 +186,7 @@ export const credentialExecutorResultSchema = z.string().optional();
 
 export const providerResultSchemas = {
   storage: {
-    capture: sourceRevisionSchema, cite: sourceRevisionSchema, correct: sourceRevisionSchema,
+    capture: sourceRevisionSchema, findCaptureReceipt: recordRefSchema.optional(), cite: sourceRevisionSchema, correct: sourceRevisionSchema,
     recordWork: workLogEntrySchema, recordDecision: decisionSchema,
     listReviews: z.array(reviewSchema), updateReview: reviewSchema,
   },

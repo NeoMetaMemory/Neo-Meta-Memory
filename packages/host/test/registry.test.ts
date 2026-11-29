@@ -48,7 +48,7 @@ function sourceRevision(): SourceRevision {
 function storage(isAvailable = true): StorageProvider {
   return {
     isAvailable: () => isAvailable,
-    capture: vi.fn(), cite: vi.fn(async () => sourceRevision()), correct: vi.fn(), recordWork: vi.fn(),
+    capture: vi.fn(), findCaptureReceipt: vi.fn(), cite: vi.fn(async () => sourceRevision()), correct: vi.fn(), recordWork: vi.fn(),
     recordDecision: vi.fn(), listReviews: vi.fn(), updateReview: vi.fn(),
   };
 }
