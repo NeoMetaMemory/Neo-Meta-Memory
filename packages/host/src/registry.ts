@@ -1,11 +1,12 @@
+import { createHash, randomUUID } from 'node:crypto';
 import semver from 'semver';
-import { assignmentSchema, availabilityResultSchema, credentialExecutorResultSchema, manifestSchema, MemoryError, providerResultSchemas, scopeSchema } from '@nmm/contracts';
+import { assignmentSchema, captureInputSchema, availabilityResultSchema, credentialExecutorResultSchema, manifestSchema, MemoryError, providerResultSchemas, scopeSchema, sourceRevisionSchema } from '@nmm/contracts';
 import type {
-  Assignment, CredentialExecutor, Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole, RetrievalMatch,
-  RetrievalQuery, Scope,
+  ActiveClaim, Assignment, CaptureInput, CaptureResult, Claim, CredentialExecutor, Event, Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole, RetrievalMatch,
+  RetrievalQuery, Scope, SourceRevision,
 } from '@nmm/contracts';
 
-export const HOST_API_VERSION = '0.1.0';
+export const HOST_API_VERSION = '0.2.0';
 
 interface Registration {
   readonly scope: Scope;
@@ -20,13 +21,14 @@ function resultSchemas(role: ProviderRole): Readonly<Record<string, { parse(valu
   return providerResultSchemas[role];
 }
 
-export type MemoryOperation = 'capture' | 'recall' | 'cite' | 'recordWork' | 'correct'
+export type MemoryOperation = 'capture' | 'recall' | 'cite' | 'readClaimLineage' | 'recordWork' | 'correct'
   | 'recordDecision' | 'handoff' | 'listReviews' | 'updateReview';
 
 const requiredRoles: Record<MemoryOperation, readonly ProviderRole[]> = {
   capture: ['storage', 'capture', 'secretScanner'],
   recall: ['storage', 'retrieval'],
   cite: ['storage'],
+  readClaimLineage: ['storage'],
   recordWork: ['storage', 'handoff'],
   correct: ['storage', 'capture', 'secretScanner'],
   recordDecision: ['storage', 'decisionReview'],
@@ -81,7 +83,36 @@ function bindingContext(entry: Registration, context: OperationContext): Operati
   return deepFreeze({ assignment: structuredClone(context.assignment), scope: structuredClone(entry.scope) });
 }
 
+function assertReadGrant(context: OperationContext): Scope {
+  const selected = scopeSchema.parse(context.scope);
+  const grant = assignmentSchema.parse(context.assignment);
+  if (selected.companyId !== grant.companyId || !grant.operations.includes('read')) {
+    throw new MemoryError('NOT_FOUND');
+  }
+  const project: Scope = {
+    level: 'project',
+    companyId: grant.companyId,
+    teamId: grant.teamId,
+    projectId: grant.projectId,
+  };
+  const readScopes = [project, ...(grant.readScopes ?? [])];
+  if (!readScopes.some(allowed => scopeKey(allowed) === scopeKey(selected))) {
+    throw new MemoryError('NOT_FOUND');
+  }
+  return selected;
+}
+
+/** Private host composition settings; never sourced from a capture request. */
+export interface CaptureTrust {
+  readonly capability: object;
+  readonly deterministicProvider: ProviderMap['capture'];
+  readonly storage: ProviderMap['storage'];
+  readonly systemOfRecordKinds: (companyId: string) => readonly string[];
+  readonly ingestionRoles: (companyId: string) => readonly string[];
+}
+
 export class ProviderRegistry {
+  readonly #captureTrust: CaptureTrust | undefined;
   private readonly scopes = new Map<string, Map<string, Registration>>();
   private readonly trusted: ReadonlyMap<string, TrustedProvider>;
   private readonly configurations = new Map<string, ScopeConfiguration>();
@@ -92,7 +123,9 @@ export class ProviderRegistry {
     readonly hostApiVersion = HOST_API_VERSION,
     private readonly reportDisableError: (error: unknown, scope: Scope, id: string) => void =
       (_error, _scope, id) => console.error('Provider disable listener failed for "' + id + '"'),
+    captureTrust?: CaptureTrust,
   ) {
+    this.#captureTrust = captureTrust && Object.freeze({ ...captureTrust });
     this.trusted = new Map(Object.entries(trustedProviders).map(([id, trust]) =>
       [id, typeof trust === 'string' ? { packageName: trust } : structuredClone(trust)]));
     if (!semver.valid(hostApiVersion)) throw new MemoryError('INVALID', 'Invalid host API version');
@@ -297,9 +330,20 @@ export class ProviderRegistry {
       for (const [method, schema] of Object.entries(resultSchemas(role))) {
         const implementation = (Reflect.get(provider, method) as (...args: unknown[]) => unknown).bind(provider);
         facade[method] = async (context: OperationContext, ...args: unknown[]) => {
+          if (role === 'storage' && method === 'readClaimLineage') {
+            assertReadGrant(context);
+          }
           const boundContext = bindingContext(entry, context);
           const inputs = snapshot(args);
-          return this.invoke(entry, role, () => implementation(boundContext, ...inputs), schema);
+          const result = await this.invoke(entry, role, () => implementation(boundContext, ...inputs), schema);
+          if (role === 'storage' && method === 'readClaimLineage') {
+            const claims = result as Claim[];
+            if (claims.some(claim => scopeKey(claim.scope) !== entry.scopeKey)) {
+              throw unavailable(role, entry.manifest.id);
+            }
+            return structuredClone(claims);
+          }
+          return result;
         };
       }
       if (provider.isAvailable) {
@@ -365,6 +409,83 @@ export class ProviderRegistry {
     }
   }
 
+  /** The context is constructed by the host after verifying the signed assignment. */
+  async capture(context: OperationContext, input: CaptureInput): Promise<CaptureResult> {
+    const assignment = assignmentSchema.safeParse(context.assignment);
+    const selected = scopeSchema.safeParse(context.scope);
+    if (!assignment.success || !selected.success) throw new MemoryError('NOT_FOUND');
+    const grant = assignment.data;
+    const scope: Scope = { level: 'project', companyId: grant.companyId, teamId: grant.teamId, projectId: grant.projectId };
+    if (!grant.operations.includes('capture') || scopeKey(selected.data) !== scopeKey(scope)) {
+      throw new MemoryError('NOT_FOUND');
+    }
+    const requestContext = snapshot({ assignment: grant, scope });
+    const parsed = captureInputSchema.safeParse(input);
+    if (!parsed.success) throw new MemoryError('INVALID', 'Invalid capture input');
+    const request = snapshot(parsed.data);
+    if (request.previous && !grant.operations.includes('correct')) throw new MemoryError('NOT_FOUND');
+    return this.runOperation(scope, request.previous ? 'correct' : 'capture', async () => {
+      const sanitized = await this.runRequired(scope, 'secretScanner', async scanner => {
+        // Scan metadata as well as source content. The request key is hashed by storage.
+        await scanner.scan(requestContext, { sourceKind: request.sourceKind,
+          payload: { requestKey: request.requestKey, subject: grant.subject } });
+        return scanner.scan(requestContext, { sourceKind: request.sourceKind, payload: request.payload });
+      });
+      if (sanitized.payload === undefined || sanitized.attachment !== undefined) {
+        throw new MemoryError('INVALID', 'Invalid sanitized capture input');
+      }
+      const author = { kind: (['human', 'person'].includes(grant.role) ? 'person' : 'agent') as 'person' | 'agent',
+        subject: grant.subject, assignmentId: grant.id };
+      const source = sourceRevisionSchema.parse({
+        id: request.previous?.id ?? randomUUID(), scope, revision: (request.previous?.revision ?? 0) + 1,
+        ...(request.previous ? { predecessor: request.previous } : {}),
+        recordedAt: new Date().toISOString(), author, sourceKind: sanitized.sourceKind,
+        payload: sanitized.payload, hash: createHash('sha256').update(JSON.stringify(sanitized.payload)).digest('hex'),
+      });
+      const receipt = await this.runRequired(scope, 'storage', storage => storage.findCaptureReceipt(requestContext, request, source));
+      if (receipt) return { ref: receipt, status: request.previous ? 'corrected' : 'captured' };
+      const captureEntries = this.entries(scope, 'capture');
+      if (captureEntries.length !== 1) {
+        if (captureEntries.length > 1) throw new MemoryError('CONFLICT', 'Multiple capture providers; select a provider ID');
+        throw unavailable('capture');
+      }
+      const captureEntry = captureEntries[0]!;
+      const deterministic = captureEntry.providers.capture === this.#captureTrust?.deterministicProvider;
+      const drafts = await this.facade(captureEntry, 'capture').extract(requestContext, source);
+      const eligible = deterministic && source.sourceKind !== 'agent-note' &&
+        this.#captureTrust?.systemOfRecordKinds(scope.companyId).includes(source.sourceKind) &&
+        this.#captureTrust.ingestionRoles(scope.companyId).includes(grant.role) &&
+        source.payload !== null && typeof source.payload === 'object' && !Array.isArray(source.payload) &&
+        source.payload.format === 'campaign-report';
+      const claims: ActiveClaim[] = drafts.map(draft => {
+        const confirmed = eligible && draft.type === 'outcome';
+        return { ...draft, id: randomUUID(), revision: 1, conflicted: false,
+          author: confirmed ? { ...author, kind: 'system' } : author,
+          trustStatus: confirmed ? 'confirmed' : 'proposed' };
+      });
+      const event: Event = { id: randomUUID(), scope, type: request.previous ? 'source.corrected' : 'source.captured',
+        version: 1, recordRef: { id: source.id, revision: source.revision } };
+      const saved = await this.#writeCapture(requestContext, source, event, request, claims,
+        claims.some(claim => claim.author.kind === 'system') ? this.#captureTrust?.capability : undefined);
+      return { ref: { id: saved.id, revision: saved.revision }, status: request.previous ? 'corrected' : 'captured' };
+    });
+  }
+
+  /** The normal provider facade clones all arguments, so it cannot transmit the identity token. */
+  async #writeCapture(context: OperationContext, source: SourceRevision, event: Event,
+    request: CaptureInput, claims: readonly ActiveClaim[], capability: object | undefined): Promise<SourceRevision> {
+    const entries = this.entries(context.scope, 'storage');
+    if (entries.length !== 1) throw unavailable('storage');
+    const entry = entries[0]!;
+    const storage = entry.providers.storage!;
+    if (capability !== undefined && storage !== this.#captureTrust?.storage) throw unavailable('storage');
+    const bound = bindingContext(entry, context);
+    const [record, outbox, active] = snapshot([source, event, claims] as const);
+    return this.invoke(entry, 'storage', () => request.previous
+      ? storage.correct(bound, request.previous.revision, record, outbox, active, request.requestKey, capability, request)
+      : storage.capture(bound, record, outbox, request.requestKey, active, capability, request), sourceRevisionSchema);
+  }
+
   /** Host-only executor entry point. The agent role facade never exposes this binding. */
   async runCredentialExecutor(
     scope: Scope, assignment: Assignment, handle: string, tool: string, action: string, id?: string,
@@ -427,5 +548,12 @@ export class ProviderRegistry {
     checkedMatches();
     for (const entry of retrievers.filter(entry => required(entry).length === 0)) await run(entry);
     return checkedMatches();
+  }
+
+  /** Read scoped claim lineage through the storage provider with grant, schema, and scope checks. */
+  async readClaimLineage(context: OperationContext): Promise<Claim[]> {
+    const scope = assertReadGrant(context);
+    return this.runOperation(scope, 'readClaimLineage', () =>
+      this.runRequired(scope, 'storage', provider => provider.readClaimLineage(context)));
   }
 }
