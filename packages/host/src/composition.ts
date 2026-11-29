@@ -17,7 +17,7 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
   const capability = Object.freeze(Object.create(null) as object);
   const storage = new LibsqlStorage(directory, { systemOfRecordKinds, ingestionRoles, systemCaptureCapability: capability });
   const reviewQueues = new Map<string, Promise<void>>();
-  // Only a successful host capture can enter this internal, project-scoped review path.
+  // Only a successful host capture can enter this internal, capture-scoped review path.
   const afterCapture = async (context: OperationContext, ref: RecordRef): Promise<void> => {
     const key = scopeKey(context.scope);
     const previous = reviewQueues.get(key) ?? Promise.resolve();

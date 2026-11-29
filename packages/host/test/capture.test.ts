@@ -51,6 +51,79 @@ describe('host capture pipeline', () => {
     }
   });
 
+  async function reviewFixture() {
+    const reviewer: OperationContext = { ...ctx, assignment: { ...ctx.assignment,
+      operations: [...ctx.assignment.operations, 'decide', 'review'] } };
+    const initial = await host.registry.capture(ctx, input('company-a-april-correction-11'));
+    const claim = (await host.storage.queryClaims(ctx))[0]!;
+    const decision = async () => {
+      // Capture timestamps and decision timestamps must be strictly ordered.
+      await new Promise(resolve => setTimeout(resolve, 2));
+      return host.registry.recordDecision(reviewer, {
+        owner: ctx.assignment.subject, action: 'Repeat campaign', alternatives: ['Pause'],
+        evidenceRefs: [{ id: claim.id, revision: claim.revision }],
+        condition: { metric: claim.metric, subject: claim.subject, operator: '>=', value: 10,
+          units: claim.units, period: claim.validPeriod },
+      });
+    };
+    const correction = { ...input('company-a-april-correction-9'), previous: initial.ref };
+    return { reviewer, initial, decision, correction };
+  }
+
+  it('H1 persists fresh captures and receipt replays despite review failure, then reconciles on the next capture', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    const d = await decision();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fail = vi.spyOn(host.storage, 'listReviews').mockRejectedValueOnce(new Error('private review content'));
+    try {
+      const corrected = await host.registry.capture(ctx, correction);
+      expect(corrected.status).toBe('corrected');
+      expect(await host.storage.getRevision(ctx, corrected.ref)).toMatchObject({ payload: { value: 9 } });
+      fail.mockRejectedValueOnce(new Error('private receipt content'));
+      expect(await host.registry.capture(ctx, correction)).toEqual(corrected);
+      expect(log.mock.calls).toEqual([
+        ['Post-capture review reconciliation failed; retry pending'],
+        ['Post-capture review reconciliation failed; retry pending'],
+      ]);
+      expect(await host.storage.listReviews(reviewer)).toEqual([]);
+      await host.registry.capture(ctx, input('t11-agent-note'));
+      expect(await host.storage.listReviews(reviewer)).toEqual([expect.objectContaining({ decisionId: d.id, state: 'open' })]);
+    } finally { log.mockRestore(); fail.mockRestore(); }
+  });
+
+  it('H2 reconciles both decisions and all current triggers, with identical persisted replay state', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    const first = await decision();
+    const second = await decision();
+    const corrected = await host.registry.capture(ctx, correction);
+    const reviews = await host.storage.listReviews(reviewer);
+    expect(reviews.map(r => r.decisionId).sort()).toEqual([first.id, second.id].sort());
+    expect(reviews.every(r => r.entries.length === 1)).toBe(true);
+    for (let i = 0; i < 3; i++) expect(await host.registry.capture(ctx, correction)).toEqual(corrected);
+    expect(await host.storage.listReviews(reviewer)).toEqual(reviews);
+  });
+
+  it('H3 old receipts cannot trigger reviews for decisions recorded afterwards', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    const corrected = await host.registry.capture(ctx, correction);
+    await decision();
+    expect(await host.registry.capture(ctx, correction)).toEqual(corrected);
+    expect(await host.storage.listReviews(reviewer)).toEqual([]);
+  });
+
+  it('M4 the first trigger after decision-review re-enables catches up disabled captures', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    const d = await decision();
+    host.registry.disable(ctx.scope, 'decision-review');
+    await host.registry.capture(ctx, correction);
+    expect(await host.storage.listReviews(reviewer)).toEqual([]);
+    for (const id of ['storage-libsql', captureManifest.id, scannerManifest.id, 'retrieval-keyword', 'wiki-recall', 'decision-review', 'handoff']) host.registry.disable(ctx.scope, id);
+    host.registerScope(ctx.scope);
+    // An unrelated capture triggers reconciliation of the missed correction.
+    await host.registry.capture(ctx, input('t11-agent-note'));
+    expect(await host.storage.listReviews(reviewer)).toEqual([expect.objectContaining({ decisionId: d.id, state: 'open' })]);
+  });
+
   it('T2 confirms only deterministic system-of-record outcomes and returns a reference', async () => {
     const result = await host.registry.capture(ctx, input('company-a-april-correction-11'));
     expect(result).toEqual({ ref: { id: expect.any(String), revision: 1 }, status: 'captured' });

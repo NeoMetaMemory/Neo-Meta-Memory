@@ -1,5 +1,5 @@
-﻿import { randomUUID } from 'node:crypto';
-import { manifestSchema, MemoryError } from '@nmm/contracts';
+import { randomUUID } from 'node:crypto';
+import { compareTimestamps, manifestSchema, MemoryError } from '@nmm/contracts';
 import type { DecisionReviewProvider, MemoryViewStorage, OperationContext, RecordRef, JsonValue } from '@nmm/contracts';
 import { evaluateCondition } from './evaluate.js';
 import { applyReviewAction, reduceReviewLifecycle } from './lifecycle.js';
@@ -28,35 +28,39 @@ export function createDecisionReviewProvider(storage: MemoryViewStorage, scan: (
   };
 }
 
-/** Host-only post-commit subscriber. Its context is scoped to the committed project. */
+/** Host-only post-commit subscriber. Reconciles the exact scope of the committed capture. */
 export async function reviewCapture(storage: MemoryViewStorage, context: OperationContext, ref: RecordRef): Promise<void> {
   const sources = await storage.listSources(context);
-  if (sources.some(source => source.id === ref.id && source.revision > ref.revision)) return;
+  const trigger = sources.find(source => source.id === ref.id && source.revision === ref.revision);
+  if (!trigger || trigger.scope.level !== context.scope.level || trigger.scope.companyId !== context.scope.companyId
+    || ('teamId' in trigger.scope ? trigger.scope.teamId : undefined) !== ('teamId' in context.scope ? context.scope.teamId : undefined)
+    || ('projectId' in trigger.scope ? trigger.scope.projectId : undefined) !== ('projectId' in context.scope ? context.scope.projectId : undefined)) throw new MemoryError('NOT_FOUND');
   const lineage = await storage.readClaimLineage(context);
-  const changes = lineage.filter(claim => 'value' in claim && claim.evidence.id === ref.id &&
-    claim.evidence.revision === ref.revision);
+  const changes = (await storage.queryClaims(context)).sort((a, b) =>
+    compareTimestamps(a.recordedAt, b.recordedAt) || a.revision - b.revision || a.id.localeCompare(b.id));
   const decisions = await storage.listDecisions(context);
   const latest = decisions.filter(d => !decisions.some(other => other.id === d.id && other.revision > d.revision));
   for (const decision of latest) {
     if (decision.status === 'cancelled') continue;
     const reviews = await storage.listReviews(context, {});
-    const existing = reviews.find(r => r.decisionId === decision.id && (r.state === 'open' || r.state === 'acknowledged')) ?? null;
+    let existing = reviews.find(r => r.decisionId === decision.id && (r.state === 'open' || r.state === 'acknowledged')) ?? null;
     const history = await storage.readReplayHistory(context, decision.id, decision.condition);
+    const condition = decision.condition;
+    const evaluation = condition ? evaluateCondition(condition, lineage) : undefined;
     for (const claim of changes) {
-      if (!('value' in claim)) continue;
-      const condition = decision.condition;
+      if (compareTimestamps(claim.recordedAt, decision.recordedAt) <= 0) continue;
       const dependency = decision.evidenceRefs.some(premise => premise.id === claim.id && premise.revision < claim.revision);
       if (condition ? claim.metric !== condition.metric || claim.subject !== condition.subject || claim.type !== 'outcome' : !dependency) continue;
+      const triggeringRevision = { id: claim.id, revision: claim.revision };
       const transition = reduceReviewLifecycle(decision, existing, {
-        triggeringRevision: { id: claim.id, revision: claim.revision },
-        recordedAt: claim.recordedAt, trustStatus: claim.trustStatus,
-        ...(condition ? { evaluation: evaluateCondition(condition, lineage) } : { materialChange: dependency }),
+        triggeringRevision, recordedAt: claim.recordedAt, trustStatus: claim.trustStatus,
+        ...(evaluation ? { evaluation } : { materialChange: dependency }),
       }, history);
       if (!transition.review || transition.action === 'no-op') continue;
-      if (transition.action === 'create') await storage.createReview(context, transition.review);
-      else if (existing) await storage.updateReview(context, transition.review, existing.state);
-      break;
+      if (transition.action === 'create') existing = await storage.createReview(context, transition.review);
+      else if (existing) existing = await storage.updateReview(context, transition.review, existing.state);
+      history.push(triggeringRevision);
+      if (existing?.state === 'superseded' || existing?.state === 'resolved') existing = null;
     }
   }
 }
-
