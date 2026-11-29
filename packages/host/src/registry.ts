@@ -6,7 +6,7 @@ import type {
   RetrievalQuery, Scope, SourceRevision,
 } from '@nmm/contracts';
 
-export const HOST_API_VERSION = '0.1.0';
+export const HOST_API_VERSION = '0.2.0';
 
 interface Registration {
   readonly scope: Scope;

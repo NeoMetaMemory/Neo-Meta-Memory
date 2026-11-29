@@ -7,7 +7,7 @@ import {
   reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema,
 } from '@nmm/contracts';
 import type {
-  AsOf, AuditEvent, CaptureInput, Claim, Decision, Event, EvidenceRef, OperationContext, RecordRef,
+  AsOf, AuditEvent, CaptureInput, Claim, ClaimQuery, Decision, Event, EvidenceRef, OperationContext, RecordRef,
   Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, ValidPeriod, WorkLogEntry,
 } from '@nmm/contracts';
 import { Database, canonical, sha256, schemaVersion } from './database.js';
@@ -58,13 +58,7 @@ export interface StorageOptions {
 }
 export interface RedactionResult { record: SourceRevision | ClaimTombstone; physicalErasureStatus: PhysicalErasureStatus }
 export type PhysicalErasureStatus = 'completed' | 'pending physical erasure';
-export interface ClaimQuery {
-  metric?: string;
-  subject?: string;
-  validPeriod?: ValidPeriod;
-  recordedAt?: string;
-  history?: boolean;
-}
+export type { ClaimQuery } from '@nmm/contracts';
 export interface BackupManifest { companyId: string; schemaVersion: typeof schemaVersion; digest: string }
 export interface Redaction { reason: string; redactedBy: string; redactedAt: string }
 type ActiveClaim = Extract<Claim, { type: string }>;
@@ -287,6 +281,7 @@ export class LibsqlStorage implements StorageProvider {
     return db.run(() => db.list<SourceRevision>('source_revisions', scope));
   }
 
+  /** Current claims by default; history includes all non-redacted revisions matching the filters. */
   async queryClaims(context: OperationContext, query: ClaimQuery = {}): Promise<ActiveClaim[]> {
     const { db, scope } = await this.scoped(context);
     return db.run(async () => {

@@ -4,13 +4,13 @@ import { extractClaims } from './extract.js';
 import { scanJsonSecrets, scanSecrets } from './secrets.js';
 
 export const captureManifest = manifestSchema.parse({
-  id: 'capture-deterministic', version: '0.1.0', hostApi: '^0.1.0',
+  id: 'capture-deterministic', version: '0.1.0', hostApi: '^0.2.0',
   roles: ['capture'], required: { capture: true }, dependencies: {},
   capabilities: [], eventVersions: {}, stateSchemaVersion: 1, firstParty: true,
 });
 
 export const scannerManifest = manifestSchema.parse({
-  id: 'capture-secret-scanner', version: '0.1.0', hostApi: '^0.1.0',
+  id: 'capture-secret-scanner', version: '0.1.0', hostApi: '^0.2.0',
   roles: ['secretScanner'], required: { secretScanner: true }, dependencies: {},
   capabilities: [], eventVersions: {}, stateSchemaVersion: 1, firstParty: true,
 });

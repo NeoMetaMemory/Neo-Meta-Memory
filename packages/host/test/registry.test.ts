@@ -34,7 +34,7 @@ class ProviderRegistry extends HostRegistry {
 
 function manifest(id: string, role: ProviderRole, required = true): Manifest {
   return {
-    id, version: '0.1.0', hostApi: '^0.1.0', roles: [role], required: { [role]: required },
+    id, version: '0.1.0', hostApi: '^0.2.0', roles: [role], required: { [role]: required },
     dependencies: {}, capabilities: [], providedCapabilities: id === 'keyword' ? { retrieval: ['keyword'] } : {}, eventVersions: {}, stateSchemaVersion: 1, firstParty: true,
   };
 }
@@ -66,7 +66,13 @@ describe('provider registry', () => {
     const registry = new ProviderRegistry();
     expect(registry.register(scope, manifest('storage', 'storage'), { storage: storage() }).id).toBe('storage');
     expect(() => registry.register(scope, { ...manifest('future', 'retrieval'), hostApi: '^2.0.0' }, { retrieval: { retrieve: vi.fn() } }))
-      .toThrow(/requires host API \^2\.0\.0; current host API is 0\.1\.0/);
+      .toThrow(/requires host API \^2\.0\.0; current host API is 0\.2\.0/);
+  });
+
+  it('rejects the previous breaking provider contract version', () => {
+    const registry = new ProviderRegistry();
+    expect(() => registry.register(scope, { ...manifest('storage', 'storage'), hostApi: '^0.1.0' }, { storage: storage() }))
+      .toThrow(/requires host API \^0\.1\.0; current host API is 0\.2\.0/);
   });
 
   it('rejects malformed manifests and undeclared or missing role implementations', () => {

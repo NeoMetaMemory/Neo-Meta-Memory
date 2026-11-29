@@ -32,6 +32,13 @@ export interface CaptureResult {
   status: 'captured' | 'corrected';
 }
 export type AsOf = { validPeriod?: ValidPeriod; recordedAt?: string };
+/** Filters for storage queryClaims. By default only claims from the current source revision
+ * (as of recordedAt, if supplied) are returned. Set history to include every non-redacted revision. */
+export interface ClaimQuery extends AsOf {
+  metric?: string;
+  subject?: string;
+  history?: boolean;
+}
 export type WorkInput = Pick<WorkLogEntry, 'done' | 'open' | 'nextSessionNotes' | 'referencedRecords'>;
 export interface DecisionInput {
   owner: string;
