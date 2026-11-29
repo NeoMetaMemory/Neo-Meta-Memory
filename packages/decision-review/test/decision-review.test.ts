@@ -652,8 +652,8 @@ describe('review defect regressions and policy rules', () => {
       teamSupervisor: 'supervisor-bob',
     });
     expect(reassigned.decision.owner).toBe('supervisor-bob');
-    expect(reassigned.reviews[0]?.owner).toBe('supervisor-bob');
-    expect(reassigned.reviews[1]?.owner).toBe('owner-alice');
+    expect(reassigned.reviews.find(review => review.id === r1.id)?.owner).toBe('supervisor-bob');
+    expect(reassigned.reviews.find(review => review.id === r2.id)?.owner).toBe('owner-alice');
   });
 
   it('Decision B: same source, locator, timestamp and revision with values 12 and 9 yields identical result under input reversal', () => {
@@ -904,5 +904,20 @@ describe('independent re-check regressions', () => {
       expect(evaluateCondition(baseCondition, permutation)).toEqual(expected);
     }
     expect(expected.pendingPremises.map(premise => premise.value)).toEqual([9, 8]);
+
+    const decision = makeDecision();
+    const unrelated = makeDecision();
+    const reviews = [decision, decision, unrelated].map((owner, index) => reduceReviewLifecycle(owner, null, {
+      triggeringRevision: { id: randomUUID(), revision: 1 },
+      recordedAt: '2026-05-02T00:00:00Z', trustStatus: 'confirmed', materialChange: true,
+    }, [], { newReviewId: () => '00000000-0000-4000-8000-00000000000' + (3 - index) }).review!);
+    for (const ownerHasAccess of [false, true]) {
+      const options = { decision, ownerHasAccess, teamSupervisor: 'supervisor-bob' };
+      const ordered = reassignOnOwnerAccessLoss({ ...options, reviews });
+      expect(ordered.reviews.map(review => review.id)).toEqual(reviews.map(review => review.id).sort());
+      for (const permutation of permutations(reviews)) {
+        expect(reassignOnOwnerAccessLoss({ ...options, reviews: permutation })).toEqual(ordered);
+      }
+    }
   });
 });

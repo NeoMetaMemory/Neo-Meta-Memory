@@ -79,11 +79,16 @@ export function reassignOnOwnerAccessLoss(input: {
   if (!supervisor) {
     throw new MemoryError('INVALID', 'teamSupervisor must be nonempty');
   }
+  const orderedReviews = [...input.reviews].sort((left, right) => {
+    const a = left.id.toLowerCase();
+    const b = right.id.toLowerCase();
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
   if (input.ownerHasAccess) {
     return {
       reassigned: false,
       decision: input.decision,
-      reviews: input.reviews,
+      reviews: orderedReviews,
     };
   }
 
@@ -94,7 +99,7 @@ export function reassignOnOwnerAccessLoss(input: {
     owner: supervisor,
   });
 
-  const reviews = input.reviews.map(review => {
+  const reviews = orderedReviews.map(review => {
     const active = review.state === 'open' || review.state === 'acknowledged';
     if (!active || review.decisionId.toLowerCase() !== targetDecisionId || review.owner !== departedOwner) {
       return review;

@@ -206,4 +206,37 @@ describe('encrypted storage and decision-review integration', () => {
     await expect(store.cite(ctx, ref, { validPeriod: reversed })).rejects.toMatchObject({ code: 'INVALID' });
   });
 
+
+  it('I04 returns review reassignment in stable ID order for every permutation of persisted reviews', async () => {
+    const { claim } = await capture(9);
+    const decision = await decisionFor(claim);
+    const other = await decisionFor(claim);
+    const low = '00000000-0000-4000-8000-000000000001';
+    const middle = '00000000-0000-4000-8000-000000000002';
+    const high = '00000000-0000-4000-8000-000000000003';
+
+    const first = await store.createReview(ctx, { ...reviewFor(decision, claim), id: high });
+    const second = await store.createReview(ctx, { ...reviewFor(other, claim), id: low });
+    await store.updateReview(ctx, { ...first, state: 'resolved', outcome: 'revise' }, 'open');
+    const next = await capture(8);
+    const third = await store.createReview(ctx, { ...reviewFor(decision, next.claim), id: middle });
+    const persisted = await store.listReviews(ctx);
+    expect(persisted.map(review => review.id)).toEqual([first.id, second.id, third.id]);
+
+    for (const ownerHasAccess of [false, true]) {
+      const options = { decision, ownerHasAccess, teamSupervisor: 'supervisor' };
+      const expected = reassignOnOwnerAccessLoss({ ...options, reviews: persisted });
+      expect(expected.reviews.map(review => review.id)).toEqual([low, middle, high]);
+      expect(expected.reviews.map(review => review.owner)).toEqual([
+        'owner', ownerHasAccess ? 'owner' : 'supervisor', 'owner',
+      ]);
+      for (const a of persisted) {
+        for (const b of persisted.filter(review => review.id !== a.id)) {
+          const c = persisted.find(review => review.id !== a.id && review.id !== b.id)!;
+          expect(reassignOnOwnerAccessLoss({ ...options, reviews: [a, b, c] })).toEqual(expected);
+        }
+      }
+    }
+  });
+
 });
