@@ -2,6 +2,7 @@ import { createClient } from '@libsql/client';
 import type { Client, InValue, Row } from '@libsql/client';
 import { createHash, createHmac } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MemoryError } from '@nmm/contracts';
 
@@ -9,6 +10,10 @@ export const tables = ['source_heads', 'source_revisions', 'claims', 'decisions'
   'reviews', 'review_entries', 'work_log', 'outbox_events', 'consumer_checkpoints', 'capture_idempotency'] as const;
 export type Table = typeof tables[number] | 'audit_events';
 const schemaVersion = 1;
+
+// A failed native BEGIN can retain a statement until GC. Coordinate local
+// connections to the same file; other processes still use bounded busy retry.
+const fileQueues = new Map<string, Promise<unknown>>();
 
 export function canonical(value: unknown): string {
   if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
@@ -45,14 +50,14 @@ async function retry<T>(operation: () => Promise<T>): Promise<T> {
 export class Database {
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
-  private constructor(private readonly client: Client, private readonly key: Buffer, readonly audit: boolean) {}
+  private constructor(private readonly client: Client, private readonly key: Buffer, readonly audit: boolean, private readonly path: string) {}
 
   static async open(path: string, key: Buffer, audit = false, initialize = true): Promise<Database> {
     if (key.length !== 32) throw unavailable();
     let client: Client | undefined;
     try {
       client = createClient({ url: pathToFileURL(path).href, encryptionKey: key.toString('hex') });
-      const db = new Database(client, Buffer.from(key), audit);
+      const db = new Database(client, Buffer.from(key), audit, process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path));
       await client.execute('PRAGMA busy_timeout = 50');
       await retry(() => client!.execute('SELECT count(*) FROM sqlite_master'));
       if (initialize) {
@@ -87,7 +92,8 @@ export class Database {
 
   /** Serialize reads and writes on this connection. Other connections retry a busy BEGIN. */
   async run<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(async () => {
+    const previous = fileQueues.get(this.path) ?? Promise.resolve();
+    const result = previous.then(async () => {
       if (this.closed) throw unavailable();
       try { return await operation(); }
       catch (error) {
@@ -96,7 +102,10 @@ export class Database {
         throw unavailable();
       }
     });
-    this.queue = result.catch(() => undefined);
+    const tail = result.catch(() => undefined);
+    this.queue = tail;
+    fileQueues.set(this.path, tail);
+    void tail.then(() => { if (fileQueues.get(this.path) === tail) fileQueues.delete(this.path); });
     return result;
   }
 

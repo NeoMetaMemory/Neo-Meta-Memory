@@ -68,9 +68,9 @@ export interface HandoffResult {
 }
 
 export interface StorageProvider extends Provider {
-  capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string): Promise<SourceRevision>;
+  capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string, claims?: readonly Claim[]): Promise<SourceRevision>;
   cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
-  correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event): Promise<SourceRevision>;
+  correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims?: readonly Claim[]): Promise<SourceRevision>;
   recordWork(context: OperationContext, entry: WorkLogEntry): Promise<WorkLogEntry>;
   recordDecision(context: OperationContext, decision: Decision): Promise<Decision>;
   listReviews(context: OperationContext, filter: ReviewFilter): Promise<Review[]>;

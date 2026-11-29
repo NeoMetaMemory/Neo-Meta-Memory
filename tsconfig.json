@@ -9,6 +9,9 @@
     },
     {
       "path": "./packages/capture"
+    },
+    {
+      "path": "./packages/storage-libsql"
     }
   ]
 }
