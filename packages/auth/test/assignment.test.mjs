@@ -305,3 +305,68 @@ test('clock does not rewrite unchanged high-water marks and dead or incomplete l
     assert.equal(existsSync(lock + '.recovery'), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+for (const change of ['deleted', 'replaced']) {
+  test('running verifier denies access when the persisted MAC key is ' + change, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nmm-state-key-'));
+    try {
+      mkdirSync(join(dir, 'owner'));
+      initializeJsonStores(dir);
+      const registry = new JsonIssuerRegistry(dir);
+      const revoked = new JsonRevocationStore(dir);
+      const clock = new JsonClockStore(dir);
+      registry.register(issuer);
+      const verifier = new AssignmentVerifier(registry, revoked, clock, { clock: () => now });
+      const token = mint();
+      await verifier.verify(token, 'read', scope);
+      const keyPath = join(dir, 'owner', 'state.key');
+      if (change === 'deleted') rmSync(keyPath);
+      else {
+        const replacement = readFileSync(keyPath);
+        replacement[0] ^= 1;
+        writeFileSync(keyPath, replacement);
+      }
+      await denied(verifier, token);
+      for (const operation of [
+        () => registry.get(issuerId),
+        () => registry.revoke(issuerId),
+        () => revoked.hasAny([issuerId]),
+        () => revoked.revoke(issuerId),
+        () => clock.observe(now + 1000, 5000),
+      ]) assert.throws(operation);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+test('an expired lease recovers a lock naming a live unrelated PID', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-expired-lease-'));
+  try {
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    const revoked = new JsonRevocationStore(dir);
+    const lock = join(dir, 'revocations.json.lock');
+    writeFileSync(lock, JSON.stringify({ nonce: randomUUID(), pid: process.pid, timestamp: Date.now() - 600_000 }));
+    const id = randomUUID();
+    revoked.revoke(id);
+    assert.equal(revoked.hasAny([id]), true);
+    assert.equal(existsSync(lock), false);
+    assert.equal(existsSync(lock + '.recovery'), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a fresh live lock blocks until the acquisition deadline without disturbing its owner', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-fresh-lease-'));
+  try {
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    const revoked = new JsonRevocationStore(dir);
+    const lock = join(dir, 'revocations.json.lock');
+    const owner = JSON.stringify({ nonce: randomUUID(), pid: process.pid, timestamp: Date.now() });
+    writeFileSync(lock, owner);
+    const start = performance.now();
+    assert.throws(() => revoked.revoke(randomUUID()), /State lock timeout/);
+    assert.ok(performance.now() - start >= 10_000);
+    assert.equal(readFileSync(lock, 'utf8'), owner);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'revocations.json'), 'utf8')).generation, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

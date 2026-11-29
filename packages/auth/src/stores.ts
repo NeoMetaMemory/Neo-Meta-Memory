@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFileSync, renameSync, rmSync, writeFileSync, openSync, closeSync, fsyncSync, statSync } from 'node:fs';
+import { readFileSync, renameSync, rmSync, writeFileSync, openSync, closeSync, fsyncSync, fstatSync, linkSync } from 'node:fs';
 import { join } from 'node:path';
 import { idSchema, issuerSchema } from '@nmm/contracts';
 import type { Issuer } from '@nmm/contracts';
@@ -81,7 +81,7 @@ export class MemoryClockStore implements ClockStore {
 type Snapshot<T> = { generation: number; value: T; mac: string };
 const waitCell = new Int32Array(new SharedArrayBuffer(4));
 const lockTimeoutMs = 10_000;
-const staleLockMs = 60_000;
+const lockLeaseMs = 30_000;
 
 function mac(key: Buffer, name: string, generation: number, value: unknown): string {
   return createHmac('sha256', key).update(JSON.stringify([name, generation, value])).digest('hex');
@@ -122,61 +122,93 @@ function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; }
   catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
 }
-function staleLock(filename: string): boolean {
-  try {
-    const stat = statSync(filename);
-    const age = Date.now() - stat.mtimeMs;
-    try {
-      const owner = JSON.parse(readFileSync(filename, 'utf8')) as { pid: number; timestamp: number };
-      if (Number.isSafeInteger(owner.pid) && owner.pid > 0 && Number.isFinite(owner.timestamp)) {
-        // A live writer must never lose its lock merely for being slow.
-        return !pidAlive(owner.pid);
-      }
-    } catch { /* An interrupted lock creation can leave malformed metadata. */ }
-    return age > staleLockMs;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+type LockOwner = { nonce: string; pid: number; timestamp: number };
+type LockSnapshot = { contents: string; stale: boolean };
+
+function newLockOwner(): LockOwner {
+  return { nonce: randomUUID(), pid: process.pid, timestamp: Date.now() };
+}
+function readLock(filename: string): LockSnapshot | undefined {
+  let fd: number;
+  try { fd = openSync(filename, 'r'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
+  try {
+    const contents = readFileSync(fd, 'utf8');
+    const age = Date.now() - fstatSync(fd).mtimeMs;
+    let owner: Partial<LockOwner> | undefined;
+    try { owner = JSON.parse(contents) ?? undefined; } catch { /* Incomplete lock creation. */ }
+    if (owner && typeof owner.pid === 'number' && Number.isSafeInteger(owner.pid) && owner.pid > 0 &&
+        typeof owner.timestamp === 'number' && Number.isFinite(owner.timestamp)) {
+      // Also recognize legacy PID/timestamp locks left behind by older CLI versions.
+      return { contents, stale: age > lockLeaseMs ||
+        Date.now() - owner.timestamp > lockLeaseMs || !pidAlive(owner.pid) };
+    }
+    return { contents, stale: age > lockLeaseMs };
+  } finally { closeSync(fd); }
+}
+function releaseLock(filename: string, owner: LockOwner): void {
+  const current = readLock(filename);
+  // Expired holders leave recovery to the next acquirer. Never remove a replacement.
+  if (current?.contents === JSON.stringify(owner) && !current.stale) rmSync(filename, { force: true });
 }
 
-// Recovery is serialized with a separate gate so competing recoverers cannot
-// unlink a replacement lock. A live writer is never displaced.
+// Serialize competing recoverers and recheck the stale candidate inside the gate.
 function recoverLock(filename: string, depth = 0): void {
   if (depth >= 4) throw new Error('State recovery chain exhausted');
   const gate = filename + '.recovery';
-  try { writeExclusive(gate, JSON.stringify({ pid: process.pid, timestamp: Date.now() })); }
+  const owner = newLockOwner();
+  try { writeExclusive(gate, JSON.stringify(owner)); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    if (staleLock(gate)) recoverLock(gate, depth + 1);
+    if (readLock(gate)?.stale) recoverLock(gate, depth + 1);
     return;
   }
-  try { if (staleLock(filename)) rmSync(filename, { force: true }); }
-  finally { rmSync(gate, { force: true }); }
+  try {
+    const candidate = readLock(filename);
+    if (!candidate?.stale) return;
+    const displaced = filename + '.' + randomUUID() + '.stale';
+    try { renameSync(filename, displaced); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    if (readFileSync(displaced, 'utf8') !== candidate.contents) {
+      // Restore an unexpected replacement without overwriting another claimant.
+      linkSync(displaced, filename);
+      rmSync(displaced);
+      throw new Error('State lock changed during recovery');
+    }
+    rmSync(displaced);
+  } finally { releaseLock(gate, owner); }
 }
 function withLock<T>(filename: string, action: () => T): T {
   const lock = filename + '.lock';
   const deadline = performance.now() + lockTimeoutMs;
   let delay = 5;
   for (;;) {
-    try { writeExclusive(lock, JSON.stringify({ pid: process.pid, timestamp: Date.now() })); break; }
+    const owner = newLockOwner();
+    try { writeExclusive(lock, JSON.stringify(owner)); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      if (staleLock(lock)) recoverLock(lock);
+      if (readLock(lock)?.stale) recoverLock(lock);
       if (performance.now() >= deadline) throw new Error('State lock timeout');
       Atomics.wait(waitCell, 0, 0, delay);
       delay = Math.min(delay * 2, 100);
+      continue;
     }
+    try { return action(); }
+    finally { releaseLock(lock, owner); }
   }
-  try { return action(); }
-  finally { rmSync(lock, { force: true }); }
 }
 
 class JsonState<T> {
   private readonly filename: string;
   private readonly anchor: string;
   private readonly key: Buffer;
-  constructor(directory: string, private readonly name: string, private readonly parse: (value: unknown) => T) {
+  constructor(private readonly directory: string, private readonly name: string, private readonly parse: (value: unknown) => T) {
     this.filename = join(directory, name);
     this.anchor = join(directory, 'owner', name + '.anchor');
     this.key = stateKey(directory);
@@ -193,6 +225,7 @@ class JsonState<T> {
     return { generation: data.generation, value: this.parse(data.value), mac: data.mac };
   }
   private checked(): Snapshot<T> {
+    if (!timingSafeEqual(this.key, stateKey(this.directory))) throw new Error('State key changed');
     const state = this.snapshot(this.filename);
     const anchor = this.snapshot(this.anchor);
     if (state.generation !== anchor.generation || state.mac !== anchor.mac) {

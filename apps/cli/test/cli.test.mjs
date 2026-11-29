@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, readFileSync, statSync, readdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, statSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -108,5 +108,27 @@ test('CLI limits TTL and budget, supports configured caps, and persists four par
     const snapshot = JSON.parse(readFileSync(join(dir, 'revocations.json'), 'utf8'));
     assert.equal(snapshot.generation, 4);
     assert.deepEqual(new Set(snapshot.value), new Set(ids));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('parallel CLI breakers recover one stale lease and serialize every revoke', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-cli-breakers-'));
+  try {
+    const init = spawnSync(process.execPath, [cli, 'issuer', 'init', '--data-dir', dir], { stdio: 'ignore' });
+    assert.equal(init.status, 0);
+    const lock = join(dir, 'revocations.json.lock');
+    writeFileSync(lock, JSON.stringify({ nonce: randomUUID(), pid: process.pid, timestamp: Date.now() - 600_000 }));
+    const ids = Array.from({ length: 8 }, () => randomUUID());
+    await Promise.all(ids.map(id => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [cli, 'assignment', 'revoke', '--id', id, '--data-dir', dir], { stdio: 'ignore', windowsHide: true });
+      child.on('error', reject);
+      child.on('exit', code => code === 0 ? resolve() : reject(new Error('Parallel revoke failed: ' + code)));
+    })));
+    const snapshot = JSON.parse(readFileSync(join(dir, 'revocations.json'), 'utf8'));
+    assert.equal(snapshot.generation, ids.length);
+    assert.deepEqual(new Set(snapshot.value), new Set(ids));
+    assert.equal(existsSync(lock), false);
+    assert.equal(existsSync(lock + '.recovery'), false);
+    assert.equal(readdirSync(dir).some(name => name.endsWith('.stale')), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
