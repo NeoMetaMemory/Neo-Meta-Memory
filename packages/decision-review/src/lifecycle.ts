@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { addTimestampMilliseconds, compareTimestamps, idSchema, MemoryError, normalizeCondition, reviewSchema } from '@nmm/contracts';
+import { addTimestampMilliseconds, idSchema, MemoryError, normalizeCondition, reviewSchema } from '@nmm/contracts';
 import type { Condition, Decision, RecordRef, Review, ReviewAction, ReviewEntry } from '@nmm/contracts';
 import type { ConditionEvaluation, TrustStatus } from './evaluate.js';
 
@@ -45,14 +45,16 @@ function hasRevision(review: Review, ref: RecordRef): boolean {
 
 function conditionsEqual(left: Condition | undefined, right: Condition | undefined): boolean {
   if (left === undefined || right === undefined) return left === right;
-  return left.metric === right.metric
-    && left.subject === right.subject
-    && left.operator === right.operator
-    && JSON.stringify(left.value) === JSON.stringify(right.value)
-    && left.units === right.units
-    && compareTimestamps(left.period.start, right.period.start) === 0
-    && compareTimestamps(left.period.end, right.period.end) === 0
-    && normalizeCondition(left).aggregation === normalizeCondition(right).aggregation;
+  const a = normalizeCondition(left);
+  const b = normalizeCondition(right);
+  return a.metric === b.metric
+    && a.subject === b.subject
+    && a.operator === b.operator
+    && JSON.stringify(a.value) === JSON.stringify(b.value)
+    && a.units === b.units
+    && a.period.start === b.period.start
+    && a.period.end === b.period.end
+    && a.aggregation === b.aggregation;
 }
 
 function assertReviewMatchesDecision(decision: Readonly<Decision>, review: Review): void {

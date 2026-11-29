@@ -920,4 +920,37 @@ describe('independent re-check regressions', () => {
       }
     }
   });
+
+  it('treats equivalent UTC and offset/fractional period timestamps as the same review condition', () => {
+    const decision = makeDecision({
+      ...baseCondition,
+      period: { start: '2026-11-01T00:00:00Z', end: '2026-12-01T00:00:00Z' },
+    });
+    const claim = makeClaim({ value: 9, validPeriod: decision.condition!.period });
+    const triggerRef = claim.evidence;
+    const evaluation = evaluateCondition(decision.condition!, [claim]);
+    const review = reduceReviewLifecycle(decision, null, {
+      triggeringRevision: triggerRef,
+      recordedAt: '2026-11-02T00:00:00Z',
+      trustStatus: 'confirmed',
+      evaluation,
+    }, []).review!;
+
+    const revisedDecision: Decision = {
+      ...decision,
+      revision: 2,
+      condition: {
+        ...decision.condition!,
+        period: { start: '2026-11-01T05:30:00+05:30', end: '2026-12-01T00:00:00.000Z' },
+      },
+    };
+    const replay = reduceReviewLifecycle(revisedDecision, review, {
+      triggeringRevision: triggerRef,
+      recordedAt: '2026-11-02T00:00:00Z',
+      trustStatus: 'confirmed',
+      evaluation: evaluateCondition(revisedDecision.condition!, [claim]),
+    }, [triggerRef]);
+    expect(replay.action).toBe('no-op');
+    expect(replay.review?.id).toBe(review.id);
+  });
 });

@@ -270,17 +270,6 @@ export function evaluateCondition(
   currentClaims: readonly EvaluatableClaim[],
   options: EvaluateConditionOptions = {},
 ): ConditionEvaluation {
-  if (normalizeCondition(condition).aggregation !== 'latest') {
-    return {
-      status: 'not_evaluable',
-      reason: 'aggregation_unsupported_in_m1',
-      usedClaims: [],
-      conflicted: false,
-      conflictingClaims: [],
-      pendingPremises: [],
-    };
-  }
-
   // Validate even singleton inputs that never reach a recency comparison.
   if (!isValidTimestamp(condition.period.start) || !isValidTimestamp(condition.period.end)
     || currentClaims.some(claim => isActiveClaim(claim)
@@ -297,12 +286,24 @@ export function evaluateCondition(
     };
   }
 
+  const normalizedCondition = normalizeCondition(condition);
+  if (normalizedCondition.aggregation !== 'latest') {
+    return {
+      status: 'not_evaluable',
+      reason: 'aggregation_unsupported_in_m1',
+      usedClaims: [],
+      conflicted: false,
+      conflictingClaims: [],
+      pendingPremises: [],
+    };
+  }
+
   // Resolve supersession and redaction tombstones BEFORE period filtering.
   const activeClaims = filterNonSupersededClaims(currentClaims);
   const matchingSubjectAndMetric = activeClaims.filter(
-    claim => claim.metric === condition.metric && claim.subject === condition.subject,
+    claim => claim.metric === normalizedCondition.metric && claim.subject === normalizedCondition.subject,
   );
-  const periodClaims = matchingSubjectAndMetric.filter(claim => periodsEqual(claim.validPeriod, condition.period));
+  const periodClaims = matchingSubjectAndMetric.filter(claim => periodsEqual(claim.validPeriod, normalizedCondition.period));
 
   const confirmedBySource = sortByPrecedence(
     collapsePerSource(periodClaims.filter(claim => claim.trustStatus === 'confirmed')),

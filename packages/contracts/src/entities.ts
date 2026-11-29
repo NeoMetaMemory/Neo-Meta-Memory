@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { compareTimestamps, isValidTimestamp } from './timestamps.js';
+import { compareTimestamps, formatTimestampUtc, isValidTimestamp } from './timestamps.js';
 
 export const idSchema = z.string().uuid().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, 'Expected UUIDv4').transform(value => value.toLowerCase());
 const text = z.string().min(1);
@@ -137,9 +137,16 @@ export const conditionSchema = z.object({
 });
 export type Condition = z.infer<typeof conditionSchema>;
 
-/** Canonical M1 aggregation identity, preserving explicitly configured aggregation. */
+/** Canonical condition identity: UTC period bounds at full precision and explicit M1 aggregation. */
 export function normalizeCondition(condition: Readonly<Condition>): Condition & { aggregation: string } {
-  return { ...condition, aggregation: condition.aggregation ?? 'latest' };
+  return {
+    ...condition,
+    period: {
+      start: formatTimestampUtc(condition.period.start),
+      end: formatTimestampUtc(condition.period.end),
+    },
+    aggregation: condition.aggregation ?? 'latest',
+  };
 }
 
 export const decisionSchema = z.object({

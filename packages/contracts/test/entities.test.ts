@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import type { Assignment, CredentialExecutor, CredentialsProvider, ProviderMap } from '../src/index.js';
-import { claimSchema, compareTimestamps, parseTimestampNanos, validPeriodSchema, wikiPageSchema, handoffPageSchema, workLogEntrySchema, exportRecordSchema, learningRecordSchema, providerRoleSchema, idSchema, recordRefSchema, conditionSchema, credentialRecordSchema, MemoryError, reviewSchema, sourceRevisionSchema } from '../src/index.js';
+import { claimSchema, compareTimestamps, formatTimestampNanos, formatTimestampUtc, normalizeCondition, parseTimestampNanos, validPeriodSchema, wikiPageSchema, handoffPageSchema, workLogEntrySchema, exportRecordSchema, learningRecordSchema, providerRoleSchema, idSchema, recordRefSchema, conditionSchema, credentialRecordSchema, MemoryError, reviewSchema, sourceRevisionSchema } from '../src/index.js';
 
 const scope = { level: 'company', companyId: randomUUID() };
 const time = '2026-11-29T00:00:00Z';
@@ -138,6 +138,44 @@ describe('review regressions', () => {
       start: '2026-05-01T00:00:00.000001Z',
       end: '2026-05-01T00:00:00.000002Z',
     }).success).toBe(true);
+  });
+
+  it('canonicalizes equivalent condition period timestamps at full precision', () => {
+    const zeroEquivalents = [
+      '2026-11-01T00:00:00Z',
+      '2026-11-01T00:00Z',
+      '2026-11-01T00:00:00.000Z',
+      '2026-11-01T05:30:00+05:30',
+      '2026-11-01T05:30+05:30',
+      '2026-11-01T05:30:00.000000+0530',
+      '2026-10-31T20:00:00-04:00',
+    ];
+    for (const variant of zeroEquivalents) {
+      expect(formatTimestampUtc(variant)).toBe('2026-11-01T00:00:00Z');
+      expect(formatTimestampNanos(parseTimestampNanos(variant))).toBe('2026-11-01T00:00:00Z');
+    }
+
+    const subMsVariants = [
+      '2026-11-01T00:00:00.000001234Z',
+      '2026-11-01T00:00:00.000001234000Z',
+      '2026-11-01T05:30:00.000001234+05:30',
+      '2026-11-01T05:30:00.00000123400+0530',
+    ];
+    for (const variant of subMsVariants) {
+      expect(formatTimestampUtc(variant)).toBe('2026-11-01T00:00:00.000001234Z');
+      expect(formatTimestampNanos(parseTimestampNanos(variant))).toBe('2026-11-01T00:00:00.000001234Z');
+    }
+
+    const canonicalCond = normalizeCondition({
+      metric: 'inquiries', subject: 'campaign', operator: '>=', value: 10, units: 'count',
+      period: { start: '2026-11-01T00:00:00Z', end: '2026-12-01T00:00:00Z' }, aggregation: 'latest',
+    });
+    for (const startVariant of zeroEquivalents) {
+      expect(normalizeCondition({
+        ...canonicalCond,
+        period: { start: startVariant, end: '2026-12-01T05:30+0530' },
+      })).toEqual(canonicalCond);
+    }
   });
 });
 

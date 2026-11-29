@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createClient } from '@libsql/client';
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest';
-import { redactedClaimSchema } from '@nmm/contracts';
-import type { ActiveClaim, Assignment, Decision, Event, OperationContext, Review, SourceRevision, StorageProvider, WorkLogEntry } from '@nmm/contracts';
+import { normalizeCondition, redactedClaimSchema } from '@nmm/contracts';
+import type { ActiveClaim, Assignment, Condition, Decision, Event, OperationContext, Review, SourceRevision, StorageProvider, WorkLogEntry } from '@nmm/contracts';
 import { LibsqlStorage } from '../src/index.js';
 import { Database, canonical, schemaVersion, sha256, tables } from '../src/database.js';
 import { KeyStore } from '../src/keys.js';
@@ -709,5 +709,90 @@ describe('encrypted libSQL storage', () => {
     expect(() => process.kill(pid, 0)).toThrow();
     expect(readdirSync(directory).filter(name => name.startsWith('hanging-restored.db'))).toEqual([]);
   }, 10000);
+
+  it('canonicalizes equivalent period timestamps across offsets, fractions, trailing zeros, and omitted seconds', async () => {
+    const first = await capture(9);
+    const canonicalCondition: Condition = {
+      metric: 'inquiries', subject: 'campaign', operator: '>=', value: 10, units: 'count',
+      period: { start: '2026-11-01T00:00:00Z', end: '2026-12-01T00:00:00Z' }, aggregation: 'latest',
+    };
+    const decisionV1: Decision = {
+      id: randomUUID(), revision: 1, scope: ctx.scope, recordedAt: now,
+      owner: 'owner', status: 'approved', action: 'repeat', alternatives: ['pause'],
+      evidenceRefs: [{ id: first.claim.id, revision: first.claim.revision }],
+      condition: canonicalCondition,
+    };
+    await store.recordDecision(ctx, decisionV1);
+
+    const openReview: Review = {
+      id: randomUUID(), scope: ctx.scope, decisionId: decisionV1.id,
+      condition: canonicalCondition, state: 'open',
+      entries: [{ triggeringRevision: first.event.recordRef, reason: 'violated', recordedAt: now }],
+      owner: 'owner', escalationLevel: 0, deadline: now,
+    };
+    const created = await store.createReview(ctx, openReview);
+
+    // Revise decision condition to equivalent instant 2026-11-01T05:30:00+05:30 and replay trigger
+    const revisedCondition: Condition = {
+      ...canonicalCondition,
+      period: { start: '2026-11-01T05:30:00+05:30', end: '2026-12-01T00:00:00Z' },
+    };
+    await store.recordDecision(ctx, { ...decisionV1, revision: 2, condition: revisedCondition });
+
+    const replayed = await store.createReview(ctx, {
+      ...openReview,
+      id: randomUUID(),
+      condition: revisedCondition,
+    });
+    expect(replayed.id).toBe(created.id);
+    expect(replayed.entries).toHaveLength(1);
+    const openReviews = await store.listReviews(ctx, { state: 'open' });
+    expect(openReviews).toHaveLength(1);
+    expect(openReviews[0]?.id).toBe(created.id);
+
+    // Existing canonical UTC condition retains its legacy key verbatim
+    const expectedKey = sha256(canonical(canonicalCondition));
+    const client = rawClient();
+    try {
+      const rows = (await client.execute({ sql: "SELECT json_extract(body,'$.conditionKey') AS key FROM reviews WHERE id = ?", args: [created.id] })).rows;
+      expect(rows).toEqual([{ key: expectedKey }]);
+    } finally { client.close(); }
+
+    // Property-style matrix across offsets, with/without fractions, trailing zeros, and omitted seconds
+    const equivalentStarts = [
+      '2026-11-01T00:00:00Z',
+      '2026-11-01T00:00Z',
+      '2026-11-01T00:00:00.0Z',
+      '2026-11-01T00:00:00.000000Z',
+      '2026-11-01T05:30:00+05:30',
+      '2026-11-01T05:30+05:30',
+      '2026-11-01T05:30:00.000+0530',
+      '2026-10-31T20:00:00-04:00',
+    ];
+    const equivalentEnds = [
+      '2026-12-01T00:00:00Z',
+      '2026-12-01T00:00Z',
+      '2026-12-01T05:30:00.0000+0530',
+      '2026-11-30T19:00:00.00-05:00',
+    ];
+    for (const start of equivalentStarts) {
+      for (const end of equivalentEnds) {
+        const key = sha256(canonical(normalizeCondition({ ...canonicalCondition, period: { start, end } })));
+        expect(key).toBe(expectedKey);
+      }
+    }
+
+    const fractionalCanonical: Condition = {
+      ...canonicalCondition,
+      period: { start: '2026-11-01T00:00:00.123Z', end: '2026-12-01T00:00:00.000005Z' },
+    };
+    const expectedFractionalKey = sha256(canonical(fractionalCanonical));
+    for (const start of ['2026-11-01T00:00:00.123Z', '2026-11-01T00:00:00.123000Z', '2026-11-01T05:30:00.1230+05:30', '2026-11-01T05:30:00.123+0530']) {
+      for (const end of ['2026-12-01T00:00:00.000005Z', '2026-12-01T00:00:00.00000500Z', '2026-12-01T05:30:00.000005+0530']) {
+        const key = sha256(canonical(normalizeCondition({ ...fractionalCanonical, period: { start, end } })));
+        expect(key).toBe(expectedFractionalKey);
+      }
+    }
+  });
 
 });
