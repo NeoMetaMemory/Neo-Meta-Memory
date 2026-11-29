@@ -67,7 +67,8 @@
       "id": "NMM-9",
       "milestone": "M1",
       "title": "Handoff and recordWork",
-      "status": "in_progress"
+      "status": "in_progress",
+      "note": "NMM-9a merged: pure buildHandoff, plain-text rendering and validateWorkLogEntry in packages/handoff (depends only on @nmm/contracts). Runtime scope checks: broader team or company items need explicit allowedScopes, and the view takes the narrowest covering scope. Tombstones are per revision. Same-key conflicting input gives INVALID. Work-log id and time come from injected now/newId. Uses the shared contracts timestamp comparator. Three review rounds; final round verified by the PM. PM rerun: 234 vitest and 21 node tests. Remaining: NMM-9b, a HandoffProvider registered with the host (handoff, recordWork) that reads canonical records from storage, so the server stops returning PROVIDER_UNAVAILABLE."
     },
     {
       "id": "NMM-10",
