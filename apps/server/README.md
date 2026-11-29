@@ -30,8 +30,7 @@ Runtime validation remains authoritative for custom Zod refinements: timestamp v
 condition operator/value compatibility, review state and unique triggering revisions, work-log scope/project
 matching, and forbidden JSON keys (also rejected by the HTTP JSON parser). UUIDs are normalized to lowercase
 at runtime. The standard `date-time` format annotation may differ from Zod's accepted offset syntax.
-The HTTP API receives the assignment in its bearer header. Clients should read the token from
-`NMM_ASSIGNMENT_FILE` or `NMM_ASSIGNMENT`, never pass it on the command line.
+The HTTP API receives the assignment in its bearer header. Clients can read the private token file, then pass the header through stdin or an HTTP library. Never pass the token on the command line.
 
 ## 1. Initialize Data Directory and Issue an Assignment (`@nmm/cli`)
 
@@ -105,7 +104,7 @@ The package bin wrapper launches the dedicated server process with its required 
 
 ## 3. Claude Code MCP Configuration
 
-Create an MCP config JSON file (e.g. `claude-mcp.json`):
+Example standard stdio config (Claude Code live-agent acceptance has not yet been recorded). Replace the absolute checkout path with yours. Claude Code has no recorded acceptance run yet. Create an MCP config JSON file (e.g. `claude-mcp.json`). Replace `<repo>` with the absolute checkout path; relative paths depend on the client working directory:
 
 ```json
 {
@@ -114,7 +113,7 @@ Create an MCP config JSON file (e.g. `claude-mcp.json`):
       "type": "stdio",
       "command": "node",
       "args": [
-        "apps/server/nmm-server.cjs",
+        "C:/path/to/Neo-Meta-Memory/apps/server/nmm-server.cjs",
         "mcp"
       ],
       "env": {
@@ -126,7 +125,7 @@ Create an MCP config JSON file (e.g. `claude-mcp.json`):
 }
 ```
 
-Run Claude Code with isolated MCP config:
+Claude Code supports an isolated MCP configuration.
 
 ```powershell
 claude --mcp-config claude-mcp.json --strict-mcp-config
@@ -134,14 +133,20 @@ claude --mcp-config claude-mcp.json --strict-mcp-config
 
 ## 4. Codex CLI MCP Configuration
 
-Add to `~/.codex/config.toml` (or pass inline with `-c`):
+Add to `~/.codex/config.toml` (or pass inline with `-c`). Replace `<repo>` and `<data-dir>` with absolute paths:
 
 ```toml
 [mcp_servers.neo-memory]
 command = "node"
-args = ["apps/server/nmm-server.cjs", "mcp"]
-env = { NMM_DATA_DIR = "C:/Users/YourUser/.nmm", NMM_ASSIGNMENT_FILE = "C:/Users/YourUser/.nmm/assignment.token" }
+args = ["C:/path/to/Neo-Meta-Memory/apps/server/nmm-server.cjs", "mcp"]
+env = { NMM_DATA_DIR = "<data-dir>", NMM_ASSIGNMENT_FILE = "<data-dir>/assignment.token" }
+default_tools_approval_mode = "approve"
+default_tools_approval_mode = "approve"
 ```
+
+The [T14 real-agent run](../../docs/milestones/m1-t14/README.md) requires the server-specific approval setting above for MCP write tools such as `memory_record_work` under `approval_policy=never`. The server still enforces the assignment's operations and scope. Use absolute paths to the checkout and data directory.
+
+The [T14 acceptance record](../../docs/milestones/m1-t14/README.md) shows that Codex with `approval_policy=never` required this server-specific setting to record work. The assignment still enforces its allowed operations.
 
 Keep the assignment file private. Never put the token itself in command arguments, including Codex `-c` overrides; pass only its file path.
 
@@ -150,8 +155,10 @@ Or run `codex.cmd exec` with inline overrides:
 ```powershell
 codex.cmd exec `
   -c 'mcp_servers.neo-memory.command="node"' `
-  -c 'mcp_servers.neo-memory.args=["apps/server/nmm-server.cjs","mcp"]' `
+  -c 'mcp_servers.neo-memory.args=["C:/path/to/Neo-Meta-Memory/apps/server/nmm-server.cjs","mcp"]' `
+  -c 'mcp_servers.neo-memory.default_tools_approval_mode="approve"' `
   -c 'mcp_servers.neo-memory.env_vars=["NMM_DATA_DIR","NMM_ASSIGNMENT_FILE"]' `
+  -c 'mcp_servers.neo-memory.default_tools_approval_mode="approve"' `
   "Capture or cite the campaign report using memory tools."
 ```
 
