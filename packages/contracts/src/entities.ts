@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { compareTimestamps } from './timestamps.js';
 
 export const idSchema = z.string().uuid().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, 'Expected UUIDv4').transform(value => value.toLowerCase());
 const text = z.string().min(1);
@@ -47,7 +48,7 @@ export const evidenceRefSchema = recordRefSchema.extend({ locator: text });
 export type EvidenceRef = z.infer<typeof evidenceRefSchema>;
 
 export const validPeriodSchema = z.object({ start: timestamp, end: timestamp }).strict()
-  .refine(period => Date.parse(period.start) <= Date.parse(period.end), 'Period end must not precede start');
+  .refine(period => compareTimestamps(period.start, period.end) <= 0, 'Period end must not precede start');
 export type ValidPeriod = z.infer<typeof validPeriodSchema>;
 
 export const authorSchema = z.object({

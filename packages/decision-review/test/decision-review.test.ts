@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import type { Claim, Condition, Decision, Scope, ValidPeriod } from '@nmm/contracts';
+import { compareTimestamps } from '@nmm/contracts';
+import type { Claim, Condition, Decision, RecordRef, Scope, ValidPeriod } from '@nmm/contracts';
 import {
   applyReviewAction,
   evaluateCondition,
@@ -98,7 +99,7 @@ describe('decision-review core scenarios', () => {
       recordedAt: rev2.recordedAt,
       trustStatus: 'confirmed',
       evaluation,
-    });
+    }, []);
     expect(transition).toEqual({
       action: 'no-op',
       review: null,
@@ -130,7 +131,7 @@ describe('decision-review core scenarios', () => {
       recordedAt: rev3.recordedAt,
       trustStatus: 'confirmed',
       evaluation,
-    });
+    }, []);
     expect(first.action).toBe('create');
     expect(first.notifyOwner).toBe(true);
     expect(first.review?.state).toBe('open');
@@ -142,13 +143,13 @@ describe('decision-review core scenarios', () => {
       recordedAt: rev3.recordedAt,
       trustStatus: 'confirmed',
       evaluation,
-    });
+    }, [rev3.evidence]);
     const replay2 = reduceReviewLifecycle(decision, replay1.review, {
       triggeringRevision: rev3.evidence,
       recordedAt: rev3.recordedAt,
       trustStatus: 'confirmed',
       evaluation,
-    });
+    }, [rev3.evidence]);
     expect(replay1.action).toBe('no-op');
     expect(replay1.notifyOwner).toBe(false);
     expect(replay2.action).toBe('no-op');
@@ -168,7 +169,7 @@ describe('decision-review core scenarios', () => {
       recordedAt: c9.recordedAt,
       trustStatus: 'confirmed',
       evaluation: evaluateCondition(baseCondition, [c9]),
-    }, { deadlineMs: 3_600_000 });
+    }, [], { deadlineMs: 3_600_000 });
     expect(t1.action).toBe('create');
 
     const c8 = makeClaim({
@@ -184,7 +185,7 @@ describe('decision-review core scenarios', () => {
       recordedAt: c8.recordedAt,
       trustStatus: 'confirmed',
       evaluation: evaluateCondition(baseCondition, [c9, c8]),
-    });
+    }, [c9.evidence]);
     expect(t2.action).toBe('append');
     expect(t2.review?.id).toBe(t1.review?.id);
     expect(t2.review?.entries).toHaveLength(2);
@@ -222,7 +223,7 @@ describe('decision-review core scenarios', () => {
       recordedAt: c12.recordedAt,
       trustStatus: 'confirmed',
       evaluation: evaluateCondition(baseCondition, [c9, c8, c12]),
-    });
+    }, [c9.evidence, c8.evidence]);
     expect(t3.action).toBe('supersede');
     expect(t3.notifyOwner).toBe(true);
     expect(t3.review?.state).toBe('superseded');
@@ -283,7 +284,7 @@ describe('decision-review core scenarios', () => {
       recordedAt: conflictingApril.recordedAt,
       trustStatus: 'confirmed',
       evaluation: evalSysFirst,
-    });
+    }, []);
     expect(conflictReview.action).toBe('create');
     expect(conflictReview.review?.entries[0]?.reason).toContain('Conflicting');
   });
@@ -300,7 +301,7 @@ describe('decision-review core scenarios', () => {
       recordedAt: wrongUnit.recordedAt,
       trustStatus: 'confirmed',
       evaluation: unitEval,
-    });
+    }, []);
     expect(reviewFromMismatch.action).toBe('create');
     expect(reviewFromMismatch.review?.entries[0]?.reason).toContain('owner judgment');
 
@@ -341,7 +342,7 @@ describe('review defect regressions and policy rules', () => {
       recordedAt: proposed9.recordedAt,
       trustStatus: 'proposed',
       evaluation,
-    });
+    }, []);
     expect(transition).toEqual({
       action: 'no-op',
       review: null,
@@ -351,39 +352,58 @@ describe('review defect regressions and policy rules', () => {
     });
   });
 
-  it('Defect 2: replaying a triggering revision after review was resolved or superseded is a no-op', () => {
+  it('Decision E: replaying a resolved review, then replaying again with the returned review and same history is a no-op both times', () => {
     const decision = makeDecision(baseCondition);
     const sourceId = '00000000-0000-4000-8000-000000000101';
     const claimId = randomUUID();
     const rev3 = makeClaim({ id: claimId, revision: 3, value: 9, evidence: { id: sourceId, revision: 3, locator: '$.value' } });
     const eval9 = evaluateCondition(baseCondition, [rev3]);
 
+    const history: RecordRef[] = [];
     const created = reduceReviewLifecycle(decision, null, {
       triggeringRevision: rev3.evidence,
       recordedAt: '2026-05-03T09:00:00Z',
       trustStatus: 'confirmed',
       evaluation: eval9,
-    });
+    }, history);
+    expect(created.action).toBe('create');
+    history.push({ id: rev3.evidence.id, revision: rev3.evidence.revision });
+
     const resolved = applyReviewAction(created.review!, { type: 'resolve', outcome: 'revise' });
 
-    const replayAfterResolve = reduceReviewLifecycle(decision, resolved, {
+    const replay1 = reduceReviewLifecycle(decision, resolved, {
       triggeringRevision: rev3.evidence,
       recordedAt: '2026-05-03T09:00:00Z',
       trustStatus: 'confirmed',
       evaluation: eval9,
-    });
-    expect(replayAfterResolve.action).toBe('no-op');
-    expect(replayAfterResolve.reason).toBe('duplicate_triggering_revision');
+    }, history);
+    expect(replay1.action).toBe('no-op');
+    expect(replay1.review).toBeNull();
+    expect(replay1.reason).toBe('duplicate_triggering_revision');
 
-    // Even if caller passes existingReview: null alongside historicalTriggeringRevisions
-    const replayWithHistory = reduceReviewLifecycle(decision, null, {
+    const replay2 = reduceReviewLifecycle(decision, replay1.review, {
       triggeringRevision: rev3.evidence,
       recordedAt: '2026-05-03T09:00:00Z',
       trustStatus: 'confirmed',
       evaluation: eval9,
-    }, { historicalTriggeringRevisions: [rev3.evidence] });
-    expect(replayWithHistory.action).toBe('no-op');
-    expect(replayWithHistory.reason).toBe('duplicate_triggering_revision');
+    }, history);
+    expect(replay2.action).toBe('no-op');
+    expect(replay2.review).toBeNull();
+    expect(replay2.reason).toBe('duplicate_triggering_revision');
+
+    expect(() =>
+      reduceReviewLifecycle(
+        decision,
+        null,
+        {
+          triggeringRevision: rev3.evidence,
+          recordedAt: '2026-05-03T09:00:00Z',
+          trustStatus: 'confirmed',
+          evaluation: eval9,
+        },
+        undefined as unknown as RecordRef[],
+      ),
+    ).toThrow('historicalTriggeringRevisions is required');
   });
 
   it('Defect 3: April 12 superseded by March or partial-April correction does not remain current for April', () => {
@@ -423,7 +443,7 @@ describe('review defect regressions and policy rules', () => {
     expect(evalPartial.usedClaims).toEqual([]);
   });
 
-  it('Defect 4: explicit aggregation dispatch supports sum and rejects unsupported aggregations as not_evaluable', () => {
+  it('Decision A: sum and other non-latest aggregations return not_evaluable with aggregation_unsupported_in_m1', () => {
     const c1 = makeClaim({
       value: 6,
       evidence: { id: '00000000-0000-4000-8000-000000000101', revision: 1, locator: '$.value' },
@@ -435,15 +455,22 @@ describe('review defect regressions and policy rules', () => {
 
     const sumCondition: Condition = { ...baseCondition, aggregation: 'sum', value: 10 };
     const sumEval = evaluateCondition(sumCondition, [c1, c2]);
-    expect(sumEval.status).toBe('satisfied');
-    expect(sumEval.currentValue).toBe(11);
-    expect(sumEval.usedClaims).toHaveLength(2);
-    expect(sumEval.conflicted).toBe(false);
+    expect(sumEval).toEqual({
+      status: 'not_evaluable',
+      reason: 'aggregation_unsupported_in_m1',
+      usedClaims: [],
+      conflicted: false,
+      conflictingClaims: [],
+      pendingPremises: [],
+    });
 
     const unsupportedCondition: Condition = { ...baseCondition, aggregation: 'weighted_p95' };
     const unsupportedEval = evaluateCondition(unsupportedCondition, [c1, c2]);
     expect(unsupportedEval.status).toBe('not_evaluable');
-    expect(unsupportedEval.reason).toBe('unsupported_aggregation');
+    expect(unsupportedEval.reason).toBe('aggregation_unsupported_in_m1');
+
+    const absentAggregation = { ...baseCondition, aggregation: undefined } as unknown as Condition;
+    expect(evaluateCondition(absentAggregation, [c1]).status).toBe('violated');
   });
 
   it('Defect 5: revision 1 = 12 followed by revision 2 redaction tombstone ends lineage -> not_evaluable', () => {
@@ -474,14 +501,14 @@ describe('review defect regressions and policy rules', () => {
       recordedAt: '2026-05-03T09:00:00Z',
       trustStatus: 'confirmed',
       evaluation: evaluateCondition(baseCondition, [c9]),
-    });
+    }, []);
 
     const upperReplay = reduceReviewLifecycle(decision, created.review, {
       triggeringRevision: { id: sourceId.toUpperCase(), revision: 3 },
       recordedAt: '2026-05-03T09:00:00Z',
       trustStatus: 'confirmed',
       evaluation: evaluateCondition(baseCondition, [c9]),
-    });
+    }, []);
     expect(upperReplay.action).toBe('no-op');
     expect(upperReplay.reason).toBe('duplicate_triggering_revision');
   });
@@ -560,7 +587,7 @@ describe('review defect regressions and policy rules', () => {
       recordedAt: '2026-05-03T09:00:00Z',
       trustStatus: 'confirmed',
       evaluation: eval9,
-    }).review!;
+    }, []).review!;
 
     expect(() =>
       reduceReviewLifecycle(decision, foreignReview, {
@@ -568,7 +595,7 @@ describe('review defect regressions and policy rules', () => {
         recordedAt: '2026-05-04T09:00:00Z',
         trustStatus: 'confirmed',
         evaluation: eval9,
-      }),
+      }, []),
     ).toThrow('Review belongs to a different decision');
 
     const diffConditionDecision = makeDecision({ ...baseCondition, value: 20 });
@@ -577,7 +604,7 @@ describe('review defect regressions and policy rules', () => {
       recordedAt: '2026-05-03T09:00:00Z',
       trustStatus: 'confirmed',
       evaluation: eval9,
-    }).review!;
+    }, []).review!;
 
     expect(() =>
       reduceReviewLifecycle({ ...diffConditionDecision, id: decision.id }, reviewOn10, {
@@ -585,7 +612,7 @@ describe('review defect regressions and policy rules', () => {
         recordedAt: '2026-05-04T09:00:00Z',
         trustStatus: 'confirmed',
         evaluation: eval9,
-      }),
+      }, []),
     ).toThrow('Review condition does not match decision condition');
   });
 
@@ -608,13 +635,13 @@ describe('review defect regressions and policy rules', () => {
       recordedAt: '2026-05-02T09:00:00Z',
       trustStatus: 'confirmed',
       materialChange: true,
-    }).review!;
+    }, []).review!;
     const r2 = reduceReviewLifecycle(d2, null, {
       triggeringRevision: { id: '00000000-0000-4000-8000-000000000111', revision: 1 },
       recordedAt: '2026-05-02T09:00:00Z',
       trustStatus: 'confirmed',
       materialChange: true,
-    }).review!;
+    }, []).review!;
 
     const reassigned = reassignOnOwnerAccessLoss({
       decision: d1,
@@ -625,5 +652,150 @@ describe('review defect regressions and policy rules', () => {
     expect(reassigned.decision.owner).toBe('supervisor-bob');
     expect(reassigned.reviews[0]?.owner).toBe('supervisor-bob');
     expect(reassigned.reviews[1]?.owner).toBe('owner-alice');
+  });
+
+  it('Decision B: same source, locator, timestamp and revision with values 12 and 9 yields identical result under input reversal', () => {
+    const sourceId = '00000000-0000-4000-8000-000000000401';
+    const claimLowId = makeClaim({
+      id: '00000000-0000-4000-8000-000000000501',
+      revision: 1,
+      value: 12,
+      recordedAt: '2026-05-01T09:00:00Z',
+      evidence: { id: sourceId, revision: 1, locator: '$.value' },
+    });
+    const claimHighId = makeClaim({
+      id: '00000000-0000-4000-8000-000000000502',
+      revision: 1,
+      value: 9,
+      recordedAt: '2026-05-01T09:00:00Z',
+      evidence: { id: sourceId, revision: 1, locator: '$.value' },
+    });
+
+    const forward = evaluateCondition(baseCondition, [claimLowId, claimHighId]);
+    const reversed = evaluateCondition(baseCondition, [claimHighId, claimLowId]);
+    expect(forward).toEqual(reversed);
+    expect(forward.currentValue).toBe(12);
+    expect(forward.conflicted).toBe(false);
+  });
+
+  it('Decision B: same source reporting 12 at $.value then 11 at $.count yields current 11 and not conflicted', () => {
+    const sourceId = '00000000-0000-4000-8000-000000000402';
+    const earlier = makeClaim({
+      value: 12,
+      recordedAt: '2026-05-01T09:00:00Z',
+      evidence: { id: sourceId, revision: 1, locator: '$.value' },
+    });
+    const later = makeClaim({
+      value: 11,
+      recordedAt: '2026-05-02T09:00:00Z',
+      evidence: { id: sourceId, revision: 2, locator: '$.count' },
+    });
+
+    const evaluation = evaluateCondition(baseCondition, [earlier, later]);
+    expect(evaluation.status).toBe('satisfied');
+    expect(evaluation.currentValue).toBe(11);
+    expect(evaluation.conflicted).toBe(false);
+    expect(evaluation.conflictingClaims).toEqual([]);
+  });
+
+  it('Decision C: existing review period starting 00:00:00Z vs condition starting 00:00:00.000001Z is rejected as a different condition', () => {
+    const condZero: Condition = {
+      ...baseCondition,
+      period: { start: '2026-04-01T00:00:00Z', end: '2026-05-01T00:00:00Z' },
+    };
+    const condMicro: Condition = {
+      ...baseCondition,
+      period: { start: '2026-04-01T00:00:00.000001Z', end: '2026-05-01T00:00:00Z' },
+    };
+    const decisionZero = makeDecision(condZero);
+    const decisionMicro = { ...makeDecision(condMicro), id: decisionZero.id };
+    const claim9 = makeClaim({
+      value: 9,
+      validPeriod: condZero.period,
+      evidence: { id: '00000000-0000-4000-8000-000000000101', revision: 1, locator: '$.value' },
+    });
+    const reviewZero = reduceReviewLifecycle(decisionZero, null, {
+      triggeringRevision: claim9.evidence,
+      recordedAt: '2026-05-03T09:00:00Z',
+      trustStatus: 'confirmed',
+      evaluation: evaluateCondition(condZero, [claim9]),
+    }, []).review!;
+
+    expect(() =>
+      reduceReviewLifecycle(decisionMicro, reviewZero, {
+        triggeringRevision: { id: claim9.evidence.id, revision: 2 },
+        recordedAt: '2026-05-04T09:00:00Z',
+        trustStatus: 'confirmed',
+        evaluation: evaluateCondition(condMicro, [claim9]),
+      }, []),
+    ).toThrow('Review condition does not match decision condition');
+  });
+
+  it('Decision C: comparator orders .000002+0530 versus .000001Z correctly in contracts and evaluator', () => {
+    const plus0530 = '2026-05-01T14:30:00.000002+0530';
+    const utcMicro1 = '2026-05-01T09:00:00.000001Z';
+    expect(compareTimestamps(plus0530, utcMicro1)).toBe(1);
+
+    const claimPlus0530 = makeClaim({
+      value: 14,
+      recordedAt: plus0530,
+      evidence: { id: '00000000-0000-4000-8000-000000000403', revision: 1, locator: '$.value' },
+    });
+    const claimUtc = makeClaim({
+      value: 12,
+      recordedAt: utcMicro1,
+      evidence: { id: '00000000-0000-4000-8000-000000000404', revision: 1, locator: '$.value' },
+    });
+
+    const evalForward = evaluateCondition(baseCondition, [claimUtc, claimPlus0530]);
+    const evalReversed = evaluateCondition(baseCondition, [claimPlus0530, claimUtc]);
+    expect(evalForward.currentValue).toBe(14);
+    expect(evalReversed.currentValue).toBe(14);
+  });
+
+  it('Decision D: proposed revision 2 plus its tombstone with older confirmed history yields no pending premise', () => {
+    const proposalId = randomUUID();
+    const olderConfirmedSameLineage = makeClaim({
+      id: proposalId,
+      revision: 1,
+      value: 12,
+      trustStatus: 'confirmed',
+      recordedAt: '2026-05-01T09:00:00Z',
+      evidence: { id: '00000000-0000-4000-8000-000000000405', revision: 1, locator: '$.value' },
+    });
+    const proposedRev2 = makeClaim({
+      id: proposalId,
+      revision: 2,
+      value: 9,
+      trustStatus: 'proposed',
+      recordedAt: '2026-05-02T09:00:00Z',
+      evidence: { id: '00000000-0000-4000-8000-000000000405', revision: 2, locator: '$.value' },
+    });
+    const tombstoneRev2: Claim = {
+      id: proposalId,
+      scope,
+      revision: 2,
+      hash: 'sha256-redacted-proposal',
+      reason: 'Synthetic secret redacted from proposal',
+      redactedBy: 'admin',
+      redactedAt: '2026-05-02T10:00:00Z',
+    };
+
+    const evalSameLineage = evaluateCondition(baseCondition, [olderConfirmedSameLineage, proposedRev2, tombstoneRev2]);
+    expect(evalSameLineage.pendingPremises).toEqual([]);
+    expect(evalSameLineage.status).toBe('not_evaluable');
+    expect(evalSameLineage.reason).toBe('no_confirmed_value');
+
+    // Also when another unrelated confirmed claim exists alongside the redacted proposal lineage
+    const independentConfirmed = makeClaim({
+      value: 15,
+      trustStatus: 'confirmed',
+      recordedAt: '2026-05-01T09:00:00Z',
+      evidence: { id: '00000000-0000-4000-8000-000000000406', revision: 1, locator: '$.value' },
+    });
+    const evalWithSeparateConfirmed = evaluateCondition(baseCondition, [independentConfirmed, proposedRev2, tombstoneRev2]);
+    expect(evalWithSeparateConfirmed.status).toBe('satisfied');
+    expect(evalWithSeparateConfirmed.currentValue).toBe(15);
+    expect(evalWithSeparateConfirmed.pendingPremises).toEqual([]);
   });
 });

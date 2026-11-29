@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { idSchema, MemoryError, reviewSchema } from '@nmm/contracts';
+import { compareTimestamps, idSchema, MemoryError, parseTimestampNanos, reviewSchema } from '@nmm/contracts';
 import type { Condition, Decision, RecordRef, Review, ReviewAction, ReviewEntry } from '@nmm/contracts';
 import type { ConditionEvaluation, TrustStatus } from './evaluate.js';
 
@@ -18,8 +18,6 @@ export interface ReduceReviewOptions {
   /** Deadline assigned when creating a new review; defaults to recordedAt + 24h. */
   readonly deadlineMs?: number;
   readonly newReviewId?: () => string;
-  /** Triggering revisions already seen on prior resolved/superseded reviews for this decision/condition. */
-  readonly historicalTriggeringRevisions?: readonly RecordRef[];
 }
 
 export interface ReviewTransition {
@@ -52,8 +50,8 @@ function conditionsEqual(left: Condition | undefined, right: Condition | undefin
     && left.operator === right.operator
     && JSON.stringify(left.value) === JSON.stringify(right.value)
     && left.units === right.units
-    && Date.parse(left.period.start) === Date.parse(right.period.start)
-    && Date.parse(left.period.end) === Date.parse(right.period.end)
+    && compareTimestamps(left.period.start, right.period.start) === 0
+    && compareTimestamps(left.period.end, right.period.end) === 0
     && left.aggregation === right.aggregation;
 }
 
@@ -87,23 +85,42 @@ function shouldFlagStructuredReview(evaluation: ConditionEvaluation): boolean {
   return evaluation.status === 'violated' || evaluation.status === 'not_evaluable' || evaluation.conflicted;
 }
 
+function formatTimestampNanos(nanos: bigint): string {
+  const millis = nanos >= 0n
+    ? nanos / 1_000_000n
+    : -((-nanos + 999_999n) / 1_000_000n);
+  const subMsNanos = nanos - millis * 1_000_000n;
+  const iso = new Date(Number(millis)).toISOString();
+  if (subMsNanos === 0n) return iso;
+  const frac = subMsNanos.toString().padStart(6, '0').replace(/0+$/, '');
+  return iso.slice(0, -1) + frac + 'Z';
+}
+
 function computeDeadline(recordedAt: string, deadlineMs: number): string {
-  const base = Date.parse(recordedAt);
-  if (Number.isNaN(base)) {
-    throw new MemoryError('INVALID', 'Invalid trigger timestamp');
+  if (!Number.isFinite(deadlineMs)) {
+    throw new MemoryError('INVALID', 'Invalid trigger deadline offset');
   }
-  return new Date(base + deadlineMs).toISOString();
+  const baseNanos = parseTimestampNanos(recordedAt);
+  return formatTimestampNanos(baseNanos + BigInt(Math.trunc(deadlineMs)) * 1_000_000n);
 }
 
 /**
  * Pure review lifecycle reducer. Never mutates or executes the decision's business action.
+ *
+ * @param historicalTriggeringRevisions Required full set of historical triggering revisions
+ * already seen for this decision + condition (sourced from persistent storage, where a unique
+ * index enforces deduplication). The reducer never creates a review for a revision already in this set.
  */
 export function reduceReviewLifecycle(
   decision: Readonly<Decision>,
   existingReview: Review | null,
   trigger: ReviewTrigger,
+  historicalTriggeringRevisions: readonly RecordRef[],
   options: ReduceReviewOptions = {},
 ): ReviewTransition {
+  if (!Array.isArray(historicalTriggeringRevisions)) {
+    throw new MemoryError('INVALID', 'historicalTriggeringRevisions is required');
+  }
   if (existingReview !== null) {
     assertReviewMatchesDecision(decision, existingReview);
   }
@@ -115,7 +132,7 @@ export function reduceReviewLifecycle(
 
   if (
     (existingReview && hasRevision(existingReview, triggeringRevision))
-    || (options.historicalTriggeringRevisions?.some(ref => sameRecordRef(ref, triggeringRevision)) ?? false)
+    || historicalTriggeringRevisions.some(ref => sameRecordRef(ref, triggeringRevision))
   ) {
     return {
       action: 'no-op',

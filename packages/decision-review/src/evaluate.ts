@@ -1,3 +1,4 @@
+import { compareTimestamps } from '@nmm/contracts';
 import type { Claim, Condition, JsonValue, RecordRef, ValidPeriod } from '@nmm/contracts';
 
 export type ActiveClaim = Extract<Claim, { type: string }>;
@@ -29,7 +30,7 @@ export type NotEvaluableReason =
   | 'period_mismatch'
   | 'unit_mismatch'
   | 'non_numeric_value'
-  | 'unsupported_aggregation'
+  | 'aggregation_unsupported_in_m1'
   | 'invalid_condition';
 
 export interface ConditionEvaluation {
@@ -52,29 +53,8 @@ function toRecordRef(claim: ActiveClaim): RecordRef {
 }
 
 function periodsEqual(left: ValidPeriod, right: ValidPeriod): boolean {
-  return parseIsoNanos(left.start) === parseIsoNanos(right.start)
-    && parseIsoNanos(left.end) === parseIsoNanos(right.end);
-}
-
-/**
- * Parse an ISO-8601 timestamp into UTC nanoseconds as a BigInt so sub-millisecond
- * ordering is preserved without floating-point or ms truncation.
- */
-function parseIsoNanos(iso: string): bigint {
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/.exec(iso);
-  if (!match) {
-    const ms = Date.parse(iso);
-    return Number.isNaN(ms) ? 0n : BigInt(ms) * 1_000_000n;
-  }
-  const [, y, m, d, hh, mm, ss, frac = '', tz, tzSign, tzH = '0', tzM = '0'] = match;
-  const baseMs = Date.UTC(Number(y), Number(m) - 1, Number(d), Number(hh), Number(mm), Number(ss));
-  const paddedNanos = BigInt((frac + '000000000').slice(0, 9));
-  let offsetMs = 0n;
-  if (tz !== 'Z') {
-    const mins = BigInt(Number(tzH) * 60 + Number(tzM));
-    offsetMs = (tzSign === '+' ? 1n : -1n) * mins * 60_000n;
-  }
-  return BigInt(baseMs) * 1_000_000n - offsetMs * 1_000_000n + paddedNanos;
+  return compareTimestamps(left.start, right.start) === 0
+    && compareTimestamps(left.end, right.end) === 0;
 }
 
 function numbersAlmostEqual(actual: number, target: number): boolean {
@@ -134,24 +114,36 @@ function resolveSourceKind(claim: ActiveClaim & { readonly sourceKind?: string }
 /**
  * Resolve claim-ID lineage and redaction tombstones across ALL claims before
  * filtering by period or subject so superseded/redacted claims never reappear.
+ * A tombstone terminates its claim lineage for every trust status (confirmed, proposed, rejected).
  */
 function filterNonSupersededClaims(
   allClaims: readonly EvaluatableClaim[],
 ): (ActiveClaim & { readonly sourceKind?: string })[] {
-  const maxRevisionById = new Map<string, number>();
   const redactedIds = new Set<string>();
+  for (const claim of allClaims) {
+    if (!isActiveClaim(claim)) {
+      redactedIds.add(claim.id.toLowerCase());
+    }
+  }
+
+  const maxRevisionById = new Map<string, number>();
+  const highestConfirmedById = new Map<string, number>();
   const explicitlySupersededByConfirmed = new Set<string>();
   const explicitlySupersededByAny = new Set<string>();
 
   for (const claim of allClaims) {
+    if (!isActiveClaim(claim)) continue;
     const id = claim.id.toLowerCase();
+    if (redactedIds.has(id)) continue;
+
     const prevMax = maxRevisionById.get(id) ?? 0;
     if (claim.revision > prevMax) maxRevisionById.set(id, claim.revision);
 
-    if (!isActiveClaim(claim)) {
-      redactedIds.add(id);
-      continue;
+    if (claim.trustStatus === 'confirmed') {
+      const prevConfirmed = highestConfirmedById.get(id) ?? 0;
+      if (claim.revision > prevConfirmed) highestConfirmedById.set(id, claim.revision);
     }
+
     if (claim.trustStatus === 'rejected') continue;
     if (claim.supersedes) {
       const targetKey = `${claim.supersedes.id.toLowerCase()}:${claim.supersedes.revision}`;
@@ -162,34 +154,16 @@ function filterNonSupersededClaims(
     }
   }
 
-  // Track highest revision per claim ID excluding tombstones/rejected for active lineage checks
-  const highestConfirmedOrRedactedById = new Map<string, number>();
-  for (const claim of allClaims) {
-    const id = claim.id.toLowerCase();
-    if (!isActiveClaim(claim) || claim.trustStatus === 'confirmed') {
-      const prev = highestConfirmedOrRedactedById.get(id) ?? 0;
-      if (claim.revision > prev) highestConfirmedOrRedactedById.set(id, claim.revision);
-    }
-  }
-
   return allClaims
     .filter(isActiveClaim)
     .filter(claim => {
-      if (claim.trustStatus === 'rejected') return false;
       const id = claim.id.toLowerCase();
+      if (redactedIds.has(id) || claim.trustStatus === 'rejected') return false;
       const key = `${id}:${claim.revision}`;
       if (claim.trustStatus === 'confirmed') {
         if (explicitlySupersededByConfirmed.has(key)) return false;
-        const maxRev = highestConfirmedOrRedactedById.get(id) ?? claim.revision;
-        if (claim.revision < maxRev) return false;
-        if (redactedIds.has(id) && claim.revision <= (maxRevisionById.get(id) ?? 0)) {
-          // A redaction tombstone at the same or higher revision terminates the claim lineage.
-          const hasTombstoneAtOrAbove = allClaims.some(
-            other => !isActiveClaim(other) && other.id.toLowerCase() === id && other.revision >= claim.revision,
-          );
-          if (hasTombstoneAtOrAbove) return false;
-        }
-        return true;
+        const maxConfirmed = highestConfirmedById.get(id) ?? claim.revision;
+        return claim.revision >= maxConfirmed;
       }
       if (explicitlySupersededByAny.has(key)) return false;
       const maxRev = maxRevisionById.get(id) ?? claim.revision;
@@ -198,28 +172,36 @@ function filterNonSupersededClaims(
 }
 
 /**
- * Collapse multiple revisions from the same source (`evidence.id` + `locator`)
- * so one source updating `12 -> 11` across different claim IDs is not treated as a conflict.
+ * Total recency order independent of input ordering:
+ * latest recordedAt -> highest revision -> lowercase claim ID (lexicographic).
+ */
+function compareClaimRecency(left: ActiveClaim, right: ActiveClaim): number {
+  const timeCmp = compareTimestamps(right.recordedAt, left.recordedAt);
+  if (timeCmp !== 0) return timeCmp;
+  if (right.revision !== left.revision) return right.revision - left.revision;
+  const leftId = left.id.toLowerCase();
+  const rightId = right.id.toLowerCase();
+  if (leftId !== rightId) return leftId < rightId ? -1 : 1;
+  // Fallback only for malformed duplicate (id, revision) pairs so input reversal cannot change outcome.
+  const leftVal = `${left.units}:${JSON.stringify(left.value)}`;
+  const rightVal = `${right.units}:${JSON.stringify(right.value)}`;
+  if (leftVal !== rightVal) return leftVal < rightVal ? -1 : 1;
+  return 0;
+}
+
+/**
+ * Collapse multiple reports from the same source ID (regardless of locator)
+ * so one source updating e.g. `$.value` -> `$.count` is not treated as a conflict.
  */
 function collapsePerSource(
   claims: readonly (ActiveClaim & { readonly sourceKind?: string })[],
 ): (ActiveClaim & { readonly sourceKind?: string })[] {
   const bySource = new Map<string, ActiveClaim & { readonly sourceKind?: string }>();
   for (const claim of claims) {
-    const sourceKey = `${claim.evidence.id.toLowerCase()}:${claim.evidence.locator}`;
+    const sourceKey = claim.evidence.id.toLowerCase();
     const existing = bySource.get(sourceKey);
-    if (!existing) {
+    if (!existing || compareClaimRecency(claim, existing) < 0) {
       bySource.set(sourceKey, claim);
-      continue;
-    }
-    const revDiff = claim.evidence.revision - existing.evidence.revision;
-    if (revDiff > 0) {
-      bySource.set(sourceKey, claim);
-    } else if (revDiff === 0) {
-      const timeDiff = parseIsoNanos(claim.recordedAt) - parseIsoNanos(existing.recordedAt);
-      if (timeDiff > 0n || (timeDiff === 0n && claim.revision > existing.revision)) {
-        bySource.set(sourceKey, claim);
-      }
     }
   }
   return [...bySource.values()];
@@ -238,25 +220,16 @@ function sortByPrecedence(
   return [...claims].sort((left, right) => {
     const rankDiff = rank(left) - rank(right);
     if (rankDiff !== 0) return rankDiff;
-    const leftNanos = parseIsoNanos(left.recordedAt);
-    const rightNanos = parseIsoNanos(right.recordedAt);
-    if (rightNanos > leftNanos) return 1;
-    if (rightNanos < leftNanos) return -1;
-    if (right.revision !== left.revision) return right.revision - left.revision;
-    if (right.evidence.revision !== left.evidence.revision) return right.evidence.revision - left.evidence.revision;
-    return left.id.toLowerCase().localeCompare(right.id.toLowerCase());
+    return compareClaimRecency(left, right);
   });
 }
 
 function detectConfirmedConflicts(
   confirmedClaims: readonly ActiveClaim[],
-  checkValueDisagreement: boolean,
 ): { conflicted: boolean; refs: RecordRef[] } {
   if (confirmedClaims.length === 0) return { conflicted: false, refs: [] };
   const explicitConflict = confirmedClaims.some(claim => claim.conflicted);
-  const distinctValues = checkValueDisagreement
-    ? new Set(confirmedClaims.map(claim => `${claim.units}:${JSON.stringify(claim.value)}`))
-    : new Set<string>();
+  const distinctValues = new Set(confirmedClaims.map(claim => `${claim.units}:${JSON.stringify(claim.value)}`));
   const conflicted = explicitConflict || distinctValues.size > 1;
   return {
     conflicted,
@@ -264,48 +237,26 @@ function detectConfirmedConflicts(
   };
 }
 
-function aggregateNumericClaims(
-  aggregation: 'sum' | 'min' | 'max' | 'average',
-  claims: readonly ActiveClaim[],
-  expectedUnits: string,
-): { ok: true; value: number; usedClaims: RecordRef[] } | { ok: false; reason: NotEvaluableReason; usedClaims: RecordRef[]; currentValue?: JsonValue; units?: string } {
-  const usedClaims = claims.map(toRecordRef);
-  for (const claim of claims) {
-    if (claim.units !== expectedUnits) {
-      return { ok: false, reason: 'unit_mismatch', usedClaims, currentValue: claim.value, units: claim.units };
-    }
-    if (typeof claim.value !== 'number' || !Number.isFinite(claim.value)) {
-      return { ok: false, reason: 'non_numeric_value', usedClaims, currentValue: claim.value, units: claim.units };
-    }
-  }
-  const nums = claims.map(claim => claim.value as number);
-  let aggregated: number;
-  switch (aggregation) {
-    case 'sum':
-      aggregated = nums.reduce((acc, n) => acc + n, 0);
-      break;
-    case 'min':
-      aggregated = Math.min(...nums);
-      break;
-    case 'max':
-      aggregated = Math.max(...nums);
-      break;
-    case 'average':
-      aggregated = nums.reduce((acc, n) => acc + n, 0) / nums.length;
-      break;
-  }
-  return { ok: true, value: aggregated, usedClaims };
-}
-
 /**
  * Evaluate a structured condition against current claims using two-axis time rules,
- * trust status gating, explicit aggregation dispatch, and source-precedence conflict resolution.
+ * trust status gating, M1 `latest`-only aggregation, and source-precedence conflict resolution.
  */
 export function evaluateCondition(
   condition: Condition,
   currentClaims: readonly EvaluatableClaim[],
   options: EvaluateConditionOptions = {},
 ): ConditionEvaluation {
+  if (condition.aggregation !== undefined && condition.aggregation !== 'latest') {
+    return {
+      status: 'not_evaluable',
+      reason: 'aggregation_unsupported_in_m1',
+      usedClaims: [],
+      conflicted: false,
+      conflictingClaims: [],
+      pendingPremises: [],
+    };
+  }
+
   // Resolve supersession and redaction tombstones BEFORE period filtering.
   const activeClaims = filterNonSupersededClaims(currentClaims);
   const matchingSubjectAndMetric = activeClaims.filter(
@@ -335,30 +286,7 @@ export function evaluateCondition(
     }
   }
 
-  const isMultiSourceAggregate =
-    condition.aggregation === 'sum'
-    || condition.aggregation === 'min'
-    || condition.aggregation === 'max'
-    || condition.aggregation === 'average';
-
-  const conflictInfo = detectConfirmedConflicts(confirmedBySource, !isMultiSourceAggregate);
-
-  if (
-    condition.aggregation !== 'latest'
-    && condition.aggregation !== 'sum'
-    && condition.aggregation !== 'min'
-    && condition.aggregation !== 'max'
-    && condition.aggregation !== 'average'
-  ) {
-    return {
-      status: 'not_evaluable',
-      reason: 'unsupported_aggregation',
-      usedClaims: [],
-      conflicted: conflictInfo.conflicted,
-      conflictingClaims: conflictInfo.refs,
-      pendingPremises,
-    };
-  }
+  const conflictInfo = detectConfirmedConflicts(confirmedBySource);
 
   if (confirmedBySource.length === 0) {
     const hasOtherPeriod = matchingSubjectAndMetric.length > 0 && periodClaims.length === 0;
@@ -372,45 +300,22 @@ export function evaluateCondition(
     };
   }
 
-  let effectiveValue: JsonValue;
-  let effectiveUnits: string;
-  let usedClaims: RecordRef[];
-
-  if (condition.aggregation === 'latest') {
-    const selected = confirmedBySource[0]!;
-    usedClaims = [toRecordRef(selected)];
-    if (selected.units !== condition.units) {
-      return {
-        status: 'not_evaluable',
-        reason: 'unit_mismatch',
-        currentValue: selected.value,
-        units: selected.units,
-        usedClaims,
-        conflicted: conflictInfo.conflicted,
-        conflictingClaims: conflictInfo.refs,
-        pendingPremises,
-      };
-    }
-    effectiveValue = selected.value;
-    effectiveUnits = selected.units;
-  } else {
-    const agg = aggregateNumericClaims(condition.aggregation, confirmedBySource, condition.units);
-    if (!agg.ok) {
-      return {
-        status: 'not_evaluable',
-        reason: agg.reason,
-        ...(agg.currentValue !== undefined ? { currentValue: agg.currentValue } : {}),
-        ...(agg.units !== undefined ? { units: agg.units } : {}),
-        usedClaims: agg.usedClaims,
-        conflicted: conflictInfo.conflicted,
-        conflictingClaims: conflictInfo.refs,
-        pendingPremises,
-      };
-    }
-    effectiveValue = agg.value;
-    effectiveUnits = condition.units;
-    usedClaims = agg.usedClaims;
+  const selected = confirmedBySource[0]!;
+  const usedClaims = [toRecordRef(selected)];
+  if (selected.units !== condition.units) {
+    return {
+      status: 'not_evaluable',
+      reason: 'unit_mismatch',
+      currentValue: selected.value,
+      units: selected.units,
+      usedClaims,
+      conflicted: conflictInfo.conflicted,
+      conflictingClaims: conflictInfo.refs,
+      pendingPremises,
+    };
   }
+  const effectiveValue = selected.value;
+  const effectiveUnits = selected.units;
 
   const compared = compareCondition(condition, effectiveValue);
   if (!compared.ok) {
