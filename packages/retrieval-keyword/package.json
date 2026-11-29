@@ -10,6 +10,7 @@
     }
   },
   "dependencies": {
-    "@nmm/contracts": "workspace:*"
+    "@nmm/contracts": "workspace:*",
+    "js-tiktoken": "1.0.21"
   }
 }

@@ -7,6 +7,7 @@ import { sourceRevisionSchema } from '@nmm/contracts';
 import type { ActiveClaim, CaptureInput, Event, OperationContext, Scope, SourceRevision } from '@nmm/contracts';
 import { captureManifest, deterministicCapture, rejectingSecretScanner, scannerManifest, wrapUntrustedContent } from '@nmm/capture';
 import { createCaptureHost } from '../src/composition.js';
+import { reviewCapture } from '@nmm/decision-review';
 
 function fixture(name: string): SourceRevision {
   return sourceRevisionSchema.parse(JSON.parse(readFileSync(new URL('../../../fixtures/' + name + '.json', import.meta.url), 'utf8')));
@@ -31,12 +32,14 @@ describe('host capture pipeline', () => {
   let host: ReturnType<typeof createCaptureHost>;
   let ctx: OperationContext;
   let foreign: OperationContext;
+  let clock: () => string;
 
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), 'nmm-host-capture-'));
     ctx = context(fixture('company-a-april').scope);
     foreign = context(fixture('company-b-april').scope);
-    host = createCaptureHost(directory, { [ctx.scope.companyId]: { sourceKinds: ['campaign-system', 'agent-note'], ingestionRoles: ['ingestion'] } });
+    clock = () => new Date().toISOString();
+    host = createCaptureHost(directory, { [ctx.scope.companyId]: { sourceKinds: ['campaign-system', 'agent-note'], ingestionRoles: ['ingestion'] } }, () => clock());
     for (const caller of [ctx, foreign]) {
       await host.storage.initializeCompany(caller.scope.companyId);
       host.registerScope(caller.scope);
@@ -49,6 +52,235 @@ describe('host capture pipeline', () => {
     catch (error) {
       if (!['EBUSY', 'EPERM', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
     }
+  });
+
+  async function reviewFixture() {
+    const reviewer: OperationContext = { ...ctx, assignment: { ...ctx.assignment,
+      operations: [...ctx.assignment.operations, 'decide', 'review'] } };
+    const initial = await host.registry.capture(ctx, input('company-a-april-correction-11'));
+    const claim = (await host.storage.queryClaims(ctx))[0]!;
+    const decision = async () => {
+      return host.registry.recordDecision(reviewer, {
+        owner: ctx.assignment.subject, action: 'Repeat campaign', alternatives: ['Pause'],
+        evidenceRefs: [{ id: claim.id, revision: claim.revision }],
+        condition: { metric: claim.metric, subject: claim.subject, operator: '>=', value: 10,
+          units: claim.units, period: claim.validPeriod },
+      });
+    };
+    const correction = { ...input('company-a-april-correction-9'), previous: initial.ref };
+    return { reviewer, initial, decision, correction };
+  }
+
+  it('H1 persists fresh captures and receipt replays despite review failure, then reconciles on the next capture', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    const d = await decision();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fail = vi.spyOn(host.storage, 'listReviews').mockRejectedValueOnce(new Error('private review content'));
+    try {
+      const corrected = await host.registry.capture(ctx, correction);
+      expect(corrected.status).toBe('corrected');
+      expect(await host.storage.getRevision(ctx, corrected.ref)).toMatchObject({ payload: { value: 9 } });
+      fail.mockRejectedValueOnce(new Error('private receipt content'));
+      expect(await host.registry.capture(ctx, correction)).toEqual(corrected);
+      expect(log.mock.calls).toEqual([
+        ['Post-capture review reconciliation failed; retry pending'],
+        ['Post-capture review reconciliation failed; retry pending'],
+      ]);
+      expect(await host.storage.listReviews(reviewer)).toEqual([]);
+      await host.registry.capture(ctx, input('t11-agent-note'));
+      expect(await host.storage.listReviews(reviewer)).toEqual([expect.objectContaining({ decisionId: d.id, state: 'open' })]);
+    } finally { log.mockRestore(); fail.mockRestore(); }
+  });
+
+  it('H2 reconciles both decisions and all current triggers, with identical persisted replay state', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    const first = await decision();
+    const second = await decision();
+    const corrected = await host.registry.capture(ctx, correction);
+    const reviews = await host.storage.listReviews(reviewer);
+    expect(reviews.map(r => r.decisionId).sort()).toEqual([first.id, second.id].sort());
+    expect(reviews.every(r => r.entries.length === 1)).toBe(true);
+    for (let i = 0; i < 3; i++) expect(await host.registry.capture(ctx, correction)).toEqual(corrected);
+    expect(await host.storage.listReviews(reviewer)).toEqual(reviews);
+  });
+
+  it.each([
+    ['frozen', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'],
+    ['rollback', '2026-01-02T00:00:00Z', '2026-01-01T00:00:00Z'],
+  ])('reviews a later commit with a %s clock', async (_name, decisionTime, correctionTime) => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    clock = () => decisionTime;
+    const d = await decision();
+    clock = () => correctionTime;
+    const corrected = await host.registry.capture(ctx, correction);
+    expect((await host.storage.getRevision(ctx, corrected.ref)).recordedAt).toBe(correctionTime);
+    expect(await host.storage.listReviews(reviewer)).toEqual([
+      expect.objectContaining({ decisionId: d.id, state: 'open' }),
+    ]);
+  });
+  it('does not attribute an April review to a late March claim', async () => {
+    const { reviewer, correction } = await reviewFixture();
+    const [claim] = await host.storage.queryClaims(ctx);
+    const d = await host.registry.recordDecision(reviewer, {
+      owner: ctx.assignment.subject, action: 'Repeat campaign', alternatives: [],
+      evidenceRefs: [{ id: claim!.id, revision: claim!.revision }],
+      condition: { metric: claim!.metric, subject: claim!.subject, operator: '>=', value: 12,
+        units: claim!.units, period: claim!.validPeriod },
+    });
+    await host.registry.capture(ctx, input('t10-late-march-8'));
+    expect(await host.storage.listReviews(reviewer)).toEqual([]);
+    await host.registry.capture(ctx, correction);
+    const [review] = await host.storage.listReviews(reviewer);
+    expect(review).toMatchObject({ decisionId: d.id, entries: [
+      { triggeringRevision: { id: claim!.id, revision: 2 } },
+    ] });
+  });
+
+  it('reconciles both corrected premises in one capture and ignores an unrelated period on replay', async () => {
+    // The M1 extractor emits one outcome; simulate a multi-outcome extractor at the storage boundary.
+    const capture = host.storage.capture.bind(host.storage);
+    const correct = host.storage.correct.bind(host.storage);
+    const march = fixture('t10-late-march-8').payload as { validPeriod: ActiveClaim['validPeriod'] };
+    const expand = (claims: readonly ActiveClaim[]): ActiveClaim[] => {
+      const first = claims[0]!;
+      return [first,
+        { ...first, id: randomUUID(), evidence: { ...first.evidence, locator: '$.secondValue' } },
+        { ...first, id: randomUUID(), validPeriod: march.validPeriod, evidence: { ...first.evidence, locator: '$.marchValue' } },
+      ];
+    };
+    const initialSpy = vi.spyOn(host.storage, 'capture').mockImplementationOnce((context, source, event, key, claims, ...rest) =>
+      capture(context, source, event, key, expand(claims), ...rest));
+    const correctionSpy = vi.spyOn(host.storage, 'correct').mockImplementationOnce((context, expected, source, event, claims, ...rest) =>
+      correct(context, expected, source, event, expand(claims), ...rest));
+    try {
+      const { reviewer, decision, correction } = await reviewFixture();
+      const d = await decision();
+      const corrected = await host.registry.capture(ctx, correction);
+      const current = await host.storage.queryClaims(ctx);
+      const expected = current.filter(claim => claim.validPeriod.start !== march.validPeriod.start)
+        .map(claim => ({ id: claim.id, revision: claim.revision })).sort((a, b) => a.id.localeCompare(b.id));
+      expect(expected).toHaveLength(2);
+      const reviews = await host.storage.listReviews(reviewer);
+      expect(reviews).toHaveLength(1);
+      expect(reviews[0]).toMatchObject({ decisionId: d.id, state: 'open' });
+      expect(reviews[0]!.entries.map(entry => entry.triggeringRevision)).toEqual(expected);
+      for (let i = 0; i < 3; i++) expect(await host.registry.capture(ctx, correction)).toEqual(corrected);
+      expect(await host.storage.listReviews(reviewer)).toEqual(reviews);
+    } finally { initialSpy.mockRestore(); correctionSpy.mockRestore(); }
+  });
+
+  it('reviews a correction for a campaign label containing spaces', async () => {
+    const reviewer: OperationContext = { ...ctx, assignment: { ...ctx.assignment,
+      operations: [...ctx.assignment.operations, 'decide', 'review'] } };
+    const first = input('company-a-april-correction-11');
+    const initial = await host.registry.capture(ctx, { ...first, payload: { ...(first.payload as object), campaign: 'Other campaign' } });
+    const [claim] = await host.storage.queryClaims(ctx);
+    expect(claim!.subject).toBe('Other campaign');
+    const d = await host.registry.recordDecision(reviewer, {
+      owner: ctx.assignment.subject, action: 'Repeat campaign', alternatives: [],
+      evidenceRefs: [{ id: claim!.id, revision: claim!.revision }],
+      condition: { metric: claim!.metric, subject: 'Other campaign', operator: '>=', value: 10,
+        units: claim!.units, period: claim!.validPeriod },
+    });
+    const correction = input('company-a-april-correction-9');
+    await host.registry.capture(ctx, { ...correction, previous: initial.ref,
+      payload: { ...(correction.payload as object), campaign: 'Other campaign' } });
+    expect(await host.storage.listReviews(reviewer)).toEqual([
+      expect.objectContaining({ decisionId: d.id, state: 'open', entries: [
+        expect.objectContaining({ triggeringRevision: { id: claim!.id, revision: 2 } }),
+      ] }),
+    ]);
+  });
+
+  it.each(['Other\ncampaign', 'Other<campaign', 'Other\u2039campaign', 'Other\uFF1Ccampaign',
+    ' Other campaign', 'Other campaign ', 'Other\u200Dcampaign', 'Other\u2028campaign',
+    'Other\u2029campaign', 'Other\u0000campaign', 'Other\u212Acampaign', 'a'.repeat(129)])
+  ('rejects an invalid campaign label at capture (%j)', async campaign => {
+    const first = input('company-a-april-correction-11');
+    await expect(host.registry.capture(ctx, { ...first, payload: { ...(first.payload as object), campaign } }))
+      .rejects.toMatchObject({ code: 'INVALID' });
+    expect(await host.storage.listSources(ctx)).toEqual([]);
+    expect(await host.storage.queryClaims(ctx)).toEqual([]);
+  });
+
+  it('H3 old receipts cannot trigger reviews for decisions recorded afterwards', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    const corrected = await host.registry.capture(ctx, correction);
+    await decision();
+    expect(await host.registry.capture(ctx, correction)).toEqual(corrected);
+    expect(await host.storage.listReviews(reviewer)).toEqual([]);
+  });
+
+  it('M2 serializes resolution with reconciliation and retains every entry', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    const d = await decision();
+    const corrected = await host.registry.capture(ctx, correction);
+    const [review] = await host.storage.listReviews(reviewer);
+    const original = host.storage.updateReview.bind(host.storage);
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const blocked = vi.spyOn(host.storage, 'updateReview').mockImplementationOnce(async (...args) => {
+      entered();
+      await gate;
+      return original(...args);
+    });
+    const nextInput = { ...input('company-a-april-correction-9'), previous: corrected.ref };
+    const capture = host.registry.capture(ctx, nextInput);
+    await waiting;
+    const resolution = host.registry.updateReview(reviewer, review!.id, { type: 'resolve', outcome: 'revise' });
+    try {
+      const completedEarly = await Promise.race([resolution.then(() => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 50))]);
+      expect(completedEarly).toBe(false);
+    } finally { release(); blocked.mockRestore(); }
+    await capture;
+    const resolved = await resolution;
+    expect(resolved).toMatchObject({ state: 'resolved', outcome: 'revise' });
+    expect(resolved.entries).toHaveLength(2);
+    expect(await host.storage.listReviews(reviewer)).toEqual([resolved]);
+    expect((await host.storage.listDecisions(reviewer)).filter(item => item.id === d.id).map(item => item.revision).sort()).toEqual([1, 2]);
+    await expect(host.registry.updateReview(reviewer, review!.id, { type: 'resolve', outcome: 'revise' })).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+
+  it('L1 uses the injected clock for both decision revisions, including review-only resolution', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    clock = () => '2020-01-01T00:00:00Z';
+    const d = await decision();
+    expect(d.recordedAt).toBe('2020-01-01T00:00:00Z');
+    await host.registry.capture(ctx, correction);
+    const [review] = await host.storage.listReviews(reviewer);
+    expect(review).toBeDefined();
+    clock = () => '2029-01-01T00:00:00Z';
+    const reviewOnly: OperationContext = { ...reviewer, assignment: { ...reviewer.assignment, operations: ['review'] } };
+    await host.registry.updateReview(reviewOnly, review!.id, { type: 'resolve', outcome: 'cancel' });
+    expect(await host.storage.listDecisions(reviewer)).toEqual(expect.arrayContaining([
+      d, { ...d, revision: 2, recordedAt: '2029-01-01T00:00:00Z', status: 'cancelled' },
+    ]));
+  });
+
+  it('L3 rejects a triggering source from a different scope before reconciliation', async () => {
+    const { reviewer } = await reviewFixture();
+    const source = fixture('company-b-april');
+    const sources = vi.spyOn(host.storage, 'listSources').mockResolvedValueOnce([source]);
+    const queries = vi.spyOn(host.storage, 'queryClaims');
+    try {
+      await expect(reviewCapture(host.storage, reviewer, { id: source.id, revision: source.revision })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(queries).not.toHaveBeenCalled();
+    } finally { sources.mockRestore(); queries.mockRestore(); }
+  });
+
+  it('M4 the first trigger after decision-review re-enables catches up disabled captures', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    const d = await decision();
+    host.registry.disable(ctx.scope, 'decision-review');
+    await host.registry.capture(ctx, correction);
+    expect(await host.storage.listReviews(reviewer)).toEqual([]);
+    for (const id of ['storage-libsql', captureManifest.id, scannerManifest.id, 'retrieval-keyword', 'wiki-recall', 'decision-review', 'handoff']) host.registry.disable(ctx.scope, id);
+    host.registerScope(ctx.scope);
+    // An unrelated capture triggers reconciliation of the missed correction.
+    await host.registry.capture(ctx, input('t11-agent-note'));
+    expect(await host.storage.listReviews(reviewer)).toEqual([expect.objectContaining({ decisionId: d.id, state: 'open' })]);
   });
 
   it('T2 confirms only deterministic system-of-record outcomes and returns a reference', async () => {

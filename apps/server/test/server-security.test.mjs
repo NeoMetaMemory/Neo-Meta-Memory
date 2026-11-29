@@ -139,9 +139,9 @@ test('F4: with a verifying token a malformed body is a 400, without one it is th
     assert.equal(wrongType.status, 400);
     assert.equal((await post(tokenA, '{}', { contentType: false })).status, 400);
     assert.equal((await post('garbage', '{}', { contentType: 'text/plain' })).text, unauthenticated.text);
-    // A charset parameter is allowed; the body is then used as sent. 503: authorized, but no provider is configured.
-    assert.equal((await post(tokenA, '{}', { contentType: 'application/json; charset=utf-8' })).status, 503);
-    assert.equal((await post(tokenA, '{}', { contentType: 'Application/JSON;charset="UTF-8"' })).status, 503);
+    // A charset parameter is allowed; the body is then used as sent. 200: authorized and served.
+    assert.equal((await post(tokenA, '{}', { contentType: 'application/json; charset=utf-8' })).status, 200);
+    assert.equal((await post(tokenA, '{}', { contentType: 'Application/JSON;charset="UTF-8"' })).status, 200);
     assert.equal((await post(tokenA, '{}', { contentType: 'application/json; charset=latin1' })).status, 400);
     assert.equal((await post(tokenA, '{}', { contentType: 'application/jsonx' })).status, 400);
   } finally {

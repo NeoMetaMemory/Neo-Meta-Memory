@@ -4,7 +4,7 @@ import {
   updateReviewRequestSchema,
 } from '@nmm/contracts';
 import type {
-  AsOf, Assignment, CaptureInput, CaptureResult, Decision, DecisionInput, EvidenceRef, HandoffResult,
+  AsOf, Assignment, Condition, CaptureInput, CaptureResult, Decision, DecisionInput, EvidenceRef, HandoffResult,
   OperationContext, RecallResult, RetrievalQuery, Review, ReviewAction, ReviewFilter, Scope, SourceRevision,
   WorkInput, WorkLogEntry,
 } from '@nmm/contracts';
@@ -61,7 +61,7 @@ export interface ScopeInitializer {
 }
 
 /** Provenance the untrusted formatter needs; a stored source revision satisfies it. */
-export type UntrustedSource = Pick<SourceRevision, 'id' | 'revision' | 'scope' | 'sourceKind' | 'author' | 'recordedAt'>;
+export type UntrustedSource = Pick<SourceRevision, 'id' | 'scope' | 'sourceKind'> & Partial<Pick<SourceRevision, 'revision' | 'author' | 'recordedAt'>>;
 export type UntrustedFormatter = (text: string, source: UntrustedSource) => string;
 /** True if the text is empty or consists solely of blocks produced by the untrusted formatter. */
 export type WrappedContextCheck = (text: string) => boolean;
@@ -230,6 +230,34 @@ export class MemoryService {
     };
   }
 
+  private renderCondition(condition: Condition, wrap: (text: string) => string): Condition {
+    return { ...condition, value: typeof condition.value === 'string' ? wrap(condition.value) : condition.value };
+  }
+
+  private renderDecision(decision: Decision): Decision {
+    const wrap = (text: string) => this.formatUntrusted(text, { id: decision.id, revision: decision.revision,
+      scope: decision.scope, sourceKind: 'decision', recordedAt: decision.recordedAt });
+    return { ...decision, action: wrap(decision.action),
+      alternatives: decision.alternatives.map(wrap),
+      ...(decision.condition ? { condition: this.renderCondition(decision.condition, wrap) } : {}) };
+  }
+
+  private renderReview(review: Review): Review {
+    const wrap = (text: string) => this.formatUntrusted(text, { id: review.id, scope: review.scope, sourceKind: 'review' });
+    return { ...review, entries: review.entries.map(entry => ({ ...entry,
+      reason: this.formatUntrusted(entry.reason, { ...entry.triggeringRevision, scope: review.scope,
+        sourceKind: 'review_trigger', recordedAt: entry.recordedAt }) })),
+      ...(review.condition ? { condition: this.renderCondition(review.condition, wrap) } : {}),
+      ...(review.supersededReason !== undefined ? { supersededReason: wrap(review.supersededReason) } : {}) };
+  }
+
+  private renderWork(entry: WorkLogEntry): WorkLogEntry {
+    const wrap = (text: string) => this.formatUntrusted(text, { id: entry.id, revision: 1, scope: entry.scope,
+      sourceKind: 'work_log', recordedAt: entry.recordedAt });
+    return { ...entry, ...(entry.author !== undefined ? { author: wrap(entry.author) } : {}),
+      done: entry.done.map(wrap), open: entry.open.map(wrap), nextSessionNotes: entry.nextSessionNotes.map(wrap) };
+  }
+
   async capture(token: string | undefined, rawInput: unknown): Promise<CaptureResult> {
     return this.track((async () => {
       const authOp = hasPrevious(rawInput) ? 'correct' : 'capture';
@@ -316,7 +344,7 @@ export class MemoryService {
         nextSessionNotes: parsed.data.nextSessionNotes,
         referencedRecords: parsed.data.referencedRecords,
       };
-      return this.host.recordWork({ assignment, scope }, projectId, entry);
+      return this.renderWork(await this.host.recordWork({ assignment, scope }, projectId, entry));
     })());
   }
 
@@ -328,7 +356,13 @@ export class MemoryService {
       await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
       const projectId = parsed.data.projectId ?? (scope.level === 'project' ? scope.projectId : assignment.projectId);
-      return this.host.handoff({ assignment, scope }, projectId);
+      const result = await this.host.handoff({ assignment, scope }, projectId);
+      if (![...result.openQuestions, ...result.openWork].every(text => text.length > 0 && this.isWrapped(text))) {
+        throw new MemoryError('PROVIDER_UNAVAILABLE', 'Handoff text is not wrapped as untrusted data');
+      }
+      return { ...result, decisions: result.decisions.map(decision => this.renderDecision(decision)),
+        openReviews: result.openReviews.map(review => 'entries' in review ? this.renderReview(review) : review),
+        workLog: result.workLog.map(entry => this.renderWork(entry)) };
     })());
   }
 
@@ -346,7 +380,7 @@ export class MemoryService {
         action: parsed.data.action,
         ...(parsed.data.condition !== undefined ? { condition: parsed.data.condition } : {}),
       };
-      return this.host.recordDecision({ assignment, scope }, decision);
+      return this.renderDecision(await this.host.recordDecision({ assignment, scope }, decision));
     })());
   }
 
@@ -362,7 +396,7 @@ export class MemoryService {
         ...(parsed.data.owner !== undefined ? { owner: parsed.data.owner } : {}),
         ...(parsed.data.escalationLevel !== undefined ? { escalationLevel: parsed.data.escalationLevel } : {}),
       };
-      return this.host.listReviews({ assignment, scope }, filter);
+      return (await this.host.listReviews({ assignment, scope }, filter)).map(review => this.renderReview(review));
     })());
   }
 
@@ -373,7 +407,7 @@ export class MemoryService {
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid updateReview request');
       await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
-      return this.host.updateReview({ assignment, scope }, parsed.data.reviewId, parsed.data.action);
+      return this.renderReview(await this.host.updateReview({ assignment, scope }, parsed.data.reviewId, parsed.data.action));
     })());
   }
 }

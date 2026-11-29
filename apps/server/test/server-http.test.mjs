@@ -54,7 +54,7 @@ test('F4: an oversized body is a 413 for a verifying token and the uniform 404 o
     }
     // The server is still healthy afterwards.
     const ok = await rawPost(port, '/v1/handoff', { headers: { Authorization: `Bearer ${tokenA}` }, body: Buffer.from('{}') });
-    assert.equal(ok.status, 503);
+    assert.equal(ok.status, 200);
   });
 });
 
@@ -62,7 +62,7 @@ test('F5: invalid UTF-8 is rejected, even where a lenient decoder would produce 
   await withServer({}, async ({ tokenA, port }) => {
     const authorization = { Authorization: `Bearer ${tokenA}` };
     const bytes = (...parts) => Buffer.concat(parts.map(part => typeof part === 'string' ? Buffer.from(part, 'utf8') : Buffer.from(part)));
-    // With replacement-character decoding this would be a valid recall request and reach the host (503).
+    // With replacement-character decoding this would be a valid recall request and reach the host (200).
     for (const invalid of [[0xff], [0xc3], [0xc0, 0xaf], [0xed, 0xa0, 0x80], [0xf8, 0x88, 0x80, 0x80, 0x80]]) {
       const res = await rawPost(port, '/v1/recall', { headers: authorization, body: bytes('{"task":"a', invalid, 'b"}') });
       assert.equal(res.status, 400, `bytes ${invalid.map(b => b.toString(16)).join(' ')}`);
@@ -72,7 +72,7 @@ test('F5: invalid UTF-8 is rejected, even where a lenient decoder would produce 
     assert.equal(garbage.status, 404);
     // Valid multi-byte text, with or without a BOM, still passes.
     for (const body of [bytes('{"task":"café € 😀"}'), bytes([0xef, 0xbb, 0xbf], '{"task":"x"}')]) {
-      assert.equal((await rawPost(port, '/v1/recall', { headers: authorization, body })).status, 503);
+      assert.equal((await rawPost(port, '/v1/recall', { headers: authorization, body })).status, 200);
     }
   });
 });
@@ -100,10 +100,10 @@ test('F8: only loopback Host names of this listener are served; anything else, a
   await withServer({}, async ({ tokenA, port }) => {
     const authorization = { Authorization: `Bearer ${tokenA}` };
     const body = Buffer.from('{}');
-    // 503 means the request was authorized and reached the host, where no providers are configured.
+    // 200 means the request was authorized and reached the host, where providers are configured.
     for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`, `LOCALHOST:${port}`]) {
       const res = await rawPost(port, '/v1/handoff', { headers: { ...authorization, Host: host }, body });
-      assert.equal(res.status, 503, host);
+      assert.equal(res.status, 200, host);
     }
     const reference = await rawPost(port, '/v1/handoff', { headers: { Authorization: 'Bearer garbage' }, body });
     for (const host of ['evil.example', `evil.example:${port}`, '127.0.0.1', `127.0.0.1:${port + 1}`, `localhost.evil.example:${port}`,

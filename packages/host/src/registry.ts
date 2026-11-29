@@ -153,6 +153,8 @@ export interface CaptureTrust {
   readonly storage: ProviderMap['storage'];
   readonly systemOfRecordKinds: (companyId: string) => readonly string[];
   readonly ingestionRoles: (companyId: string) => readonly string[];
+  readonly now?: (() => string) | undefined;
+  readonly afterCapture?: (context: OperationContext, ref: { id: string; revision: number }) => Promise<void>;
 }
 
 export class ProviderRegistry {
@@ -160,6 +162,8 @@ export class ProviderRegistry {
   private readonly scopes = new Map<string, Map<string, Registration>>();
   private readonly trusted: ReadonlyMap<string, TrustedProvider>;
   private readonly configurations = new Map<string, ScopeConfiguration>();
+  // M2 will replace this in-memory reconciliation marker with a durable outbox consumer.
+  private readonly pendingReviewReconciliation = new Set<string>();
   private readonly disableListeners = new Set<(scope: Scope, id: string) => void>();
 
   constructor(
@@ -380,12 +384,15 @@ export class ProviderRegistry {
           const boundContext = bindingContext(entry, context);
           const inputs = snapshot(args);
           const result = await this.invoke(entry, role, () => implementation(boundContext, ...inputs), schema);
-          if (role === 'storage' && method === 'readClaimLineage') {
-            const claims = result as Claim[];
-            if (claims.some(claim => scopeKey(claim.scope) !== entry.scopeKey)) {
+          if (role === 'storage' && ['readClaimLineage', 'queryClaims', 'listSources', 'listDecisions', 'listWorkLog', 'readHandoffReviews', 'listReviews'].includes(method)) {
+            const records = result as { scope: Scope }[];
+            if (records.some(record => scopeKey(record.scope) !== entry.scopeKey)) {
               throw unavailable(role, entry.manifest.id);
             }
-            return structuredClone(claims);
+            return structuredClone(records);
+          }
+          if (role === 'storage' && method === 'readDecisionForReview' && scopeKey((result as { scope: Scope }).scope) !== entry.scopeKey) {
+            throw unavailable(role, entry.manifest.id);
           }
           return result;
         };
@@ -453,6 +460,18 @@ export class ProviderRegistry {
     }
   }
 
+  private async reconcileAfterCapture(context: OperationContext, ref: { id: string; revision: number }): Promise<void> {
+    const key = scopeKey(context.scope);
+    try {
+      // Every successful capture, correction and receipt reconciles the scope, including pending failures.
+      await this.#captureTrust?.afterCapture?.(context, ref);
+      this.pendingReviewReconciliation.delete(key);
+    } catch {
+      this.pendingReviewReconciliation.add(key);
+      console.error('Post-capture review reconciliation failed; retry pending');
+    }
+  }
+
   /** The context is constructed by the host after verifying the signed assignment. */
   async capture(context: OperationContext, input: CaptureInput): Promise<CaptureResult> {
     const assignment = assignmentSchema.safeParse(context.assignment);
@@ -485,11 +504,14 @@ export class ProviderRegistry {
       const source = sourceRevisionSchema.parse({
         id: request.previous?.id ?? randomUUID(), scope, revision: (request.previous?.revision ?? 0) + 1,
         ...(request.previous ? { predecessor: request.previous } : {}),
-        recordedAt: new Date().toISOString(), author, sourceKind: sanitized.sourceKind,
+        recordedAt: this.#captureTrust?.now?.() ?? new Date().toISOString(), author, sourceKind: sanitized.sourceKind,
         payload: sanitized.payload, hash: createHash('sha256').update(JSON.stringify(sanitized.payload)).digest('hex'),
       });
       const receipt = await this.runRequired(scope, 'storage', storage => storage.findCaptureReceipt(requestContext, request, source));
-      if (receipt) return { ref: receipt, status: request.previous ? 'corrected' : 'captured' };
+      if (receipt) {
+        await this.reconcileAfterCapture(requestContext, receipt);
+        return { ref: receipt, status: request.previous ? 'corrected' : 'captured' };
+      }
       const captureEntries = this.entries(scope, 'capture');
       if (captureEntries.length !== 1) {
         if (captureEntries.length > 1) throw new MemoryError('CONFLICT', 'Multiple capture providers; select a provider ID');
@@ -514,7 +536,9 @@ export class ProviderRegistry {
         version: 1, recordRef: { id: source.id, revision: source.revision } };
       const saved = await this.#writeCapture(requestContext, source, event, request, claims,
         claims.some(claim => claim.author.kind === 'system') ? this.#captureTrust?.capability : undefined);
-      return { ref: { id: saved.id, revision: saved.revision }, status: request.previous ? 'corrected' : 'captured' };
+      const ref = { id: saved.id, revision: saved.revision };
+      await this.reconcileAfterCapture(requestContext, ref);
+      return { ref, status: request.previous ? 'corrected' : 'captured' };
     });
   }
 
@@ -649,7 +673,7 @@ export class ProviderRegistry {
     if (scope.level === 'project' && parsedProject.data !== scope.projectId) throw new MemoryError('NOT_FOUND');
     return this.runOperation(scope, 'handoff', async () => {
       const result = await this.runRequired(scope, 'handoff', handoff => handoff.handoff(requestContext, parsedProject.data));
-      requireWithinScope(scope, [...result.decisions, ...result.workLog]);
+      requireWithinScope(scope, [...result.decisions, ...result.workLog, ...result.openReviews.filter(review => 'scope' in review)]);
       return result;
     });
   }

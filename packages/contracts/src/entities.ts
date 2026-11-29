@@ -3,6 +3,26 @@ import { compareTimestamps, formatTimestampUtc, isValidTimestamp } from './times
 
 export const idSchema = z.string().uuid().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, 'Expected UUIDv4').transform(value => value.toLowerCase());
 const text = z.string().min(1);
+export const identifierSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
+// UTS #39 confusables (18.0.0) whose single-character skeleton is a delimiter,
+// plus visual bracket punctuation used as alternative source/citation markers.
+// Compatibility forms are covered structurally by NFKC below.
+const delimiterSkeletons = /[\u2039\u203A\u276E\u276F\u02C2\u02C3\u{1D236}\u{1D237}\u2D66\u1438\u1433\u16B2\u{16AEC}\u{1032D}\u{16F3F}\u{1F672}\u{1F674}\u{1F675}\uA778]/u;
+const visualBrackets = /[\u00AB\u00BB\u2329\u232A\u3008-\u300B\u3010\u3011\u3014-\u301B\u27E6-\u27EF\u276C-\u2775\u2983-\u2998\u2308-\u230B]/u;
+const delimiters = '<>[]@&';
+
+/** Whether a code point is a source-wrapper delimiter or its visual confusable. */
+export function isUntrustedDelimiter(character: string): boolean {
+  const normalized = character.normalize('NFKC');
+  return (normalized.length === 1 && delimiters.includes(normalized)) ||
+    delimiterSkeletons.test(character) || visualBrackets.test(character) || visualBrackets.test(normalized);
+}
+
+export const labelSchema = z.string().min(1).max(128)
+  .refine(value => value === value.normalize('NFKC') && value === value.trim()
+    && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)
+    && ![...value].some(isUntrustedDelimiter), 'Invalid label');
+
 const timestamp = z.string().refine(isValidTimestamp, 'Invalid timestamp');
 const revision = z.number().int().positive();
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
@@ -97,10 +117,10 @@ export const activeClaimSchema = z.object({
   scope: scopeSchema,
   revision,
   type: claimTypeSchema,
-  metric: text,
-  subject: text,
+  metric: labelSchema,
+  subject: labelSchema,
   value: jsonValueSchema,
-  units: text,
+  units: identifierSchema,
   validPeriod: validPeriodSchema,
   recordedAt: timestamp,
   author: authorSchema,
@@ -121,13 +141,13 @@ export const claimSchema = z.union([activeClaimSchema, redactedClaimSchema]);
 export type Claim = z.infer<typeof claimSchema>;
 
 export const conditionSchema = z.object({
-  metric: text,
-  subject: text,
+  metric: labelSchema,
+  subject: labelSchema,
   operator: z.enum(['>=', '>', '<=', '<', '==', 'between']),
   value: z.union([z.number().finite(), z.string(), z.tuple([z.number().finite(), z.number().finite()])]),
-  units: text,
+  units: identifierSchema,
   period: validPeriodSchema,
-  aggregation: text.optional(),
+  aggregation: identifierSchema.optional(),
 }).strict().superRefine((condition, context) => {
   const value = condition.value;
   const valid = condition.operator === 'between'
@@ -156,8 +176,8 @@ export const decisionSchema = z.object({
   scope: scopeSchema,
   revision,
   recordedAt: timestamp,
-  owner: text,
-  status: text,
+  owner: identifierSchema,
+  status: z.enum(['approved', 'revision_required', 'cancelled']),
   action: text,
   condition: conditionSchema.optional(),
   evidenceRefs: z.array(recordRefSchema),
@@ -182,7 +202,7 @@ export const reviewSchema = z.object({
   supersededBy: recordRefSchema.optional(),
   supersededReason: text.optional(),
   entries: z.array(reviewEntrySchema),
-  owner: text,
+  owner: identifierSchema,
   escalationLevel: z.number().int().nonnegative(),
   deadline: timestamp,
 }).strict().refine(review => (review.state === 'resolved') === (review.outcome !== undefined), 'Only resolved reviews have an outcome')

@@ -7,7 +7,7 @@ Pure functions for structured decision condition evaluation, review lifecycle st
 ### A. Single-value conditions in M1
 - Omitted `aggregation` and `latest` both select one value using source precedence and recency, with the same conflict handling and review identity.
 - Multi-source aggregation (`sum`, `min`, `max`, `average`) is out of scope for M1.
-- Conditions whose `aggregation` is anything other than `'latest'` (or absent/`undefined`) return `{ status: 'not_evaluable', reason: 'aggregation_unsupported_in_m1', usedClaims: [], conflicted: false, conflictingClaims: [], pendingPremises: [] }`.
+- Conditions whose `aggregation` is anything other than `'latest'` (or absent/`undefined`) return `{ status: 'not_evaluable', reason: 'aggregation_unsupported_in_m1', usedClaims: [], premiseClaims: [/* matching current claim refs */], conflicted: false, conflictingClaims: [], pendingPremises: [] }`.
 - In M2, the data model must first distinguish additive contributions from competing measurements before enabling multi-source aggregation.
 
 ### B. Source Identity and Deterministic Selection

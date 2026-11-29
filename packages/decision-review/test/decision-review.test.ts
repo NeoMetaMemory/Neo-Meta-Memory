@@ -459,6 +459,7 @@ describe('review defect regressions and policy rules', () => {
       status: 'not_evaluable',
       reason: 'aggregation_unsupported_in_m1',
       usedClaims: [],
+      premiseClaims: [{ id: c1.id, revision: c1.revision }, { id: c2.id, revision: c2.revision }].sort((a, b) => a.id.localeCompare(b.id)),
       conflicted: false,
       conflictingClaims: [],
       pendingPremises: [],

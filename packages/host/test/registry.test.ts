@@ -56,7 +56,10 @@ function storage(isAvailable = true): StorageProvider {
   return {
     isAvailable: () => isAvailable,
     capture: vi.fn(), findCaptureReceipt: vi.fn(), cite: vi.fn(async () => sourceRevision()), readClaimLineage: vi.fn(async () => []), correct: vi.fn(), recordWork: vi.fn(),
-    recordDecision: vi.fn(), listReviews: vi.fn(), updateReview: vi.fn(),
+    recordDecision: vi.fn(), listReviews: vi.fn(), updateReview: vi.fn(), readDecisionForReview: vi.fn(), resolveReview: vi.fn(),
+    queryClaims: vi.fn(async () => []), listSources: vi.fn(async () => []),
+    readRevisionSequence: vi.fn(async () => 1), listDecisions: vi.fn(async () => []), listWorkLog: vi.fn(async () => []),
+    readHandoffReviews: vi.fn(async () => []), createReview: vi.fn(), readReplayHistory: vi.fn(async () => []),
   };
 }
 function match(reason: string): RetrievalMatch {
@@ -393,7 +396,7 @@ describe('operation grants and scope assertions on the M1 dispatchers', () => {
     trustStatus: 'proposed' as const, conflicted: false, evidence: { id: randomUUID(), revision: 1, locator: '$.value' },
   });
   const decision = (at: Scope) => ({ id: randomUUID(), scope: at, revision: 1, recordedAt: '2026-04-02T00:00:00Z',
-    owner: 'operator', status: 'active', action: 'repeat', evidenceRefs: [], alternatives: ['skip'] });
+    owner: 'operator', status: 'approved' as const, action: 'repeat', evidenceRefs: [], alternatives: ['skip'] });
   const review = (at: Scope) => ({ id: randomUUID(), scope: at, decisionId: randomUUID(), state: 'open' as const,
     entries: [], owner: 'operator', escalationLevel: 0, deadline: '2027-01-01T00:00:00Z' });
   const work = (at: Scope) => ({ id: randomUUID(), assignmentId: context.assignment.id, scope: at,
@@ -412,7 +415,7 @@ describe('operation grants and scope assertions on the M1 dispatchers', () => {
       cite: vi.fn(async () => ({ ...sourceRevision(), scope: returned.scope })) } });
     registry.register(at, manifest('one', 'handoff'), { handoff: {
       recordWork: vi.fn(async () => work(returned.scope)),
-      handoff: vi.fn(async () => ({ decisions: [decision(returned.scope)], stalePremises: [], openQuestions: [], openWork: [],
+      handoff: vi.fn(async () => ({ decisions: [decision(returned.scope)], openReviews: [], stalePremises: [], openQuestions: [], openWork: [],
         workLog: [work(returned.scope)], pendingUpdate: false })) } });
     registry.register(at, manifest('other', 'decisionReview'), { decisionReview: {
       recordDecision: vi.fn(async () => decision(returned.scope)),

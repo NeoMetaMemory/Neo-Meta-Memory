@@ -230,6 +230,7 @@ export class LibsqlStorage implements StorageProvider {
       }
       await db.put('source_heads', scope, source.id, 1, { revision: 1 });
       await db.put('source_revisions', scope, source.id, 1, source);
+      await this.assignRevisionSequence(db, scope, 'source', source);
       for (const claim of claims) await db.put('claims', scope, claim.id, claim.revision, claim);
       await db.put('outbox_events', scope, event.id, 1, event);
       await db.put('capture_idempotency', scope, key, 1, this.captureReceipt(fingerprint, source, claims));
@@ -285,6 +286,7 @@ export class LibsqlStorage implements StorageProvider {
       required(await db.get<SourceRevision>('source_revisions', scope, source.id, expectedRevision));
       if (head.revision !== expectedRevision) conflict();
       await db.put('source_revisions', scope, source.id, source.revision, source);
+      await this.assignRevisionSequence(db, scope, 'source', source);
       const prior = key === undefined ? [] : (await db.list<StoredClaim>('claims', scope))
         .filter((claim): claim is ActiveClaim => !isRedacted(claim) &&
           claim.evidence.id === source.id && claim.evidence.revision === expectedRevision);
@@ -303,6 +305,23 @@ export class LibsqlStorage implements StorageProvider {
       if (key !== undefined) await db.put('capture_idempotency', scope, key, 1,
         this.captureReceipt(fingerprint, source, persistedClaims));
       return source;
+    });
+  }
+
+  // One company database and BEGIN IMMEDIATE serialize allocation across scopes and writers.
+  private async assignRevisionSequence(db: Database, scope: string, kind: 'source' | 'decision', ref: RecordRef): Promise<void> {
+    const [row] = await db.sql('SELECT * FROM revision_order ORDER BY rev DESC LIMIT 1');
+    const sequence = row ? db.decode<{ sequence: number }>('revision_order', row).sequence + 1 : 1;
+    await db.put('revision_order', scope, kind + ':' + ref.id + ':' + ref.revision, sequence, { sequence });
+  }
+
+  async readRevisionSequence(context: OperationContext, kind: 'source' | 'decision', input: RecordRef): Promise<number> {
+    const { db, scope } = await this.scoped(context);
+    const ref = parse(recordRefSchema, input);
+    if (kind !== 'source' && kind !== 'decision') invalid();
+    return db.run(async () => {
+      const rows = await db.list<{ sequence: number }>('revision_order', scope, kind + ':' + ref.id + ':' + ref.revision);
+      return required(rows[0]).sequence;
     });
   }
 
@@ -367,6 +386,7 @@ export class LibsqlStorage implements StorageProvider {
       const revisions = await db.list<Decision>('decisions', scope, decision.id);
       if (decision.revision !== Math.max(0, ...revisions.map(item => item.revision)) + 1) conflict();
       await db.put('decisions', scope, decision.id, decision.revision, decision);
+      await this.assignRevisionSequence(db, scope, 'decision', decision);
       if (decision.condition) await db.put('conditions', scope, decision.id, decision.revision, decision.condition);
       return decision;
     });
@@ -441,11 +461,17 @@ export class LibsqlStorage implements StorageProvider {
   }
 
   async listReviews(context: OperationContext, filter: ReviewFilter = {}): Promise<Review[]> {
-    const { db, scope } = await this.scoped(context);
+    const { db, scope } = await this.scoped(context, 'review');
     return db.run(async () => (await db.list<StoredReview>('reviews', scope)).map(row => row.review)
       .filter(review => (filter.state === undefined || review.state === filter.state)
         && (filter.owner === undefined || review.owner === filter.owner)
         && (filter.escalationLevel === undefined || review.escalationLevel === filter.escalationLevel)));
+  }
+
+  async readHandoffReviews(context: OperationContext): Promise<Review[]> {
+    const { db, scope } = await this.scoped(context);
+    return db.run(async () => (await db.list<StoredReview>('reviews', scope)).map(row => row.review)
+      .filter(review => review.state === 'open' || review.state === 'acknowledged'));
   }
 
   /** Return the authoritative replay history (entries and supersession triggers) for a decision and condition. */
@@ -470,8 +496,26 @@ export class LibsqlStorage implements StorageProvider {
     });
   }
 
+  async readDecisionForReview(context: OperationContext, reviewId: string): Promise<Decision> {
+    const { db, scope } = await this.scoped(context, 'review');
+    return db.run(async () => {
+      const review = required(await db.get<StoredReview>('reviews', scope, parse(idSchema, reviewId), 1));
+      if (review.review.owner !== context.assignment.subject) throw new MemoryError('NOT_FOUND');
+      return required((await db.list<Decision>('decisions', scope, review.decisionId)).sort((a, b) => b.revision - a.revision)[0]);
+    });
+  }
+
   async updateReview(context: OperationContext, input: Review, expectedState: Review['state']): Promise<Review> {
+    return this.persistReview(context, input, expectedState);
+  }
+
+  async resolveReview(context: OperationContext, input: Review, expectedState: Review['state'], nextDecision: Decision): Promise<Review> {
+    return this.persistReview(context, input, expectedState, parse(decisionSchema, nextDecision));
+  }
+
+  private async persistReview(context: OperationContext, input: Review, expectedState: Review['state'], nextDecision?: Decision): Promise<Review> {
     const review = parse(reviewSchema, input);
+    if ((review.state === 'resolved') !== (nextDecision !== undefined)) invalid();
     sameScope(context.scope, review.scope);
     const { db, scope } = await this.scoped(context, 'review');
     return db.transaction(async () => {
@@ -498,6 +542,17 @@ export class LibsqlStorage implements StorageProvider {
       }
       const updated = { ...review, entries };
       await db.put('reviews', scope, review.id, 1, { ...existing, review: updated }, true);
+      if (nextDecision) {
+        sameScope(context.scope, nextDecision.scope);
+        const revisions = await db.list<Decision>('decisions', scope, updated.decisionId);
+        const decision = required(revisions.sort((a, b) => b.revision - a.revision)[0]);
+        if (nextDecision.revision !== decision.revision + 1) conflict();
+        const expected = { ...decision, revision: nextDecision.revision, recordedAt: nextDecision.recordedAt, status: nextDecision.status };
+        if (canonical(expected) !== canonical(nextDecision) || compareTimestamps(nextDecision.recordedAt, decision.recordedAt) < 0) invalid();
+        await db.put('decisions', scope, nextDecision.id, nextDecision.revision, nextDecision);
+        await this.assignRevisionSequence(db, scope, 'decision', nextDecision);
+        if (nextDecision.condition) await db.put('conditions', scope, nextDecision.id, nextDecision.revision, nextDecision.condition);
+      }
       return updated;
     });
   }

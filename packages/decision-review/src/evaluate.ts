@@ -40,6 +40,8 @@ export interface ConditionEvaluation {
   readonly currentValue?: JsonValue;
   readonly units?: string;
   readonly usedClaims: readonly RecordRef[];
+  /** Current claim revisions matching the condition, before per-source value selection. */
+  readonly premiseClaims: readonly RecordRef[];
   readonly conflicted: boolean;
   readonly conflictingClaims: readonly RecordRef[];
   readonly pendingPremises: readonly PendingPremise[];
@@ -280,6 +282,7 @@ export function evaluateCondition(
       status: 'not_evaluable',
       reason: 'invalid_timestamp',
       usedClaims: [],
+      premiseClaims: [],
       conflicted: false,
       conflictingClaims: [],
       pendingPremises: [],
@@ -287,23 +290,25 @@ export function evaluateCondition(
   }
 
   const normalizedCondition = normalizeCondition(condition);
-  if (normalizedCondition.aggregation !== 'latest') {
-    return {
-      status: 'not_evaluable',
-      reason: 'aggregation_unsupported_in_m1',
-      usedClaims: [],
-      conflicted: false,
-      conflictingClaims: [],
-      pendingPremises: [],
-    };
-  }
-
   // Resolve supersession and redaction tombstones BEFORE period filtering.
   const activeClaims = filterNonSupersededClaims(currentClaims);
   const matchingSubjectAndMetric = activeClaims.filter(
     claim => claim.metric === normalizedCondition.metric && claim.subject === normalizedCondition.subject,
   );
   const periodClaims = matchingSubjectAndMetric.filter(claim => periodsEqual(claim.validPeriod, normalizedCondition.period));
+  const premiseClaims = periodClaims.filter(claim => claim.units === normalizedCondition.units)
+    .sort(compareClaimRecency).map(toRecordRef);
+  if (normalizedCondition.aggregation !== 'latest') {
+    return {
+      status: 'not_evaluable',
+      reason: 'aggregation_unsupported_in_m1',
+      usedClaims: [],
+      premiseClaims,
+      conflicted: false,
+      conflictingClaims: [],
+      pendingPremises: [],
+    };
+  }
 
   const confirmedBySource = sortByPrecedence(
     collapsePerSource(periodClaims.filter(claim => claim.trustStatus === 'confirmed')),
@@ -335,6 +340,7 @@ export function evaluateCondition(
       status: 'not_evaluable',
       reason: hasOtherPeriod ? 'period_mismatch' : 'no_confirmed_value',
       usedClaims: [],
+      premiseClaims,
       conflicted: false,
       conflictingClaims: [],
       pendingPremises,
@@ -350,6 +356,7 @@ export function evaluateCondition(
       currentValue: selected.value,
       units: selected.units,
       usedClaims,
+      premiseClaims,
       conflicted: conflictInfo.conflicted,
       conflictingClaims: conflictInfo.refs,
       pendingPremises,
@@ -366,6 +373,7 @@ export function evaluateCondition(
       currentValue: effectiveValue,
       units: effectiveUnits,
       usedClaims,
+      premiseClaims,
       conflicted: conflictInfo.conflicted,
       conflictingClaims: conflictInfo.refs,
       pendingPremises,
@@ -377,6 +385,7 @@ export function evaluateCondition(
     currentValue: effectiveValue,
     units: effectiveUnits,
     usedClaims,
+    premiseClaims,
     conflicted: conflictInfo.conflicted,
     conflictingClaims: conflictInfo.refs,
     pendingPremises,

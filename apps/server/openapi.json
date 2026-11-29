@@ -1610,7 +1610,8 @@
         "type": "object",
         "properties": {
           "owner": {
-            "$ref": "#/components/schemas/RecallRequest/properties/task"
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
           },
           "evidenceRefs": {
             "type": "array",
@@ -1622,10 +1623,12 @@
             "type": "object",
             "properties": {
               "metric": {
-                "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
               },
               "subject": {
-                "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                "$ref": "#/components/schemas/RecordDecisionRequest/properties/condition/properties/metric"
               },
               "operator": {
                 "type": "string",
@@ -1663,13 +1666,13 @@
                 ]
               },
               "units": {
-                "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                "$ref": "#/components/schemas/RecordDecisionRequest/properties/owner"
               },
               "period": {
                 "$ref": "#/components/schemas/CiteRequest/properties/asOf/properties/validPeriod"
               },
               "aggregation": {
-                "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                "$ref": "#/components/schemas/RecordDecisionRequest/properties/owner"
               }
             },
             "required": [
@@ -1719,10 +1722,15 @@
             "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
           },
           "owner": {
-            "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+            "$ref": "#/components/schemas/RecordDecisionRequest/properties/owner"
           },
           "status": {
-            "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+            "type": "string",
+            "enum": [
+              "approved",
+              "revision_required",
+              "cancelled"
+            ]
           },
           "action": {
             "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
@@ -1783,6 +1791,45 @@
               "$ref": "#/components/schemas/CaptureRequest/properties/previous"
             }
           },
+          "openReviews": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+                    },
+                    "decisionId": {
+                      "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "open",
+                        "acknowledged"
+                      ]
+                    },
+                    "escalationLevel": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "decisionId",
+                    "state",
+                    "escalationLevel"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "$ref": "#/components/schemas/Review"
+                }
+              ]
+            }
+          },
           "openQuestions": {
             "type": "array",
             "items": {
@@ -1808,6 +1855,7 @@
         "required": [
           "decisions",
           "stalePremises",
+          "openReviews",
           "openQuestions",
           "openWork",
           "workLog",
@@ -1828,7 +1876,7 @@
             ]
           },
           "owner": {
-            "$ref": "#/components/schemas/RecallRequest/properties/task"
+            "$ref": "#/components/schemas/RecordDecisionRequest/properties/owner"
           },
           "escalationLevel": {
             "type": "integer",
@@ -1897,7 +1945,7 @@
                     "const": "reassign"
                   },
                   "owner": {
-                    "$ref": "#/components/schemas/RecallRequest/properties/task"
+                    "$ref": "#/components/schemas/RecordDecisionRequest/properties/owner"
                   }
                 },
                 "required": [
@@ -1969,7 +2017,7 @@
             }
           },
           "owner": {
-            "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+            "$ref": "#/components/schemas/RecordDecisionRequest/properties/owner"
           },
           "escalationLevel": {
             "type": "integer",

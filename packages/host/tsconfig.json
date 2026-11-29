@@ -17,6 +17,15 @@
     },
     {
       "path": "../storage-libsql"
+    },
+    {
+      "path": "../retrieval-keyword"
+    },
+    {
+      "path": "../decision-review"
+    },
+    {
+      "path": "../handoff"
     }
   ]
 }
