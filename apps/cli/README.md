@@ -19,3 +19,32 @@ TTL accepts positive integers in seconds or suffix s, m, h or d. The default max
 Treat bearer tokens as secrets. Prefer stdin for narrow and verify to avoid command history and process argument exposure. Errors return exit 1 without the token, key or internal denial reason. The CLI is a local OS-owner administration tool, not an agent-facing command surface.
 
 The smoke test uses disposable local state and checks the exact command exit status, effective grant, revocation and private-key ACL without logging bearer tokens or private keys.
+
+## Run the M1 fixture
+
+From the built workspace root, run this PowerShell command with a new disposable directory each time:
+
+```powershell
+pnpm.cmd nmm fixture run --data-dir (Join-Path $env:TEMP ('nmm-m1-' + [guid]::NewGuid()))
+```
+
+For JSON output use `node apps/cli/nmm.cjs fixture run --data-dir (Join-Path $env:TEMP ('nmm-m1-' + [guid]::NewGuid())) --json`. The fixture uses the local issuer, encrypted storage and MemoryService without a network connection. It refuses nonempty directories and exits nonzero if an assertion fails. Remove the disposable data directory when finished.
+
+Sample trace (recall blocks and generated IDs abbreviated):
+
+```text
+capture and approval
+  Source <id> revision 1: 12 (confirmed)
+  Condition qualified_inquiries >= 10: met
+  Decision: approved; review: none
+correction to 11
+  Source <id> revision 2: 11 (confirmed)
+  Condition qualified_inquiries >= 10: met
+  Decision: approved; review: none
+correction to 9 and two replays
+  Source <id> revision 3: 9 (confirmed)
+  Condition qualified_inquiries >= 10: unmet
+  Decision: approved; review: campaign-owner / open
+  Company B: ID/keyword 1 permitted local cards (same as missing); evidence NOT_FOUND; handoff NOT_FOUND
+Historical revision 1: 12; interpretation: proposed; correction replays: 2
+```
