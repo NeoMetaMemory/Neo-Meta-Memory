@@ -1,0 +1,17 @@
+{
+  "name": "@nmm/recall-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@nmm/retrieval-keyword": "workspace:*",
+    "@nmm/capture": "workspace:*",
+    "js-tiktoken": "1.0.21"
+  }
+}

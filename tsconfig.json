@@ -9,6 +9,12 @@
     },
     {
       "path": "./packages/capture"
+    },
+    {
+      "path": "./packages/retrieval-keyword"
+    },
+    {
+      "path": "./apps/recall"
     }
   ]
 }
