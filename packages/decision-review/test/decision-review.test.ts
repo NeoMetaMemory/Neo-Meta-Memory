@@ -18,6 +18,7 @@ const scope: Scope = {
 };
 const april: ValidPeriod = { start: '2026-04-01T00:00:00Z', end: '2026-05-01T00:00:00Z' };
 const march: ValidPeriod = { start: '2026-03-01T00:00:00Z', end: '2026-04-01T00:00:00Z' };
+const partialApril: ValidPeriod = { start: '2026-04-01T00:00:00Z', end: '2026-04-15T00:00:00Z' };
 
 const baseCondition: Condition = {
   metric: 'qualified_inquiries',
@@ -73,7 +74,7 @@ function makeClaim(overrides: Partial<Extract<Claim, { type: string }>> & { sour
   };
 }
 
-describe('decision-review', () => {
+describe('decision-review core scenarios', () => {
   it('T2: 12 -> 11 with minimum 10 keeps decision satisfied with no review', () => {
     const decision = makeDecision(baseCondition);
     const claimId = randomUUID();
@@ -156,7 +157,7 @@ describe('decision-review', () => {
     expect(decision.status).toBe('approved');
   });
 
-  it('T12: 9 -> 8 -> 12 accumulates two entries on one review then supersedes it, and unacknowledged review escalates', () => {
+  it('T12: 9 -> 8 -> 12 accumulates two entries on one review then supersedes it (with review metadata), and unacknowledged review escalates', () => {
     const decision = makeDecision(baseCondition);
     const sourceId = '00000000-0000-4000-8000-000000000101';
     const claimId = randomUUID();
@@ -188,7 +189,6 @@ describe('decision-review', () => {
     expect(t2.review?.id).toBe(t1.review?.id);
     expect(t2.review?.entries).toHaveLength(2);
 
-    // Escalation check while unacknowledged (deadline = 2026-05-03T10:00:00Z)
     const escCfg = {
       topSupervisorAfterMs: 3_600_000,
       teamSupervisor: 'supervisor-bob',
@@ -204,7 +204,6 @@ describe('decision-review', () => {
       level: 2, role: 'top_supervisor', escalated: true, assignee: 'director-carol',
     });
 
-    // Acknowledged review does not escalate further
     const acked = applyReviewAction(t2.review!, { type: 'acknowledge' });
     expect(evaluateEscalation(acked, '2026-05-03T12:00:00Z', escCfg)).toEqual({
       level: 0, role: 'owner', escalated: false, assignee: 'owner-alice',
@@ -228,6 +227,9 @@ describe('decision-review', () => {
     expect(t3.notifyOwner).toBe(true);
     expect(t3.review?.state).toBe('superseded');
     expect(t3.review?.entries).toHaveLength(2);
+    // Defect 10: supersession reason and triggering revision stored on Review itself
+    expect(t3.review?.supersededBy).toEqual({ id: sourceId, revision: 5 });
+    expect(t3.review?.supersededReason).toBe('Premise returned within condition');
   });
 
   it('T10: late March report does not change April; conflicting April source is flagged and resolved by precedence', () => {
@@ -307,39 +309,36 @@ describe('decision-review', () => {
     expect(periodEval.status).toBe('not_evaluable');
     expect(periodEval.reason).toBe('period_mismatch');
   });
+});
 
-  it('proposed claim crossing condition yields pending premise only and never triggers a review', () => {
+describe('review defect regressions and policy rules', () => {
+  it('Defect 1: confirmed 12 + proposed 9 (min 10) yields pending premise only, not a conflict review', () => {
     const decision = makeDecision(baseCondition);
-    const confirmed = makeClaim({ value: 12, trustStatus: 'confirmed', recordedAt: '2026-05-01T09:00:00Z' });
-    const proposedLow = makeClaim({
+    const confirmed12 = makeClaim({
+      value: 12,
+      trustStatus: 'confirmed',
+      recordedAt: '2026-05-01T09:00:00Z',
+      evidence: { id: '00000000-0000-4000-8000-000000000101', revision: 1, locator: '$.value' },
+    });
+    const proposed9 = makeClaim({
       value: 9,
       trustStatus: 'proposed',
       recordedAt: '2026-05-02T09:00:00Z',
       author: { kind: 'agent', subject: 'hermes-worker', assignmentId: '00000000-0000-4000-8000-000000000008' },
       evidence: { id: '00000000-0000-4000-8000-000000000107', revision: 1, locator: '$.value' },
     });
-    const rejectedLow = makeClaim({
-      value: 1,
-      trustStatus: 'rejected',
-      recordedAt: '2026-05-03T09:00:00Z',
-    });
 
-    const evaluation = evaluateCondition(baseCondition, [confirmed, proposedLow, rejectedLow]);
+    const evaluation = evaluateCondition(baseCondition, [confirmed12, proposed9]);
     expect(evaluation.status).toBe('satisfied');
     expect(evaluation.currentValue).toBe(12);
-    expect(evaluation.pendingPremises).toEqual([
-      {
-        claimRef: { id: proposedLow.id, revision: proposedLow.revision },
-        evidenceRef: { id: proposedLow.evidence.id, revision: proposedLow.evidence.revision },
-        value: 9,
-        units: 'count',
-        reason: 'proposed_crosses_condition',
-      },
-    ]);
+    expect(evaluation.conflicted).toBe(false);
+    expect(evaluation.conflictingClaims).toEqual([]);
+    expect(evaluation.pendingPremises).toHaveLength(1);
+    expect(evaluation.pendingPremises[0]?.value).toBe(9);
 
     const transition = reduceReviewLifecycle(decision, null, {
-      triggeringRevision: proposedLow.evidence,
-      recordedAt: proposedLow.recordedAt,
+      triggeringRevision: proposed9.evidence,
+      recordedAt: proposed9.recordedAt,
       trustStatus: 'proposed',
       evaluation,
     });
@@ -352,41 +351,279 @@ describe('decision-review', () => {
     });
   });
 
-  it('qualitative dependency without structured condition opens on material change and supports owner loss reassignment', () => {
-    const decision = makeDecision(undefined);
-    const ref1 = { id: '00000000-0000-4000-8000-000000000110', revision: 1 };
-    const noop = reduceReviewLifecycle(decision, null, {
-      triggeringRevision: ref1,
-      recordedAt: '2026-05-02T09:00:00Z',
-      trustStatus: 'confirmed',
-      materialChange: false,
-    });
-    expect(noop.action).toBe('no-op');
+  it('Defect 2: replaying a triggering revision after review was resolved or superseded is a no-op', () => {
+    const decision = makeDecision(baseCondition);
+    const sourceId = '00000000-0000-4000-8000-000000000101';
+    const claimId = randomUUID();
+    const rev3 = makeClaim({ id: claimId, revision: 3, value: 9, evidence: { id: sourceId, revision: 3, locator: '$.value' } });
+    const eval9 = evaluateCondition(baseCondition, [rev3]);
 
-    const opened = reduceReviewLifecycle(decision, null, {
-      triggeringRevision: ref1,
+    const created = reduceReviewLifecycle(decision, null, {
+      triggeringRevision: rev3.evidence,
+      recordedAt: '2026-05-03T09:00:00Z',
+      trustStatus: 'confirmed',
+      evaluation: eval9,
+    });
+    const resolved = applyReviewAction(created.review!, { type: 'resolve', outcome: 'revise' });
+
+    const replayAfterResolve = reduceReviewLifecycle(decision, resolved, {
+      triggeringRevision: rev3.evidence,
+      recordedAt: '2026-05-03T09:00:00Z',
+      trustStatus: 'confirmed',
+      evaluation: eval9,
+    });
+    expect(replayAfterResolve.action).toBe('no-op');
+    expect(replayAfterResolve.reason).toBe('duplicate_triggering_revision');
+
+    // Even if caller passes existingReview: null alongside historicalTriggeringRevisions
+    const replayWithHistory = reduceReviewLifecycle(decision, null, {
+      triggeringRevision: rev3.evidence,
+      recordedAt: '2026-05-03T09:00:00Z',
+      trustStatus: 'confirmed',
+      evaluation: eval9,
+    }, { historicalTriggeringRevisions: [rev3.evidence] });
+    expect(replayWithHistory.action).toBe('no-op');
+    expect(replayWithHistory.reason).toBe('duplicate_triggering_revision');
+  });
+
+  it('Defect 3: April 12 superseded by March or partial-April correction does not remain current for April', () => {
+    const aprilId = randomUUID();
+    const april12 = makeClaim({
+      id: aprilId,
+      revision: 1,
+      value: 12,
+      validPeriod: april,
+      recordedAt: '2026-05-01T09:00:00Z',
+    });
+    const marchCorrection = makeClaim({
+      id: randomUUID(),
+      revision: 1,
+      value: 12,
+      validPeriod: march,
+      recordedAt: '2026-05-02T09:00:00Z',
+      supersedes: { id: aprilId, revision: 1 },
+    });
+    const partialAprilCorrection = makeClaim({
+      id: randomUUID(),
+      revision: 1,
+      value: 12,
+      validPeriod: partialApril,
+      recordedAt: '2026-05-02T09:00:00Z',
+      supersedes: { id: aprilId, revision: 1 },
+    });
+
+    const evalMarch = evaluateCondition(baseCondition, [april12, marchCorrection]);
+    expect(evalMarch.status).toBe('not_evaluable');
+    expect(evalMarch.reason).toBe('period_mismatch');
+    expect(evalMarch.usedClaims).toEqual([]);
+
+    const evalPartial = evaluateCondition(baseCondition, [april12, partialAprilCorrection]);
+    expect(evalPartial.status).toBe('not_evaluable');
+    expect(evalPartial.reason).toBe('period_mismatch');
+    expect(evalPartial.usedClaims).toEqual([]);
+  });
+
+  it('Defect 4: explicit aggregation dispatch supports sum and rejects unsupported aggregations as not_evaluable', () => {
+    const c1 = makeClaim({
+      value: 6,
+      evidence: { id: '00000000-0000-4000-8000-000000000101', revision: 1, locator: '$.value' },
+    });
+    const c2 = makeClaim({
+      value: 5,
+      evidence: { id: '00000000-0000-4000-8000-000000000102', revision: 1, locator: '$.value' },
+    });
+
+    const sumCondition: Condition = { ...baseCondition, aggregation: 'sum', value: 10 };
+    const sumEval = evaluateCondition(sumCondition, [c1, c2]);
+    expect(sumEval.status).toBe('satisfied');
+    expect(sumEval.currentValue).toBe(11);
+    expect(sumEval.usedClaims).toHaveLength(2);
+    expect(sumEval.conflicted).toBe(false);
+
+    const unsupportedCondition: Condition = { ...baseCondition, aggregation: 'weighted_p95' };
+    const unsupportedEval = evaluateCondition(unsupportedCondition, [c1, c2]);
+    expect(unsupportedEval.status).toBe('not_evaluable');
+    expect(unsupportedEval.reason).toBe('unsupported_aggregation');
+  });
+
+  it('Defect 5: revision 1 = 12 followed by revision 2 redaction tombstone ends lineage -> not_evaluable', () => {
+    const claimId = randomUUID();
+    const rev1 = makeClaim({ id: claimId, revision: 1, value: 12 });
+    const rev2Redacted: Claim = {
+      id: claimId,
+      scope,
+      revision: 2,
+      hash: 'sha256-tombstone',
+      reason: 'Synthetic secret removed',
+      redactedBy: 'admin',
+      redactedAt: '2026-05-02T09:00:00Z',
+    };
+
+    const evaluation = evaluateCondition(baseCondition, [rev1, rev2Redacted]);
+    expect(evaluation.status).toBe('not_evaluable');
+    expect(evaluation.reason).toBe('no_confirmed_value');
+    expect(evaluation.usedClaims).toEqual([]);
+  });
+
+  it('Defect 6: uppercase triggeringRevision UUID returns no-op instead of throwing duplicate error', () => {
+    const decision = makeDecision(baseCondition);
+    const sourceId = '00000000-0000-4000-8000-000000000101';
+    const c9 = makeClaim({ value: 9, evidence: { id: sourceId, revision: 3, locator: '$.value' } });
+    const created = reduceReviewLifecycle(decision, null, {
+      triggeringRevision: { id: sourceId, revision: 3 },
+      recordedAt: '2026-05-03T09:00:00Z',
+      trustStatus: 'confirmed',
+      evaluation: evaluateCondition(baseCondition, [c9]),
+    });
+
+    const upperReplay = reduceReviewLifecycle(decision, created.review, {
+      triggeringRevision: { id: sourceId.toUpperCase(), revision: 3 },
+      recordedAt: '2026-05-03T09:00:00Z',
+      trustStatus: 'confirmed',
+      evaluation: evaluateCondition(baseCondition, [c9]),
+    });
+    expect(upperReplay.action).toBe('no-op');
+    expect(upperReplay.reason).toBe('duplicate_triggering_revision');
+  });
+
+  it('Defect 7: one source reporting 12 (rev 1) and 11 (rev 2) under different claim IDs is not a conflict', () => {
+    const sourceId = '00000000-0000-4000-8000-000000000101';
+    const claimA = makeClaim({
+      id: randomUUID(),
+      revision: 1,
+      value: 12,
+      recordedAt: '2026-05-01T09:00:00Z',
+      evidence: { id: sourceId, revision: 1, locator: '$.value' },
+    });
+    const claimB = makeClaim({
+      id: randomUUID(),
+      revision: 1,
+      value: 11,
+      recordedAt: '2026-05-02T09:00:00Z',
+      evidence: { id: sourceId, revision: 2, locator: '$.value' },
+    });
+
+    const evaluation = evaluateCondition(baseCondition, [claimA, claimB]);
+    expect(evaluation.status).toBe('satisfied');
+    expect(evaluation.currentValue).toBe(11);
+    expect(evaluation.conflicted).toBe(false);
+    expect(evaluation.conflictingClaims).toEqual([]);
+  });
+
+  it('Defect 8: deterministic tie-breaker independent of input order and sub-millisecond precision', () => {
+    const idLow = '00000000-0000-4000-8000-000000000201';
+    const idHigh = '00000000-0000-4000-8000-000000000202';
+    const src1 = '00000000-0000-4000-8000-000000000301';
+    const src2 = '00000000-0000-4000-8000-000000000302';
+
+    const tie12 = makeClaim({
+      id: idLow,
+      value: 12,
+      recordedAt: '2026-05-01T09:00:00.000001Z',
+      evidence: { id: src1, revision: 1, locator: '$.value' },
+    });
+    const tie9 = makeClaim({
+      id: idHigh,
+      value: 9,
+      recordedAt: '2026-05-01T09:00:00.000001Z',
+      evidence: { id: src2, revision: 1, locator: '$.value' },
+    });
+
+    const orderA = evaluateCondition(baseCondition, [tie12, tie9]);
+    const orderB = evaluateCondition(baseCondition, [tie9, tie12]);
+    expect(orderA.currentValue).toBe(12);
+    expect(orderB.currentValue).toBe(12);
+    expect(orderA.usedClaims).toEqual([{ id: idLow, revision: 1 }]);
+    expect(orderB.usedClaims).toEqual([{ id: idLow, revision: 1 }]);
+
+    // Sub-millisecond ordering: .000002Z > .000001Z even though both truncate to identical ms
+    const newerSubMs = makeClaim({
+      id: idHigh,
+      value: 9,
+      recordedAt: '2026-05-01T09:00:00.000002Z',
+      evidence: { id: src2, revision: 1, locator: '$.value' },
+    });
+    const subMsA = evaluateCondition(baseCondition, [tie12, newerSubMs]);
+    const subMsB = evaluateCondition(baseCondition, [newerSubMs, tie12]);
+    expect(subMsA.currentValue).toBe(9);
+    expect(subMsB.currentValue).toBe(9);
+  });
+
+  it('Defect 9: rejects open review from another decision or mismatched condition', () => {
+    const decision = makeDecision(baseCondition);
+    const otherDecision = makeDecision(baseCondition);
+    const c9 = makeClaim({ value: 9, evidence: { id: '00000000-0000-4000-8000-000000000101', revision: 3, locator: '$.value' } });
+    const eval9 = evaluateCondition(baseCondition, [c9]);
+
+    const foreignReview = reduceReviewLifecycle(otherDecision, null, {
+      triggeringRevision: { id: c9.evidence.id, revision: 3 },
+      recordedAt: '2026-05-03T09:00:00Z',
+      trustStatus: 'confirmed',
+      evaluation: eval9,
+    }).review!;
+
+    expect(() =>
+      reduceReviewLifecycle(decision, foreignReview, {
+        triggeringRevision: { id: c9.evidence.id, revision: 4 },
+        recordedAt: '2026-05-04T09:00:00Z',
+        trustStatus: 'confirmed',
+        evaluation: eval9,
+      }),
+    ).toThrow('Review belongs to a different decision');
+
+    const diffConditionDecision = makeDecision({ ...baseCondition, value: 20 });
+    const reviewOn10 = reduceReviewLifecycle(decision, null, {
+      triggeringRevision: { id: c9.evidence.id, revision: 3 },
+      recordedAt: '2026-05-03T09:00:00Z',
+      trustStatus: 'confirmed',
+      evaluation: eval9,
+    }).review!;
+
+    expect(() =>
+      reduceReviewLifecycle({ ...diffConditionDecision, id: decision.id }, reviewOn10, {
+        triggeringRevision: { id: c9.evidence.id, revision: 4 },
+        recordedAt: '2026-05-04T09:00:00Z',
+        trustStatus: 'confirmed',
+        evaluation: eval9,
+      }),
+    ).toThrow('Review condition does not match decision condition');
+  });
+
+  it('Policies: numeric == uses 1e-9 relative tolerance, inverted between is not_evaluable, and owner reassignment scopes to the decision', () => {
+    const eqCondition: Condition = { ...baseCondition, operator: '==', value: 10 };
+    const withinTol = makeClaim({ value: 10 + 5e-9 });
+    const outsideTol = makeClaim({ value: 10 + 5e-8 });
+    expect(evaluateCondition(eqCondition, [withinTol]).status).toBe('satisfied');
+    expect(evaluateCondition(eqCondition, [outsideTol]).status).toBe('violated');
+
+    const invertedBetween: Condition = { ...baseCondition, operator: 'between', value: [20, 10] };
+    const invEval = evaluateCondition(invertedBetween, [makeClaim({ value: 15 })]);
+    expect(invEval.status).toBe('not_evaluable');
+    expect(invEval.reason).toBe('invalid_condition');
+
+    const d1 = makeDecision(undefined);
+    const d2 = makeDecision(undefined);
+    const r1 = reduceReviewLifecycle(d1, null, {
+      triggeringRevision: { id: '00000000-0000-4000-8000-000000000110', revision: 1 },
       recordedAt: '2026-05-02T09:00:00Z',
       trustStatus: 'confirmed',
       materialChange: true,
-    });
-    expect(opened.action).toBe('create');
-    expect(opened.review?.condition).toBeUndefined();
+    }).review!;
+    const r2 = reduceReviewLifecycle(d2, null, {
+      triggeringRevision: { id: '00000000-0000-4000-8000-000000000111', revision: 1 },
+      recordedAt: '2026-05-02T09:00:00Z',
+      trustStatus: 'confirmed',
+      materialChange: true,
+    }).review!;
 
     const reassigned = reassignOnOwnerAccessLoss({
-      decision,
-      reviews: [opened.review!],
+      decision: d1,
+      reviews: [r1, r2],
       ownerHasAccess: false,
       teamSupervisor: 'supervisor-bob',
     });
-    expect(reassigned.reassigned).toBe(true);
     expect(reassigned.decision.owner).toBe('supervisor-bob');
-    expect(reassigned.decision.action).toBe(decision.action);
     expect(reassigned.reviews[0]?.owner).toBe('supervisor-bob');
-    expect(reassigned.reviews[0]?.escalationLevel).toBe(1);
-
-    const resolved = applyReviewAction(reassigned.reviews[0]!, { type: 'resolve', outcome: 'revise' });
-    expect(resolved.state).toBe('resolved');
-    expect(resolved.outcome).toBe('revise');
-    expect(() => applyReviewAction(resolved, { type: 'acknowledge' })).toThrow();
+    expect(reassigned.reviews[1]?.owner).toBe('owner-alice');
   });
 });

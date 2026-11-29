@@ -92,6 +92,7 @@ export function reassignOnOwnerAccessLoss(input: {
   }
 
   const departedOwner = input.decision.owner;
+  const targetDecisionId = input.decision.id.toLowerCase();
   const decision = decisionSchema.parse({
     ...input.decision,
     owner: supervisor,
@@ -99,7 +100,9 @@ export function reassignOnOwnerAccessLoss(input: {
 
   const reviews = input.reviews.map(review => {
     const active = review.state === 'open' || review.state === 'acknowledged';
-    if (!active || review.owner !== departedOwner) return review;
+    if (!active || review.decisionId.toLowerCase() !== targetDecisionId || review.owner !== departedOwner) {
+      return review;
+    }
     return reviewSchema.parse({
       ...review,
       owner: supervisor,

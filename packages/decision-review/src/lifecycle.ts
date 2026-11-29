@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { MemoryError, reviewSchema } from '@nmm/contracts';
-import type { Decision, RecordRef, Review, ReviewAction, ReviewEntry } from '@nmm/contracts';
+import { idSchema, MemoryError, reviewSchema } from '@nmm/contracts';
+import type { Condition, Decision, RecordRef, Review, ReviewAction, ReviewEntry } from '@nmm/contracts';
 import type { ConditionEvaluation, TrustStatus } from './evaluate.js';
 
 export type ReviewTransitionAction = 'create' | 'append' | 'supersede' | 'no-op';
@@ -18,6 +18,8 @@ export interface ReduceReviewOptions {
   /** Deadline assigned when creating a new review; defaults to recordedAt + 24h. */
   readonly deadlineMs?: number;
   readonly newReviewId?: () => string;
+  /** Triggering revisions already seen on prior resolved/superseded reviews for this decision/condition. */
+  readonly historicalTriggeringRevisions?: readonly RecordRef[];
 }
 
 export interface ReviewTransition {
@@ -34,10 +36,34 @@ function isActiveReview(review: Review | null): review is Review {
   return review !== null && (review.state === 'open' || review.state === 'acknowledged');
 }
 
+function sameRecordRef(left: RecordRef, right: RecordRef): boolean {
+  return left.id.toLowerCase() === right.id.toLowerCase() && left.revision === right.revision;
+}
+
 function hasRevision(review: Review, ref: RecordRef): boolean {
-  return review.entries.some(
-    entry => entry.triggeringRevision.id === ref.id && entry.triggeringRevision.revision === ref.revision,
-  );
+  if (review.entries.some(entry => sameRecordRef(entry.triggeringRevision, ref))) return true;
+  return review.supersededBy !== undefined && sameRecordRef(review.supersededBy, ref);
+}
+
+function conditionsEqual(left: Condition | undefined, right: Condition | undefined): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return left.metric === right.metric
+    && left.subject === right.subject
+    && left.operator === right.operator
+    && JSON.stringify(left.value) === JSON.stringify(right.value)
+    && left.units === right.units
+    && Date.parse(left.period.start) === Date.parse(right.period.start)
+    && Date.parse(left.period.end) === Date.parse(right.period.end)
+    && left.aggregation === right.aggregation;
+}
+
+function assertReviewMatchesDecision(decision: Readonly<Decision>, review: Review): void {
+  if (review.decisionId.toLowerCase() !== decision.id.toLowerCase()) {
+    throw new MemoryError('INVALID', 'Review belongs to a different decision');
+  }
+  if (!conditionsEqual(decision.condition, review.condition)) {
+    throw new MemoryError('INVALID', 'Review condition does not match decision condition');
+  }
 }
 
 function buildTriggerReason(decision: Decision, trigger: ReviewTrigger): string {
@@ -78,13 +104,19 @@ export function reduceReviewLifecycle(
   trigger: ReviewTrigger,
   options: ReduceReviewOptions = {},
 ): ReviewTransition {
+  if (existingReview !== null) {
+    assertReviewMatchesDecision(decision, existingReview);
+  }
   const activeReview = isActiveReview(existingReview) ? existingReview : null;
   const triggeringRevision: RecordRef = {
-    id: trigger.triggeringRevision.id,
+    id: idSchema.parse(trigger.triggeringRevision.id),
     revision: trigger.triggeringRevision.revision,
   };
 
-  if (activeReview && hasRevision(activeReview, triggeringRevision)) {
+  if (
+    (existingReview && hasRevision(existingReview, triggeringRevision))
+    || (options.historicalTriggeringRevisions?.some(ref => sameRecordRef(ref, triggeringRevision)) ?? false)
+  ) {
     return {
       action: 'no-op',
       review: activeReview,
@@ -114,9 +146,12 @@ export function reduceReviewLifecycle(
 
     if (!shouldFlagStructuredReview(evaluation)) {
       if (activeReview) {
+        const supersededReason = 'Premise returned within condition';
         const superseded: Review = reviewSchema.parse({
           ...activeReview,
           state: 'superseded',
+          supersededBy: triggeringRevision,
+          supersededReason,
         });
         return {
           action: 'supersede',

@@ -40,6 +40,13 @@ describe('contracts', () => {
     expect(reviewSchema.safeParse({ ...review, outcome: 'proceed' }).success).toBe(false);
     expect(reviewSchema.safeParse({ ...review, state: 'resolved' }).success).toBe(false);
     expect(reviewSchema.safeParse({ ...review, state: 'resolved', outcome: 'proceed' }).success).toBe(true);
+    expect(reviewSchema.safeParse({ ...review, supersededReason: 'Premise returned within condition' }).success).toBe(false);
+    expect(reviewSchema.safeParse({
+      ...review,
+      state: 'superseded',
+      supersededBy: { id: randomUUID(), revision: 5 },
+      supersededReason: 'Premise returned within condition',
+    }).success).toBe(true);
   });
 
   it('requires exactly one source content representation', () => {
