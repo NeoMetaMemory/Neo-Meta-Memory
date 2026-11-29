@@ -1,4 +1,4 @@
-import { manifestSchema, MemoryError } from '@nmm/contracts';
+import { handoffReviewSummarySchema, manifestSchema, MemoryError } from '@nmm/contracts';
 import type { ActiveClaim, Claim, Decision, HandoffProvider, MemoryViewStorage } from '@nmm/contracts';
 import type { PendingPremiseInput, UntrustedContentWrapper } from './handoff.js';
 import { buildHandoff, toHandoffResult } from './handoff.js';
@@ -22,11 +22,17 @@ export function createHandoffProvider(storage: MemoryViewStorage, scanner: WorkL
         storage.listDecisions(context), storage.readHandoffReviews(context),
         storage.readClaimLineage(context), storage.listWorkLog(context), storage.queryClaims(context),
       ]);
+      const canReview = context.assignment.operations.includes('review') &&
+        context.scope.companyId === context.assignment.companyId && context.scope.teamId === context.assignment.teamId &&
+        context.scope.projectId === context.assignment.projectId;
+      const visibleReviews = canReview ? reviews : [];
       const view = buildHandoff({
         scopeFiltered: true, projectScope: context.scope,
-        allowedScopes: [{ level: 'project', companyId: context.assignment.companyId, teamId: context.assignment.teamId, projectId: context.assignment.projectId }, ...(context.assignment.readScopes ?? [])], decisions, reviews, claims, workLog,
-        pendingPremises: pending(decisions, claims),
-        openQuestions: [...reviews.flatMap(review => review.entries.map(entry => ({
+        allowedScopes: [{ level: 'project', companyId: context.assignment.companyId, teamId: context.assignment.teamId, projectId: context.assignment.projectId }, ...(context.assignment.readScopes ?? [])], decisions, reviews: visibleReviews, claims, workLog,
+        pendingPremises: pending(decisions, claims).filter(premise => canReview || !reviews.some(review =>
+          review.entries.some(entry => entry.triggeringRevision.id === premise.claimRef.id &&
+            entry.triggeringRevision.revision === premise.claimRef.revision))),
+        openQuestions: [...visibleReviews.flatMap(review => review.entries.map(entry => ({
           scope: review.scope, ref: entry.triggeringRevision, text: entry.reason, recordedAt: entry.recordedAt,
         }))), ...current.filter((claim): claim is ActiveClaim & { value: string } => claim.type === 'interpretation'
           && claim.trustStatus !== 'rejected' && typeof claim.value === 'string' && claim.value.trim().endsWith('?')).map(claim => ({
@@ -36,6 +42,8 @@ export function createHandoffProvider(storage: MemoryViewStorage, scanner: WorkL
         })))],
       });
       return { ...toHandoffResult(view),
+        openReviews: canReview ? [...view.openReviews] : reviews.map(({ id, decisionId, state, escalationLevel }) =>
+          handoffReviewSummarySchema.parse({ id, decisionId, state, escalationLevel })),
         openQuestions: view.openQuestions.map(item => wrap(item.text, { ...item.ref!, scope: item.scope,
           sourceKind: 'open_question', ...(item.recordedAt ? { recordedAt: item.recordedAt } : {}) })),
         openWork: view.openWork.map(item => wrap(item.text, { id: item.workLogEntryId ?? item.ref!.id,

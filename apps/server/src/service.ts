@@ -363,6 +363,7 @@ export class MemoryService {
         throw new MemoryError('PROVIDER_UNAVAILABLE', 'Handoff text is not wrapped as untrusted data');
       }
       return { ...result, decisions: result.decisions.map(decision => this.renderDecision(decision)),
+        openReviews: result.openReviews.map(review => 'entries' in review ? this.renderReview(review) : review),
         workLog: result.workLog.map(entry => this.renderWork(entry)) };
     })());
   }

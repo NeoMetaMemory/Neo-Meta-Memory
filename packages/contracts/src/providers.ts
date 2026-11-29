@@ -166,7 +166,14 @@ export interface RecallResult {
   omittedRefs: EvidenceRef[];
   credentials: CredentialRecord[];
 }
+export const handoffReviewSummarySchema = z.object({
+  id: idSchema, decisionId: idSchema, state: z.enum(['open', 'acknowledged']),
+  escalationLevel: z.number().int().nonnegative(),
+}).strict();
+export type HandoffReviewSummary = z.infer<typeof handoffReviewSummarySchema>;
+
 export interface HandoffResult {
+  openReviews: (Review | HandoffReviewSummary)[];
   decisions: Decision[];
   stalePremises: RecordRef[];
   openQuestions: string[];
@@ -286,6 +293,7 @@ export const recallResultSchema = z.object({
 }).strict();
 export const handoffResultSchema = z.object({
   decisions: z.array(decisionSchema), stalePremises: z.array(recordRefSchema),
+  openReviews: z.array(z.union([handoffReviewSummarySchema, reviewSchema.refine(review => review.state === 'open' || review.state === 'acknowledged')])),
   openQuestions: z.array(z.string()), openWork: z.array(z.string()),
   workLog: z.array(workLogEntrySchema), pendingUpdate: z.boolean(),
 }).strict();

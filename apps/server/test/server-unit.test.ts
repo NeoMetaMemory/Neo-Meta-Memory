@@ -273,7 +273,7 @@ describe('F9: operation grants and named projects', () => {
   });
 
   describe('(c) handoff verifies read scope for exactly the named project', () => {
-    const handoffResult = { decisions: [], stalePremises: [], openQuestions: [], openWork: [], workLog: [], pendingUpdate: false };
+    const handoffResult = { decisions: [], openReviews: [], stalePremises: [], openQuestions: [], openWork: [], workLog: [], pendingUpdate: false };
     const setup = () => build({
       host: fakeHost({ handoff: vi.fn(async () => handoffResult) }),
       assignment: { readScopes: [otherScope, companyScope] },

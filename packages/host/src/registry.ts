@@ -669,7 +669,7 @@ export class ProviderRegistry {
     if (scope.level === 'project' && parsedProject.data !== scope.projectId) throw new MemoryError('NOT_FOUND');
     return this.runOperation(scope, 'handoff', async () => {
       const result = await this.runRequired(scope, 'handoff', handoff => handoff.handoff(requestContext, parsedProject.data));
-      requireWithinScope(scope, [...result.decisions, ...result.workLog]);
+      requireWithinScope(scope, [...result.decisions, ...result.workLog, ...result.openReviews.filter(review => 'scope' in review)]);
       return result;
     });
   }

@@ -893,6 +893,7 @@ export function toHandoffResult(view: HandoffView): HandoffResult {
   const workLog = expectArray(view.workLog, 'view.workLog');
   const parsed = handoffResultSchema.safeParse({
     decisions,
+    openReviews: view.openReviews,
     stalePremises: normalizeAndSortRecordRefs(stalePremiseRefs),
     openQuestions,
     openWork,

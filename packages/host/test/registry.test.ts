@@ -415,7 +415,7 @@ describe('operation grants and scope assertions on the M1 dispatchers', () => {
       cite: vi.fn(async () => ({ ...sourceRevision(), scope: returned.scope })) } });
     registry.register(at, manifest('one', 'handoff'), { handoff: {
       recordWork: vi.fn(async () => work(returned.scope)),
-      handoff: vi.fn(async () => ({ decisions: [decision(returned.scope)], stalePremises: [], openQuestions: [], openWork: [],
+      handoff: vi.fn(async () => ({ decisions: [decision(returned.scope)], openReviews: [], stalePremises: [], openQuestions: [], openWork: [],
         workLog: [work(returned.scope)], pendingUpdate: false })) } });
     registry.register(at, manifest('other', 'decisionReview'), { decisionReview: {
       recordDecision: vi.fn(async () => decision(returned.scope)),

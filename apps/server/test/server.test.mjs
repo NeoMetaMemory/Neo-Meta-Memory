@@ -349,6 +349,8 @@ for (const transport of ['MCP', 'HTTP']) {
     const { dir, tokenA, tokenB } = setupDataDir();
     const wrongOperation = runCli(dir, ['assignment', 'issue', '--company', companyA, '--team', teamA,
       '--project', projectA, '--role', 'ingestion', '--ops', 'capture', '--budget', '1000', '--ttl', '1h', '--subject', 'capture-only']);
+    const readOnly = runCli(dir, ['assignment', 'issue', '--company', companyA, '--team', teamA,
+      '--project', projectA, '--role', 'ingestion', '--ops', 'read', '--budget', '1000', '--ttl', '1h', '--subject', 'read-only']);
     const running = await startServer({ dataDir: dir, httpPort: 0, enableHttp: transport === 'HTTP', enableMcp: false });
     let currentToken = tokenA;
     const mcp = createMcpServer(running.runtime.service, () => currentToken);
@@ -421,6 +423,14 @@ for (const transport of ['MCP', 'HTTP']) {
       assert.equal(review.entries.length, 1);
       assertWrappedOnly(review.entries[0].reason, 'Condition');
       assertWrappedOnly(review.owner, 'server-test-a');
+      const fullHandoff = await ok('handoff', {});
+      assert.deepEqual(fullHandoff.openReviews, [review]);
+      const readHandoff = (await call('handoff', {}, readOnly)).data;
+      assert.deepEqual(readHandoff.openReviews, [{ id: review.id, decisionId: review.decisionId, state: 'open', escalationLevel: 0 }]);
+      assert.ok(!JSON.stringify(readHandoff).includes(review.entries[0].triggeringRevision.id) ||
+        review.entries[0].triggeringRevision.id === decisionInput.evidenceRefs[0].id);
+      assert.ok(!readHandoff.stalePremises.some(ref => ref.id === review.entries[0].triggeringRevision.id && ref.revision === review.entries[0].triggeringRevision.revision));
+      assert.ok(!readHandoff.openQuestions.some(text => text.includes('Condition')));
       const updated = await ok('recall', { task: 'qualified inquiries campaign' });
       assertWrappedOnly(updated.text, '"value":9');
       assert.ok(updated.cards.some(card => card.evidenceRefs.some(ref => ref.id === corrected.ref.id && ref.revision === 2)));
