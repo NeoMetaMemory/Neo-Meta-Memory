@@ -41,7 +41,7 @@ function assignmentAuthor(assignment: OperationContext['assignment']): SourceRev
 function refKey(ref: RecordRef): string { return canonical([ref.id, ref.revision]); }
 
 interface Head { revision: number }
-interface CaptureReceipt { fingerprint: string; ref: RecordRef }
+interface CaptureReceipt { fingerprint: string; sourceHash: string; resultHash: string; ref: RecordRef }
 interface StoredReview { decisionId: string; conditionKey: string; review: Review; supersededReason?: 'redacted' }
 interface RedactionLineage { table: string; id: string; revision: number }
 interface PendingErasure { refs: RecordRef[] }
@@ -175,15 +175,35 @@ export class LibsqlStorage implements StorageProvider {
       attachment: source.attachment, previous: source.predecessor });
   }
 
-  async findCaptureReceipt(context: OperationContext, input: CaptureInput): Promise<RecordRef | undefined> {
+  private sourceFingerprint(source: SourceRevision): string {
+    // Generated IDs, timestamps and assignment IDs can differ across honest retries.
+    return this.captureFingerprint({ sourceKind: source.sourceKind, payload: source.payload,
+      attachment: source.attachment, previous: source.predecessor });
+  }
+
+  private captureReceipt(fingerprint: string, source: SourceRevision, claims: readonly ActiveClaim[]): CaptureReceipt {
+    return { fingerprint, sourceHash: this.sourceFingerprint(source),
+      resultHash: sha256(canonical({ source, claims })), ref: { id: source.id, revision: source.revision } };
+  }
+
+  private checkReceipt(receipt: CaptureReceipt, fingerprint: string, source: SourceRevision): void {
+    // Extraction and trust policy can change: the receipt identifies the original stored claims.
+    // Compare only the deterministic sanitized source on replay, together with the original request.
+    if (receipt.fingerprint !== fingerprint || receipt.sourceHash !== this.sourceFingerprint(source)) conflict();
+  }
+
+  async findCaptureReceipt(context: OperationContext, input: CaptureInput, inputSource: SourceRevision): Promise<RecordRef | undefined> {
     const { db, scope } = await this.scoped(context, 'capture');
     const request = parse(captureInputSchema, input);
     if (request.previous && !context.assignment.operations.includes('correct')) throw new MemoryError('NOT_FOUND');
     const key = this.captureKey(context, request.requestKey);
+    const source = parse(sourceRevisionSchema, inputSource);
+    sameScope(context.scope, source.scope);
+    if (source.tombstone || canonical(source.predecessor ?? null) !== canonical(request.previous ?? null)) invalid();
     const fingerprint = this.captureFingerprint(request);
     return db.run(async () => {
       const receipt = await db.get<CaptureReceipt>('capture_idempotency', scope, key, 1);
-      if (receipt && receipt.fingerprint !== fingerprint) conflict();
+      if (receipt) this.checkReceipt(receipt, fingerprint, source);
       return receipt?.ref;
     });
   }
@@ -197,14 +217,14 @@ export class LibsqlStorage implements StorageProvider {
     return db.transaction(async () => {
       const receipt = await db.get<CaptureReceipt>('capture_idempotency', scope, key, 1);
       if (receipt) {
-        if (receipt.fingerprint !== fingerprint) conflict();
+        this.checkReceipt(receipt, fingerprint, source);
         return required(await db.get<SourceRevision>('source_revisions', scope, receipt.ref.id, receipt.ref.revision));
       }
       await db.put('source_heads', scope, source.id, 1, { revision: 1 });
       await db.put('source_revisions', scope, source.id, 1, source);
       for (const claim of claims) await db.put('claims', scope, claim.id, claim.revision, claim);
       await db.put('outbox_events', scope, event.id, 1, event);
-      await db.put('capture_idempotency', scope, key, 1, { fingerprint, ref: { id: source.id, revision: 1 } });
+      await db.put('capture_idempotency', scope, key, 1, this.captureReceipt(fingerprint, source, claims));
       return source;
     });
   }
@@ -248,7 +268,7 @@ export class LibsqlStorage implements StorageProvider {
       if (key !== undefined) {
         const receipt = await db.get<CaptureReceipt>('capture_idempotency', scope, key, 1);
         if (receipt) {
-          if (receipt.fingerprint !== fingerprint) conflict();
+          this.checkReceipt(receipt, fingerprint, source);
           return required(await db.get<SourceRevision>('source_revisions', scope, receipt.ref.id, receipt.ref.revision));
         }
       }
@@ -259,6 +279,7 @@ export class LibsqlStorage implements StorageProvider {
       const prior = key === undefined ? [] : (await db.list<StoredClaim>('claims', scope))
         .filter((claim): claim is ActiveClaim => !isRedacted(claim) &&
           claim.evidence.id === source.id && claim.evidence.revision === expectedRevision);
+      const persistedClaims: ActiveClaim[] = [];
       for (const claim of claims) {
         const previous = prior.find(candidate => candidate.evidence.locator === claim.evidence.locator &&
           candidate.type === claim.type && candidate.metric === claim.metric && candidate.subject === claim.subject &&
@@ -266,12 +287,12 @@ export class LibsqlStorage implements StorageProvider {
         const next = previous ? { ...claim, id: previous.id, revision: previous.revision + 1,
           supersedes: { id: previous.id, revision: previous.revision } } : claim;
         await db.put('claims', scope, next.id, next.revision, next);
+        persistedClaims.push(next);
       }
       await db.put('source_heads', scope, source.id, 1, { revision: source.revision }, true);
       await db.put('outbox_events', scope, event.id, 1, event);
-      if (key !== undefined) await db.put('capture_idempotency', scope, key, 1, {
-        fingerprint, ref: { id: source.id, revision: source.revision },
-      });
+      if (key !== undefined) await db.put('capture_idempotency', scope, key, 1,
+        this.captureReceipt(fingerprint, source, persistedClaims));
       return source;
     });
   }

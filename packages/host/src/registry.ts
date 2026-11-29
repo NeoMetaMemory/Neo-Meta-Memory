@@ -394,8 +394,6 @@ export class ProviderRegistry {
     const request = snapshot(parsed.data);
     if (request.previous && !grant.operations.includes('correct')) throw new MemoryError('NOT_FOUND');
     return this.runOperation(scope, request.previous ? 'correct' : 'capture', async () => {
-      const receipt = await this.runRequired(scope, 'storage', storage => storage.findCaptureReceipt(requestContext, request));
-      if (receipt) return { ref: receipt, status: request.previous ? 'corrected' : 'captured' };
       const sanitized = await this.runRequired(scope, 'secretScanner', async scanner => {
         // Scan metadata as well as source content. The request key is hashed by storage.
         await scanner.scan(requestContext, { sourceKind: request.sourceKind,
@@ -413,6 +411,8 @@ export class ProviderRegistry {
         recordedAt: new Date().toISOString(), author, sourceKind: sanitized.sourceKind,
         payload: sanitized.payload, hash: createHash('sha256').update(JSON.stringify(sanitized.payload)).digest('hex'),
       });
+      const receipt = await this.runRequired(scope, 'storage', storage => storage.findCaptureReceipt(requestContext, request, source));
+      if (receipt) return { ref: receipt, status: request.previous ? 'corrected' : 'captured' };
       const captureEntries = this.entries(scope, 'capture');
       if (captureEntries.length !== 1) {
         if (captureEntries.length > 1) throw new MemoryError('CONFLICT', 'Multiple capture providers; select a provider ID');

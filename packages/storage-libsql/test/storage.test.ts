@@ -145,6 +145,35 @@ describe('encrypted libSQL storage', () => {
     expect(await store.readOutbox(ctx, 'worker')).toEqual([first.event]);
   });
 
+  it('binds receipts to exact persisted source and claim revisions, including supersession', async () => {
+    const first = record(ctx);
+    const correction = record(ctx, 9, first.source);
+    await store.capture(ctx, first.source, first.event, 'first', [first.claim]);
+    await store.correct(ctx, 1, correction.source, correction.event, [correction.claim], 'correction');
+    const claims = await store.queryClaims(ctx, { history: true });
+    const correctedClaim = claims.find(claim => claim.revision === 2)!;
+    expect(correctedClaim).toMatchObject({
+      id: first.claim.id, supersedes: { id: first.claim.id, revision: 1 }, value: 9,
+    });
+    const key = companyKey();
+    const db = await Database.open(join(directory, ctx.assignment.companyId + '.db'), key, false, false);
+    try {
+      for (const [requestKey, source, claim] of [
+        ['first', first.source, first.claim], ['correction', correction.source, correctedClaim],
+      ] as const) {
+        const sourceHash = sha256(canonical({
+          sourceKind: source.sourceKind, payload: source.payload, previous: source.predecessor,
+        }));
+        const receipt = await db.get('capture_idempotency', canonical(ctx.scope),
+          sha256(canonical([ctx.assignment.subject, requestKey])), 1);
+        expect(receipt).toEqual({
+          fingerprint: sourceHash, sourceHash, resultHash: sha256(canonical({ source, claims: [claim] })),
+          ref: { id: source.id, revision: source.revision },
+        });
+      }
+    } finally { await db.close(); key.fill(0); }
+  });
+
   it('allows exactly one concurrent correction across two connections', async () => {
     const first = await capture();
     const a = record(ctx, 11, first.source);

@@ -87,8 +87,8 @@ export interface HandoffResult {
 
 export interface StorageProvider extends Provider {
   capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string, claims: readonly ActiveClaim[], attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision>;
-  /** Look up a receipt in the verified project and caller subject. A reused key with different canonical request content is a conflict. */
-  findCaptureReceipt(context: OperationContext, request: CaptureInput): Promise<RecordRef | undefined>;
+  /** Look up a receipt in the verified project and caller subject. Both the request and sanitized source must match. */
+  findCaptureReceipt(context: OperationContext, request: CaptureInput, source: SourceRevision): Promise<RecordRef | undefined>;
   cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
   correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims: readonly ActiveClaim[], requestKey?: string, attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision>;
   recordWork(context: OperationContext, entry: WorkLogEntry): Promise<WorkLogEntry>;

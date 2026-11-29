@@ -148,6 +148,29 @@ describe('host capture pipeline', () => {
     expect(await host.storage.readOutbox(ctx, 'review')).toHaveLength(2);
   });
 
+  it.each([false, true])('rejects a receipt bound to unrelated source content (correction: %s)', async correcting => {
+    const previous = correcting ? (await host.registry.capture(ctx, input('company-a-april'))).ref : undefined;
+    const report = input('company-a-april');
+    const request = { ...report, ...(previous ? { previous } : {}),
+      payload: { ...(report.payload as Record<string, never>), value: 888 } };
+    const payload = { ...(report.payload as Record<string, never>), value: 3 };
+    const source: SourceRevision = {
+      id: previous?.id ?? randomUUID(), revision: (previous?.revision ?? 0) + 1,
+      ...(previous ? { predecessor: previous } : {}),
+      scope: ctx.scope, recordedAt: new Date().toISOString(), sourceKind: report.sourceKind, payload,
+      author: { kind: 'agent', subject: ctx.assignment.subject, assignmentId: ctx.assignment.id },
+      hash: createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
+    };
+    const event: Event = { id: randomUUID(), scope: ctx.scope, type: previous ? 'source.corrected' : 'source.captured',
+      version: 1, recordRef: { id: source.id, revision: source.revision } };
+    await host.registry.runRequired(ctx.scope, 'storage', provider => previous
+      ? provider.correct(ctx, previous.revision, source, event, [], request.requestKey, undefined, request)
+      : provider.capture(ctx, source, event, request.requestKey, [], undefined, request));
+    await expect(host.registry.capture(ctx, request)).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(await host.storage.getRevision(ctx, event.recordRef)).toMatchObject({ payload: { value: 3 } });
+    expect(await host.storage.readOutbox(ctx, 'review')).toHaveLength(previous ? 2 : 1);
+  });
+
   it('T10 keeps late March and independently reported April observations distinct', async () => {
     for (const name of ['t10-april-14', 't10-late-march-8', 't10-conflicting-april-13']) {
       await host.registry.capture(ctx, input(name));
