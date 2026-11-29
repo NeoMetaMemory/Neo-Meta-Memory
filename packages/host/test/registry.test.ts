@@ -382,6 +382,104 @@ describe('independent review regressions', () => {
 });
 
 
+describe('operation grants and scope assertions on the M1 dispatchers', () => {
+  const as = (operations: OperationContext['assignment']['operations'], at: Scope = scope): OperationContext =>
+    ({ scope: at, assignment: { ...context.assignment, operations,
+      ...(at.level === 'company' ? { readScopes: [at] } : {}) } });
+  const claim = (claimScope: Scope) => ({
+    id: randomUUID(), scope: claimScope, revision: 1, type: 'outcome' as const, metric: 'm', subject: 's', value: 1,
+    units: 'count', validPeriod: { start: '2026-04-01T00:00:00Z', end: '2026-05-01T00:00:00Z' },
+    recordedAt: '2026-04-02T00:00:00Z', author: { kind: 'agent' as const, subject: 'worker', assignmentId: context.assignment.id },
+    trustStatus: 'proposed' as const, conflicted: false, evidence: { id: randomUUID(), revision: 1, locator: '$.value' },
+  });
+  const decision = (at: Scope) => ({ id: randomUUID(), scope: at, revision: 1, recordedAt: '2026-04-02T00:00:00Z',
+    owner: 'operator', status: 'active', action: 'repeat', evidenceRefs: [], alternatives: ['skip'] });
+  const review = (at: Scope) => ({ id: randomUUID(), scope: at, decisionId: randomUUID(), state: 'open' as const,
+    entries: [], owner: 'operator', escalationLevel: 0, deadline: '2027-01-01T00:00:00Z' });
+  const work = (at: Scope) => ({ id: randomUUID(), assignmentId: context.assignment.id, scope: at,
+    projectId: at.level === 'project' ? at.projectId : randomUUID(), recordedAt: '2026-04-02T00:00:00Z',
+    done: [], open: [], nextSessionNotes: [], referencedRecords: [] });
+
+  /** One registry whose providers return records for `returned.scope`, which each test can move out of scope. */
+  function build(at: Scope = scope) {
+    const returned = { scope: at as Scope };
+    const registry = new ProviderRegistry();
+    registry.register(at, manifest('storage', 'storage'), { storage: { ...storage(), cite: vi.fn(async () => ({ ...sourceRevision(), scope: returned.scope })) } });
+    registry.register(at, manifest('keyword', 'retrieval'), { retrieval: { retrieve: vi.fn(async () => [match('keyword')]) } });
+    registry.register(at, manifest('two', 'wiki'), { wiki: {
+      recall: vi.fn(async () => ({ cards: [{ text: 'card', claims: [claim(returned.scope)], evidenceRefs: [], matchReasons: [] }],
+        context: '', tokensUsed: 0, omittedRefs: [], credentials: [] })),
+      cite: vi.fn(async () => ({ ...sourceRevision(), scope: returned.scope })) } });
+    registry.register(at, manifest('one', 'handoff'), { handoff: {
+      recordWork: vi.fn(async () => work(returned.scope)),
+      handoff: vi.fn(async () => ({ decisions: [decision(returned.scope)], stalePremises: [], openQuestions: [], openWork: [],
+        workLog: [work(returned.scope)], pendingUpdate: false })) } });
+    registry.register(at, manifest('other', 'decisionReview'), { decisionReview: {
+      recordDecision: vi.fn(async () => decision(returned.scope)),
+      listReviews: vi.fn(async () => [review(returned.scope)]),
+      updateReview: vi.fn(async () => review(returned.scope)) } });
+    return { registry, returned };
+  }
+  const calls = (registry: ProviderRegistry, ctx: OperationContext) => ({
+    cite: () => registry.cite(ctx, match('source').evidenceRef),
+    recall: () => registry.recall(ctx, query),
+    recordWork: () => registry.recordWork(ctx, scope.projectId, { done: [], open: [], nextSessionNotes: [], referencedRecords: [] }),
+    handoff: () => registry.handoff(ctx, scope.projectId),
+    recordDecision: () => registry.recordDecision(ctx, { owner: 'operator', evidenceRefs: [], alternatives: ['skip'], action: 'repeat' }),
+    listReviews: () => registry.listReviews(ctx, {}),
+    updateReview: () => registry.updateReview(ctx, randomUUID(), { type: 'acknowledge' }),
+  });
+  const all = as(['read', 'record_work', 'decide', 'review']);
+
+  it('passes records inside the verified scope', async () => {
+    const { registry } = build();
+    for (const [name, call] of Object.entries(calls(registry, all))) {
+      await expect(call(), name).resolves.toBeDefined();
+    }
+  });
+
+  it('turns a record outside the verified scope into PROVIDER_UNAVAILABLE on every dispatcher', async () => {
+    const outside: Scope[] = [foreignScope, { ...scope, companyId: randomUUID() }, { level: 'company', companyId: scope.companyId },
+      { level: 'team', companyId: scope.companyId, teamId: scope.teamId }];
+    for (const elsewhere of outside) {
+      const { registry, returned } = build();
+      returned.scope = elsewhere;
+      for (const [name, call] of Object.entries(calls(registry, all))) {
+        await expect(call(), name + ' ' + elsewhere.level).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      }
+    }
+  });
+
+  it('rejects a credential record outside the verified scope in recall', async () => {
+    const { registry } = build();
+    registry.disable(scope, 'two');
+    registry.register(scope, manifest('two', 'wiki'), { wiki: {
+      recall: async () => ({ cards: [], context: '', tokensUsed: 0, omittedRefs: [], credentials: [{
+        handle: randomUUID(), name: 'deploy', scope: foreignScope, allowedUses: [], usageNotes: '', owner: 'operator', storage: { kind: 'local' as const } }] }),
+      cite: async () => sourceRevision() } });
+    await expect(registry.recall(all, query)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+  });
+
+  it('accepts records contained by a wider verified scope', async () => {
+    const company: Scope = { level: 'company', companyId: scope.companyId };
+    const { registry, returned } = build(company);
+    returned.scope = scope;
+    const ctx = as(['read', 'review'], company);
+    await expect(registry.cite(ctx, match('source').evidenceRef)).resolves.toMatchObject({ scope });
+    await expect(registry.recall(ctx, query)).resolves.toBeDefined();
+    await expect(registry.handoff(ctx, scope.projectId)).resolves.toBeDefined();
+    // Reviews are project-scope operations: a company read scope never authorizes them.
+    await expect(registry.listReviews(ctx, {})).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('F9(a): listing reviews needs `review`, not `read`', async () => {
+    const { registry } = build();
+    await expect(registry.listReviews(as(['read']), {})).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    await expect(registry.listReviews(as(['read', 'capture', 'decide']), {})).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(registry.listReviews(as(['review']), {})).resolves.toHaveLength(1);
+  });
+});
+
 describe('ADR 0002 provider integrity', () => {
   it('snapshots retrieval budgets and nested capture arguments before provider calls', async () => {
     const registry = new ProviderRegistry();

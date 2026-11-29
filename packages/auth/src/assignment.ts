@@ -168,6 +168,9 @@ export function narrow(value: string, options: NarrowOptions): string {
   } finally { token.free(); }
 }
 
+/** A verified assignment together with the scope it was verified against. */
+export type VerifiedAssignment = Readonly<{ assignment: Assignment; scope: Scope }>;
+
 export type AuditReason = 'allowed' | 'invalid_request' | 'clock_rollback' | 'clock_unavailable' |
   'invalid_token' | 'issuer_unregistered' | 'issuer_revoked' | 'issuer_key_mismatch' |
   'issuer_company_denied' | 'revoked' | 'expired' | 'scope_or_operation_denied' | 'storage_unavailable';
@@ -187,7 +190,21 @@ export class AssignmentVerifier {
     requireValid(Number.isSafeInteger(this.tolerance) && this.tolerance >= 0);
   }
 
+  /** Verify the token for an operation on exactly the named scope. */
   async verify(value: string, operation: Operation, scope: Scope): Promise<Assignment> {
+    return (await this.check(value, operation, scope, true)).assignment;
+  }
+
+  /**
+   * Verify the token for an operation on the verified token's own project scope, which is returned.
+   * No scope is taken from the caller or read from the token before its signature, issuer, revocation and
+   * expiry checks have passed.
+   */
+  async verifyOwnScope(value: string, operation: Operation): Promise<VerifiedAssignment> {
+    return this.check(value, operation, undefined, false);
+  }
+
+  private async check(value: string, operation: Operation, scope: Scope | undefined, scoped: boolean): Promise<VerifiedAssignment> {
     let reason: AuditReason = 'clock_unavailable';
     let token: Biscuit | undefined;
     try {
@@ -195,7 +212,10 @@ export class AssignmentVerifier {
       reason = 'clock_rollback';
       requireValid(now !== undefined);
       reason = 'invalid_request';
-      const requested = { scope: scopeSchema.parse(scope), operation: operationSchema.parse(operation) };
+      // A scoped request whose scope does not parse is an invalid request, never an own-scope request.
+      requireValid(!scoped || scope !== undefined);
+      const requestedScope = scope === undefined ? undefined : scopeSchema.parse(scope);
+      const requestedOperation = operationSchema.parse(operation);
       reason = 'invalid_token';
       const e = envelope(value);
       reason = 'storage_unavailable';
@@ -221,10 +241,12 @@ export class AssignmentVerifier {
       reason = 'expired';
       requireValid(now < Date.parse(a.expiresAt));
       reason = 'scope_or_operation_denied';
-      requireValid(grants(a).some(g => g.operation === requested.operation && sameScope(g.scope, requested.scope)));
-      const [company, team, project] = scopeTerms(requested.scope);
+      // Without a requested scope, use the project scope of the token that has just been verified.
+      const target: Scope = requestedScope ?? { level: 'project', companyId: a.companyId, teamId: a.teamId, projectId: a.projectId };
+      requireValid(grants(a).some(g => g.operation === requestedOperation && sameScope(g.scope, target)));
+      const [company, team, project] = scopeTerms(target);
       const authBuilder = authorizer`
-        request(${company}, ${team}, ${project}, ${requested.operation});
+        request(${company}, ${team}, ${project}, ${requestedOperation});
         time(${now});
         allow if request($c, $t, $p, $op), grant($c, $t, $p, $op) trusting authority;
       `;
@@ -232,7 +254,7 @@ export class AssignmentVerifier {
       try { auth.authorizeWithLimits(limits); }
       finally { auth.free(); }
       reason = 'allowed';
-      return a;
+      return { assignment: a, scope: target };
     } catch {
       throw new MemoryError('NOT_FOUND');
     } finally {

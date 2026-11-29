@@ -1,0 +1,379 @@
+import {
+  captureRequestSchema, citeRequestSchema, correctRequestSchema, handoffRequestSchema, idSchema, listReviewsRequestSchema,
+  MemoryError, recallRequestSchema, recordDecisionRequestSchema, recordWorkRequestSchema, scopeSchema,
+  updateReviewRequestSchema,
+} from '@nmm/contracts';
+import type {
+  AsOf, Assignment, CaptureInput, CaptureResult, Decision, DecisionInput, EvidenceRef, HandoffResult,
+  OperationContext, RecallResult, RetrievalQuery, Review, ReviewAction, ReviewFilter, Scope, SourceRevision,
+  WorkInput, WorkLogEntry,
+} from '@nmm/contracts';
+import type { CiteOutput, RecallOutput } from './outputs.js';
+import { countTokens, providerBudget } from './tokens.js';
+
+export type ServerOperationName =
+  | 'capture'
+  | 'recall'
+  | 'cite'
+  | 'recordWork'
+  | 'correct'
+  | 'recordDecision'
+  | 'handoff'
+  | 'listReviews'
+  | 'updateReview';
+
+type AuthOperation = Assignment['operations'][number];
+
+/** Assignment operations that authorize each server operation. Any one of them is enough to authenticate a caller. */
+export const OPERATION_GRANTS: Readonly<Record<ServerOperationName, readonly AuthOperation[]>> = Object.freeze({
+  capture: ['capture', 'correct'],
+  recall: ['read'],
+  cite: ['read'],
+  recordWork: ['record_work'],
+  correct: ['correct'],
+  recordDecision: ['decide'],
+  handoff: ['read'],
+  listReviews: ['review'],
+  updateReview: ['review'],
+});
+
+export interface MemoryHost {
+  capture(context: OperationContext, input: CaptureInput): Promise<CaptureResult>;
+  cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
+  recall(context: OperationContext, query: RetrievalQuery): Promise<RecallResult>;
+  recordWork(context: OperationContext, projectId: string, entry: WorkInput): Promise<WorkLogEntry>;
+  handoff(context: OperationContext, projectId: string): Promise<HandoffResult>;
+  recordDecision(context: OperationContext, decision: DecisionInput): Promise<Decision>;
+  listReviews(context: OperationContext, filter?: ReviewFilter): Promise<Review[]>;
+  updateReview(context: OperationContext, reviewId: string, action: ReviewAction): Promise<Review>;
+}
+
+export interface TokenAuthorizer {
+  /** Verify the token for an operation on exactly the named scope. */
+  verify(token: string, operation: AuthOperation, scope: Scope): Promise<Assignment>;
+  /** Verify the token for an operation on the verified token's own project scope, which is returned. */
+  verifyOwnScope(token: string, operation: AuthOperation): Promise<{ readonly assignment: Assignment; readonly scope: Scope }>;
+}
+
+export interface ScopeInitializer {
+  ensureScope(scope: Scope): void;
+  ensureCompany(companyId: string): Promise<void>;
+}
+
+/** Provenance the untrusted formatter needs; a stored source revision satisfies it. */
+export type UntrustedSource = Pick<SourceRevision, 'id' | 'revision' | 'scope' | 'sourceKind' | 'author' | 'recordedAt'>;
+export type UntrustedFormatter = (text: string, source: UntrustedSource) => string;
+/** True if the text is empty or consists solely of blocks produced by the untrusted formatter. */
+export type WrappedContextCheck = (text: string) => boolean;
+
+function rawScopeOf(input: unknown): unknown {
+  if (input && typeof input === 'object' && !Array.isArray(input) && 'scope' in input) {
+    return (input as { scope?: unknown }).scope;
+  }
+  return undefined;
+}
+
+function rawProjectOf(input: unknown): unknown {
+  if (input && typeof input === 'object' && !Array.isArray(input) && 'projectId' in input) {
+    return (input as { projectId?: unknown }).projectId;
+  }
+  return undefined;
+}
+
+function hasPrevious(input: unknown): boolean {
+  return Boolean(input && typeof input === 'object' && !Array.isArray(input) && 'previous' in input && (input as { previous?: unknown }).previous !== undefined);
+}
+
+export class MemoryService {
+  private closed = false;
+  private readonly inFlight = new Set<Promise<unknown>>();
+
+  constructor(
+    private readonly host: MemoryHost,
+    private readonly authorizer: TokenAuthorizer,
+    private readonly initializer: ScopeInitializer,
+    private readonly formatUntrusted: UntrustedFormatter,
+    private readonly isWrapped: WrappedContextCheck,
+  ) {}
+
+  private track<T>(work: Promise<T>): Promise<T> {
+    this.inFlight.add(work);
+    return work.finally(() => {
+      this.inFlight.delete(work);
+    });
+  }
+
+  async drain(): Promise<void> {
+    this.closed = true;
+    await Promise.allSettled([...this.inFlight]);
+  }
+
+  /**
+   * True if the bearer token verifies for the operation on its own project scope. Never throws and returns
+   * nothing about why a token failed. Transports use it to decide how much a caller may learn from a
+   * malformed request.
+   */
+  async authenticates(token: string | undefined, operation: ServerOperationName): Promise<boolean> {
+    if (this.closed || typeof token !== 'string' || !token.trim()) return false;
+    for (const grant of OPERATION_GRANTS[operation]) {
+      try {
+        await this.authorizer.verifyOwnScope(token.trim(), grant);
+        return true;
+      } catch {
+        // Try the next grant; every failure is the same answer.
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Verify the assignment and derive the scope before anything is read or written.
+   * A scope named by the request is always the scope that is verified and used. Without one, the verified
+   * token's own project scope is used. A project named by the request is verified as a read scope for exactly
+   * that project.
+   */
+  private async authorize(
+    token: string | undefined,
+    operation: AuthOperation,
+    rawInput: unknown,
+    namedProject?: unknown,
+  ): Promise<{ assignment: Assignment; scope: Scope }> {
+    if (this.closed) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Server is shutting down');
+    if (typeof token !== 'string' || !token.trim()) {
+      throw new MemoryError('NOT_FOUND');
+    }
+    const bearer = token.trim();
+    const rawScope = rawScopeOf(rawInput);
+    if (rawScope !== undefined) {
+      const parsed = scopeSchema.safeParse(rawScope);
+      if (!parsed.success) {
+        // An unauthenticated caller must still see NOT_FOUND, never a validation error.
+        await this.authorizer.verifyOwnScope(bearer, operation);
+        throw new MemoryError('INVALID', 'Invalid scope');
+      }
+      const assignment = await this.authorizer.verify(bearer, operation, parsed.data);
+      if (namedProject !== undefined) this.requireNamedProject(parsed.data, namedProject);
+      return { assignment, scope: parsed.data };
+    }
+
+    const own = await this.authorizer.verifyOwnScope(bearer, operation);
+    if (namedProject === undefined) return { assignment: own.assignment, scope: own.scope };
+
+    const projectId = this.parseProjectId(namedProject);
+    if (own.scope.level === 'project' && own.scope.projectId === projectId) {
+      return { assignment: own.assignment, scope: own.scope };
+    }
+    const target = (own.assignment.readScopes ?? []).find(scope => scope.level === 'project' && scope.projectId === projectId);
+    if (!target) throw new MemoryError('NOT_FOUND');
+    const assignment = await this.authorizer.verify(bearer, operation, target);
+    return { assignment, scope: target };
+  }
+
+  private parseProjectId(value: unknown): string {
+    const parsed = idSchema.safeParse(value);
+    if (!parsed.success) throw new MemoryError('INVALID', 'Invalid project identifier');
+    return parsed.data;
+  }
+
+  private requireNamedProject(scope: Scope, namedProject: unknown): void {
+    const projectId = this.parseProjectId(namedProject);
+    if (scope.level !== 'project' || scope.projectId !== projectId) throw new MemoryError('NOT_FOUND');
+  }
+
+  /** Source text is only ever returned inside the untrusted wrapper, including redaction reasons. */
+  private renderCite(source: SourceRevision): CiteOutput {
+    const base = {
+      id: source.id,
+      revision: source.revision,
+      scope: source.scope,
+      recordedAt: source.recordedAt,
+      hash: source.hash,
+      ...(source.predecessor !== undefined ? { predecessor: source.predecessor } : {}),
+    };
+    if (source.tombstone) {
+      const { redactedBy, redactedAt, reason } = source.tombstone;
+      return {
+        ...base,
+        contentKind: 'tombstone',
+        text: this.formatUntrusted(`Redacted by ${redactedBy} at ${redactedAt}: ${reason}`, source),
+      };
+    }
+    if (source.payload !== undefined) {
+      const text = typeof source.payload === 'string' ? source.payload : JSON.stringify(source.payload);
+      return { ...base, contentKind: 'payload', text: this.formatUntrusted(text, source) };
+    }
+    if (source.attachment) {
+      const text = `Attachment ${source.attachment.reference} (hash: ${source.attachment.hash})`;
+      return { ...base, contentKind: 'attachment', text: this.formatUntrusted(text, source) };
+    }
+    throw new MemoryError('PROVIDER_UNAVAILABLE', 'Source has no content');
+  }
+
+  /**
+   * The recalled context is what the model reads, so it is returned exactly as counted against the budget.
+   * It must consist solely of untrusted-source blocks; anything else is a provider fault and fails closed.
+   * Card text and claim values are source-derived and never leave through the structured fields.
+   */
+  private renderRecall(result: RecallResult): RecallOutput {
+    if (!this.isWrapped(result.context)) {
+      throw new MemoryError('PROVIDER_UNAVAILABLE', 'Recall context is not wrapped as untrusted data');
+    }
+    return {
+      text: result.context,
+      tokensUsed: result.tokensUsed,
+      cards: result.cards.map(card => ({
+        evidenceRefs: card.evidenceRefs,
+        ...(card.overviewRef !== undefined ? { overviewRef: card.overviewRef } : {}),
+      })),
+      omittedRefs: result.omittedRefs,
+      credentials: result.credentials,
+    };
+  }
+
+  async capture(token: string | undefined, rawInput: unknown): Promise<CaptureResult> {
+    return this.track((async () => {
+      const authOp = hasPrevious(rawInput) ? 'correct' : 'capture';
+      const { assignment, scope } = await this.authorize(token, authOp, rawInput);
+      const parsed = captureRequestSchema.safeParse(rawInput);
+      if (!parsed.success) throw new MemoryError('INVALID', 'Invalid capture request');
+      await this.initializer.ensureCompany(scope.companyId);
+      this.initializer.ensureScope(scope);
+      const input: CaptureInput = {
+        sourceKind: parsed.data.sourceKind,
+        payload: parsed.data.payload,
+        requestKey: parsed.data.requestKey,
+        ...(parsed.data.previous !== undefined ? { previous: parsed.data.previous } : {}),
+      };
+      return this.host.capture({ assignment, scope }, input);
+    })());
+  }
+
+  async correct(token: string | undefined, rawInput: unknown): Promise<CaptureResult> {
+    return this.track((async () => {
+      const { assignment, scope } = await this.authorize(token, 'correct', rawInput);
+      const parsed = correctRequestSchema.safeParse(rawInput);
+      if (!parsed.success) throw new MemoryError('INVALID', 'Invalid correction request');
+      await this.initializer.ensureCompany(scope.companyId);
+      this.initializer.ensureScope(scope);
+      const input: CaptureInput = {
+        sourceKind: parsed.data.sourceKind,
+        payload: parsed.data.payload,
+        requestKey: parsed.data.requestKey,
+        previous: parsed.data.previous,
+      };
+      return this.host.capture({ assignment, scope }, input);
+    })());
+  }
+
+  async cite(token: string | undefined, rawInput: unknown): Promise<CiteOutput> {
+    return this.track((async () => {
+      const { assignment, scope } = await this.authorize(token, 'read', rawInput);
+      const parsed = citeRequestSchema.safeParse(rawInput);
+      if (!parsed.success) throw new MemoryError('INVALID', 'Invalid cite request');
+      await this.initializer.ensureCompany(scope.companyId);
+      this.initializer.ensureScope(scope);
+      const cleanAsOf: AsOf | undefined = parsed.data.asOf
+        ? {
+            ...(parsed.data.asOf.validPeriod !== undefined ? { validPeriod: parsed.data.asOf.validPeriod } : {}),
+            ...(parsed.data.asOf.recordedAt !== undefined ? { recordedAt: parsed.data.asOf.recordedAt } : {}),
+          }
+        : undefined;
+      const source = await this.host.cite({ assignment, scope }, parsed.data.evidenceRef, cleanAsOf);
+      return this.renderCite(source);
+    })());
+  }
+
+  async recall(token: string | undefined, rawInput: unknown): Promise<RecallOutput> {
+    return this.track((async () => {
+      const { assignment, scope } = await this.authorize(token, 'read', rawInput);
+      const parsed = recallRequestSchema.safeParse(rawInput);
+      if (!parsed.success) throw new MemoryError('INVALID', 'Invalid recall request');
+      await this.initializer.ensureCompany(scope.companyId);
+      this.initializer.ensureScope(scope);
+      const budget = Math.min(parsed.data.tokenBudget ?? assignment.tokenBudget, assignment.tokenBudget);
+      // The server counts with a safety margin, so providers get the budget that margin leaves them.
+      const allowance = providerBudget(budget);
+      const result = await this.host.recall({ assignment, scope }, { task: parsed.data.task, tokenBudget: allowance });
+      // A provider counts raw tokens against `allowance`; the server re-counts the context with its margin against `budget`.
+      if (result.tokensUsed > allowance || countTokens(result.context) > budget) {
+        throw new MemoryError('BUDGET_EXCEEDED', 'Recall output exceeded assignment token budget');
+      }
+      return this.renderRecall(result);
+    })());
+  }
+
+  async recordWork(token: string | undefined, rawInput: unknown): Promise<WorkLogEntry> {
+    return this.track((async () => {
+      const { assignment, scope } = await this.authorize(token, 'record_work', rawInput);
+      const parsed = recordWorkRequestSchema.safeParse(rawInput);
+      if (!parsed.success) throw new MemoryError('INVALID', 'Invalid work log request');
+      await this.initializer.ensureCompany(scope.companyId);
+      this.initializer.ensureScope(scope);
+      const projectId = parsed.data.projectId ?? assignment.projectId;
+      const entry: WorkInput = {
+        done: parsed.data.done,
+        open: parsed.data.open,
+        nextSessionNotes: parsed.data.nextSessionNotes,
+        referencedRecords: parsed.data.referencedRecords,
+      };
+      return this.host.recordWork({ assignment, scope }, projectId, entry);
+    })());
+  }
+
+  async handoff(token: string | undefined, rawInput: unknown): Promise<HandoffResult> {
+    return this.track((async () => {
+      const { assignment, scope } = await this.authorize(token, 'read', rawInput, rawProjectOf(rawInput));
+      const parsed = handoffRequestSchema.safeParse(rawInput);
+      if (!parsed.success) throw new MemoryError('INVALID', 'Invalid handoff request');
+      await this.initializer.ensureCompany(scope.companyId);
+      this.initializer.ensureScope(scope);
+      const projectId = parsed.data.projectId ?? (scope.level === 'project' ? scope.projectId : assignment.projectId);
+      return this.host.handoff({ assignment, scope }, projectId);
+    })());
+  }
+
+  async recordDecision(token: string | undefined, rawInput: unknown): Promise<Decision> {
+    return this.track((async () => {
+      const { assignment, scope } = await this.authorize(token, 'decide', rawInput);
+      const parsed = recordDecisionRequestSchema.safeParse(rawInput);
+      if (!parsed.success) throw new MemoryError('INVALID', 'Invalid decision request');
+      await this.initializer.ensureCompany(scope.companyId);
+      this.initializer.ensureScope(scope);
+      const decision: DecisionInput = {
+        owner: parsed.data.owner,
+        evidenceRefs: parsed.data.evidenceRefs,
+        alternatives: parsed.data.alternatives,
+        action: parsed.data.action,
+        ...(parsed.data.condition !== undefined ? { condition: parsed.data.condition } : {}),
+      };
+      return this.host.recordDecision({ assignment, scope }, decision);
+    })());
+  }
+
+  async listReviews(token: string | undefined, rawInput: unknown): Promise<Review[]> {
+    return this.track((async () => {
+      const { assignment, scope } = await this.authorize(token, 'review', rawInput);
+      const parsed = listReviewsRequestSchema.safeParse(rawInput);
+      if (!parsed.success) throw new MemoryError('INVALID', 'Invalid listReviews request');
+      await this.initializer.ensureCompany(scope.companyId);
+      this.initializer.ensureScope(scope);
+      const filter: ReviewFilter = {
+        ...(parsed.data.state !== undefined ? { state: parsed.data.state } : {}),
+        ...(parsed.data.owner !== undefined ? { owner: parsed.data.owner } : {}),
+        ...(parsed.data.escalationLevel !== undefined ? { escalationLevel: parsed.data.escalationLevel } : {}),
+      };
+      return this.host.listReviews({ assignment, scope }, filter);
+    })());
+  }
+
+  async updateReview(token: string | undefined, rawInput: unknown): Promise<Review> {
+    return this.track((async () => {
+      const { assignment, scope } = await this.authorize(token, 'review', rawInput);
+      const parsed = updateReviewRequestSchema.safeParse(rawInput);
+      if (!parsed.success) throw new MemoryError('INVALID', 'Invalid updateReview request');
+      await this.initializer.ensureCompany(scope.companyId);
+      this.initializer.ensureScope(scope);
+      return this.host.updateReview({ assignment, scope }, parsed.data.reviewId, parsed.data.action);
+    })());
+  }
+}

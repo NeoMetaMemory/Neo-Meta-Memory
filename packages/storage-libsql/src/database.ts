@@ -100,6 +100,7 @@ export class Database {
       return db;
     } catch {
       client?.close();
+      await releaseNativeHandles();
       throw unavailable();
     }
   }
@@ -242,11 +243,33 @@ export class Database {
     return createHmac('sha256', this.#key).update(canonical(contents)).digest('hex');
   }
 
-  async close(): Promise<void> {
+  /**
+   * Close the connection. libsql releases the database file only when every prepared statement is
+   * garbage-collected, and its API has no way to finalize them. On Windows this also collects them
+   * if the process already exposes gc. Pass `false` to batch several closes and call
+   * `releaseNativeHandles()` once afterwards.
+   */
+  async close(release = true): Promise<void> {
     await this.queue;
     if (this.closed) return;
     this.closed = true;
     try { this.client.close(); } finally { this.#key.fill(0); }
+    if (release) await releaseNativeHandles();
+  }
+}
+
+/**
+ * Finalize the native statement and connection objects of closed libsql clients so the operating system
+ * releases their files. Finalizers run after a collection, so collect, let them run, and collect again.
+ */
+export async function releaseNativeHandles(): Promise<void> {
+  // Only Windows refuses to delete a file that a leaked handle still holds open.
+  if (process.platform !== 'win32') return;
+  const collect = globalThis.gc;
+  if (typeof collect !== 'function') return;
+  for (let pass = 0; pass < 3; pass++) {
+    collect();
+    await new Promise<void>(resolve => setImmediate(resolve));
   }
 }
 

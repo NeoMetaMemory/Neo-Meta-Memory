@@ -7,3 +7,10 @@ The system capture capability protects against forged caller input and public AP
 ## Claim queries
 
 By default, queryClaims returns claims belonging to each source's current revision (as of recordedAt when supplied). Set history: true to include every non-redacted claim revision matching the filters. Historical citations use this option to retain access to exact evidence.
+
+## Closing on Windows
+
+libSQL retains file handles until native prepared statements are garbage-collected. Closing storage closes its
+clients and, on Windows, collects only when the embedding process already exposes GC (for example, when started
+with `--expose-gc`). Otherwise remaining handles are released at process exit or when the embedder runs garbage
+collection itself. Storage never changes process-wide V8 flags.

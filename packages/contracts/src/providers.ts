@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import {
-  activeClaimSchema, claimSchema, credentialRecordSchema, decisionSchema, evidenceRefSchema, jsonValueSchema,
-  recordRefSchema, reviewSchema, sourceRevisionSchema, workLogEntrySchema,
+  activeClaimSchema, claimSchema, conditionSchema, credentialRecordSchema, decisionSchema, evidenceRefSchema, idSchema, jsonValueSchema,
+  recordRefSchema, reviewOutcomeSchema, reviewSchema, reviewStateSchema, scopeSchema, sourceRevisionSchema, validPeriodSchema, workLogEntrySchema,
 } from './entities.js';
 import type {
   Assignment, ActiveClaim, Claim, Condition, CredentialRecord, Decision, EvidenceRef, Event,
@@ -52,6 +52,96 @@ export type ReviewAction =
   | { type: 'acknowledge' }
   | { type: 'resolve'; outcome: 'proceed' | 'revise' | 'cancel' }
   | { type: 'reassign'; owner: string };
+
+const timestamp = z.string().datetime({ offset: true });
+const nonEmptyText = z.string().min(1);
+
+export const captureResultSchema = z.object({
+  ref: recordRefSchema,
+  status: z.enum(['captured', 'corrected']),
+}).strict();
+
+export const asOfSchema = z.object({
+  validPeriod: validPeriodSchema.optional(),
+  recordedAt: timestamp.optional(),
+}).strict();
+
+export const retrievalQuerySchema = z.object({
+  task: nonEmptyText,
+  tokenBudget: z.number().int().nonnegative(),
+}).strict();
+
+export const workInputSchema = z.object({
+  done: z.array(nonEmptyText),
+  open: z.array(nonEmptyText),
+  nextSessionNotes: z.array(nonEmptyText),
+  referencedRecords: z.array(recordRefSchema),
+}).strict();
+
+export const decisionInputSchema = z.object({
+  owner: nonEmptyText,
+  evidenceRefs: z.array(recordRefSchema),
+  condition: conditionSchema.optional(),
+  alternatives: z.array(nonEmptyText),
+  action: nonEmptyText,
+}).strict();
+
+export const reviewFilterSchema = z.object({
+  state: reviewStateSchema.optional(),
+  owner: nonEmptyText.optional(),
+  escalationLevel: z.number().int().nonnegative().optional(),
+}).strict();
+
+export const reviewActionSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('acknowledge') }).strict(),
+  z.object({ type: z.literal('resolve'), outcome: reviewOutcomeSchema }).strict(),
+  z.object({ type: z.literal('reassign'), owner: nonEmptyText }).strict(),
+]);
+
+export const captureRequestSchema = captureInputSchema.extend({
+  scope: scopeSchema.optional(),
+}).strict();
+
+export const correctRequestSchema = captureInputSchema.extend({
+  previous: recordRefSchema,
+  scope: scopeSchema.optional(),
+}).strict();
+
+export const citeRequestSchema = z.object({
+  evidenceRef: evidenceRefSchema,
+  asOf: asOfSchema.optional(),
+  scope: scopeSchema.optional(),
+}).strict();
+
+export const recallRequestSchema = z.object({
+  task: nonEmptyText,
+  tokenBudget: z.number().int().nonnegative().optional(),
+  scope: scopeSchema.optional(),
+}).strict();
+
+export const recordWorkRequestSchema = workInputSchema.extend({
+  projectId: idSchema.optional(),
+  scope: scopeSchema.optional(),
+}).strict();
+
+export const recordDecisionRequestSchema = decisionInputSchema.extend({
+  scope: scopeSchema.optional(),
+}).strict();
+
+export const handoffRequestSchema = z.object({
+  projectId: idSchema.optional(),
+  scope: scopeSchema.optional(),
+}).strict();
+
+export const listReviewsRequestSchema = reviewFilterSchema.extend({
+  scope: scopeSchema.optional(),
+}).strict();
+
+export const updateReviewRequestSchema = z.object({
+  reviewId: idSchema,
+  action: reviewActionSchema,
+  scope: scopeSchema.optional(),
+}).strict();
 
 export interface RetrievalQuery {
   task: string;
