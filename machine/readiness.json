@@ -1,9 +1,10 @@
 {
-  "updated": "2026-11-29",
+  "updated": "2026-11-30",
   "milestones": {
     "M0": "done",
     "M1": "done",
     "M2": "not_started",
+    "M2b": "not_started",
     "M3": "not_started",
     "M4": "not_started"
   },

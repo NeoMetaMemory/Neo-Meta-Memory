@@ -1,5 +1,5 @@
 # Neo Meta Memory | Product requirements
-Planning baseline v2 · 29 November 2026 · Works with any agent harness; NeoMetaHarness is the first reference harness
+Planning baseline v3 · 30 November 2026 · Works with any agent harness
 
 ## Problem
 Agents start each session with no reliable memory of a company's work. They re-ask, re-derive or invent facts. They cannot tell a measured result from a guess. When a fact behind an earlier decision changes, nobody learns which open action needs another look. Memory built into a single harness locks that knowledge to the harness. Memory that ignores tenancy leaks one client's information to another.
@@ -10,7 +10,8 @@ A fresh worker on any harness can pick up a company assignment, find current evi
 ## Non-goals for the first release
 - Being an agent harness, orchestrator or chat UI.
 - Running business actions on its own. Memory flags; owners decide.
-- Personal user profiles, raw conversation archives and procedural skills (see Architecture, "Memory types in scope").
+- Raw conversation archives and procedural skills (see Architecture, "Memory types in scope").
+- Model calls inside memory. Agents and people write facts; memory stores, scopes and recalls them.
 - Production vector infrastructure, distributed offline writes and automatic model training.
 
 ## People and jobs
@@ -30,6 +31,8 @@ A fresh worker on any harness can pick up a company assignment, find current evi
 - **Decision / condition / review.** A recorded choice, the structured premise it depends on, and the owner check raised when that premise changes.
 - **Learning record.** A typed, derived generalization across outcomes, with lineage.
 - **Credential handle.** A reference an agent can see, standing for a secret value it never sees.
+- **Peer / alias.** A person or agent the company works with, and an external identity (chat ID, email, assignment subject) that resolves to it.
+- **Peer profile.** The facts about a peer that the caller may read, assembled on read with citations and trust status.
 
 ## Release requirements
 | ID | Observable behavior | Acceptance |
@@ -46,11 +49,12 @@ A fresh worker on any harness can pick up a company assignment, find current evi
 | R10 | Run locally with encrypted libSQL as the first storage provider. Retry interrupted work, preserve concurrent revisions, and restore evidence, attachments, credentials and checkpoints together. | T7, T8 |
 | R11 | Redact a revision so its content leaves the store, projections, indexes and exports. Purge a company by destroying its key, which also makes its backups unreadable. | T13 |
 | R12 | Treat all captured content as untrusted data. Agent-written claims start as proposed. Recall delivers content in delimited, provenance-marked blocks. | T11 |
+| R13 | Keep peers (people and agents) with aliases that resolve external identities to one peer; merges need review. Facts about a peer are cited claims that agents propose and reviewers or the person confirm. A profile is built on read within the caller's grants and budget, can be limited to one observer's perspective, and can be queried with cited recall. Forgetting a peer removes its facts from the store, projections, indexes and exports. Memory makes no model calls for this. Disabling the profile provider leaves the rest working. | T16 |
 
 The test procedures are in `03-Engineering-Handoff.md`.
 
 ## Scope after the first working slice
-Complete the requirements above for the pilot. Then assess identity aliases and peer profiles (a Honcho adapter is a candidate), reviewed entity merges, and file/Markdown import and export. Rank them by measured need. Experiment with importance scoring, embeddings and compression against the keyword baseline. The pilot includes a local retriever extension demonstration and a second harness connection.
+Complete the requirements above for the pilot; peer profiles (R13) arrive in M2b, after M2. Then assess reviewed entity merges beyond peers, and file/Markdown import and export. Rank them by measured need. Experiment with importance scoring, embeddings and compression against the keyword baseline. The pilot includes a local retriever extension demonstration and a second harness connection.
 
 ## Product measures
 Track current-answer and citation accuracy on a maintained fixture set, input tokens per task, retrieval latency on target hardware, duplicate or missed reviews, incorrect disclosure across scopes, and secret values found anywhere outside the credential path. Record cold and warm measurements. Initial hard gates:
@@ -75,6 +79,7 @@ Up to 20 companies, 10,000 source revisions and 20 GB of attachments per company
 | Poisoned memory from a wrong or compromised agent. | Provenance, proposed status and untrusted-content rendering (T11). |
 | A secret is captured in content. | Secret scanner at capture, redaction (T13). |
 | The client contract forbids outcome sharing. | Per-company opt-in, default off. |
+| Peer profiles hold personal data and wrong guesses about people. | Facts start proposed and cite sources; the person can reject them; forget-peer redaction; scope rules and T16. |
 
 ## Open questions
 - Which assignment token format: Biscuit, macaroons or signed JWT with an attenuation claim?

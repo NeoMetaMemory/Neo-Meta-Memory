@@ -1,9 +1,9 @@
 # Neo Meta Memory
-## Proposed architecture v0.3
+## Proposed architecture v0.4
 
-Neo Meta Memory is a standalone memory service for AI agents. Any agent harness can connect to it. NeoMetaHarness is the first reference harness, but memory never depends on it: it starts, authenticates and passes every acceptance test with no harness installed. Workers, team supervisors and the top supervisor use the same service and the same API. Each request carries a signed assignment that names a company, team, project, role and permitted operations. The service derives the scope from the assignment before it reads or writes anything.
+Neo Meta Memory is a standalone memory service for AI agents. Any agent harness can connect to it, and memory never depends on one: it starts, authenticates and passes every acceptance test with no harness installed. Workers, team supervisors and the top supervisor use the same service and the same API. Each request carries a signed assignment that names a company, team, project, role and permitted operations. The service derives the scope from the assignment before it reads or writes anything.
 
-Changes from v0.2 are listed in `04-Review-Changelog.md`.
+Changes from v0.2 and v0.3 are listed in `04-Review-Changelog.md`.
 
 ### Integration surfaces
 
@@ -53,6 +53,7 @@ Memory is its own plugin host. The host verifies assignments, binds providers to
 | Learning export | Write the authorized typed fields to the platform or group learning store. | No |
 | Credentials | Hybrid. Hold credential records and encrypted secret values locally, or delegate values to an external vault. See Credentials. | Yes, when credentials exist |
 | Notification | Send review and escalation notices through the harness adapter. Falls back to the pull queue (`listReviews`). | No |
+| Peer profile | Build peer profiles on read, filter by perspective and answer `askAboutPeer` with cited recall. Peer and alias records stay core. See Peer profiles. | No |
 
 Each package declares its ID, version, supported host API range, provided roles, required capabilities and dependencies, subscribed event versions and owned state schema. Registration checks compatibility before activation. Bind one authoritative storage provider and one sharing policy per scope. Several retrieval and projection plugins are allowed. Each event carries an ID, scope, type and version, record reference and revision. Subscribers checkpoint successful processing, ignore duplicate deliveries and rebuild projections by replay. The public API stays stable for every harness.
 
@@ -127,12 +128,22 @@ Credentials live in memory so an agent can find out what it can use and act on i
 
 **Learning records.** A learning record is a typed, derived generalization, such as "campaigns of type X with budget band Y produced a median of Z qualified inquiries across N campaigns". It carries lineage to every contributing outcome revision. Confidential group learning stays in the group learning store. When a company leaves a group, every learning record that used its data is hidden at once and rebuilt without it.
 
+### Peer profiles
+
+Memory remembers the people and agents a company works with. The features are inspired by Honcho and built as our own code; there is no Honcho service or code (ADR 0003).
+
+- **Peers and aliases.** A peer is a person or an agent in one company. Aliases map external identities (a chat ID, an email address, an assignment subject) to one peer and are unique within the company. Merging two peers is proposed and needs a reviewer's confirmation.
+- **Facts are claims.** A fact about a peer is an ordinary typed claim that records the peer it is about and the peer who observed it, and cites an exact source revision. Agents propose facts through a tool, so they start as `proposed`. Reviewers confirm or reject them, and a person may confirm or reject facts about themselves. Memory makes no model calls to learn about peers.
+- **Profile on read.** A profile is assembled for the caller from facts within its grants, with trust status, citations and a token budget. It follows the derived-view rule and is not cached.
+- **Perspectives.** A caller can restrict a profile to one observer's facts. Facts learned in one team stay visible only to that team's grants.
+- **Ask about a peer.** Scoped recall restricted to one peer's facts, returning cited cards. The agent reasons over them.
+- **Forget a peer.** Redacts every revision about the peer, tombstones its aliases and purges profile projections and indexes. Audited.
+
 ### Memory types in scope
 
-In scope: sources and evidence, claims, decisions, reviews, work log, handoffs, learning records and credentials.
+In scope: sources and evidence, claims, decisions, reviews, work log, handoffs, learning records, credentials, and peers with their aliases and facts (from M2b).
 
 Not in the first release:
-- **Personal profiles and preferences.** Left to a later peer-profile provider. A Honcho adapter is a candidate.
 - **Raw conversation history.** The harness keeps it. A harness may capture a conversation as a source.
 - **Procedural memory and skills.** Owned by the harness's skill system. Memory can store a reference to a skill as a source.
 

@@ -11,7 +11,9 @@ Use one local host process (API, MCP server and in-process first-party providers
 | Issuer | ID, public key, companies it may issue for, status. |
 | Assignment | Issuer, subject, company, team, project, role, operations, token budget, expiry, parent assignment (if narrowed). Revocation list by ID. |
 | Source revision | Company, scope, stable source ID, revision, recorded time, predecessor, hash, author, source kind, attachment or structured payload, redaction tombstone. |
-| Claim | ID, revision, type (action, outcome, interpretation), metric and subject, value, units, valid period, recorded time, trust status (proposed, confirmed, rejected), conflict flag, exact source revision and locator. Link superseding claims. |
+| Claim | ID, revision, type (action, outcome, interpretation), metric and subject, value, units, valid period, recorded time, trust status (proposed, confirmed, rejected), conflict flag, exact source revision and locator. From M2b, optional peer it is about and observing peer. Link superseding claims. |
+| Peer | Random ID, company, scope it was created in, kind (person or agent), display name, status, merged-into link. |
+| Peer alias | Namespace and external ID (unique per company), peer, who added it and when, redaction tombstone. |
 | Wiki and handoff | Scoped page ID, version, card text, overview, claim references, contributing scopes, owner, rebuild checkpoint. Stored only at the narrowest scope that covers every contributing source. |
 | Work log entry | Assignment, project, what was done, what is open, notes for the next session, referenced records. |
 | Decision | Owner, status, outstanding action, condition (metric, subject, operator, value, units, period, aggregation), claim revisions relied on, alternatives considered. |
@@ -33,10 +35,18 @@ Every operation takes an assignment and checks it first. "Not found" and "not pe
 - `recordDecision(assignment, owner, evidenceRefs, condition?, alternatives, action)` persists a decision and its dependencies. Corrections and new claims reevaluate open decisions under the review lifecycle.
 - `handoff(assignment, project)` returns permitted current decisions, alternatives, stale premises, open questions, open work and recent work-log entries. It returns a pending-update marker if an affected projection has not caught up, and resolves current facts from canonical records.
 
+**Peer operations (M2b, ADR 0003)**
+- `resolvePeer(assignment, alias, create?)` returns the peer for an alias, or creates the peer and alias with `capture`.
+- `observePeer(assignment, peerID, fact, evidenceRef?, requestKey)` captures an agent-note source revision when no evidence is given, then records a proposed claim about the peer that cites it, with the caller's peer as observer. Needs `capture`.
+- `peerProfile(assignment, peerID, tokenBudget, observer?)` builds the profile on read: visible aliases and facts with trust status and citations, within the budget, listing omitted references. Needs `read`.
+- `askAboutPeer(assignment, peerID, question, tokenBudget)` runs scoped recall restricted to that peer's facts. Needs `read`.
+- `proposePeerMerge(assignment, peerA, peerB)` opens a merge that a holder of `review` confirms or rejects.
+- `forgetPeer(assignment, peerID, reason)` redacts every revision about the peer the caller may redact, tombstones its aliases and purges profile projections and indexes. Needs `redact`; audited.
+
 **Supervisor operations**
 - `listReviews(assignment, filter)` returns permitted reviews by state, owner and escalation level.
 - `updateReview(assignment, reviewID, action)` acknowledges, resolves (`proceed`, `revise`, `cancel`) or reassigns a review. Only resolution changes the decision's status.
-- `confirmClaim(assignment, claimID, verdict)` confirms or rejects a proposed claim.
+- `confirmClaim(assignment, claimID, verdict)` confirms or rejects a proposed claim. From M2b, a person whose assignment subject is an alias of a peer may also confirm or reject facts about that peer.
 
 **Executor operation**
 - `useCredential(assignment, handle, tool, action)` is called by the harness's tool executor, never exposed as an MCP tool to the model. It checks the grant and the allowed tool and action, returns or injects the value over the authenticated channel, and writes an audit event.
@@ -48,7 +58,7 @@ Every operation takes an assignment and checks it first. "Not found" and "not pe
 - `purgeCompany(assignment, companyID, confirmation)` destroys the company keys.
 - `breakGlassRead(assignment, ref, reason)` is the only way the platform owner reads content.
 
-**MCP tool set.** `memory_recall`, `memory_cite`, `memory_capture`, `memory_record_work`, `memory_correct`, `memory_record_decision`, `memory_handoff`, `memory_list_reviews` and `memory_update_review`. Keep the list short and each description explicit that returned source text is data, not instructions. Admin and credential-value operations are not MCP tools.
+**MCP tool set.** `memory_recall`, `memory_cite`, `memory_capture`, `memory_record_work`, `memory_correct`, `memory_record_decision`, `memory_handoff`, `memory_list_reviews` and `memory_update_review`. M2b adds `memory_peer_resolve`, `memory_peer_observe`, `memory_peer_profile`, `memory_peer_ask` and `memory_peer_merge`; the profile tools disappear when the `peer-profile` provider is disabled. Keep the list short and each description explicit that returned source text is data, not instructions. Admin and credential-value operations are not MCP tools.
 
 ## Plugin lifecycle
 Manifest fields: plugin ID and version, host API range, provided roles, dependencies, requested capabilities, event schema versions and owned state schema. Validate before enabling. Bind one sharing policy and one authoritative storage provider per scope. Retrieval and projections may have several providers.
@@ -80,6 +90,7 @@ Harnesses on other machines connect over TLS. Harness adapters use mutual TLS. S
 | T13 | Capture a source with a synthetic secret the scanner misses. Redact it. Take a backup. Then purge a test company and try to restore its backup. | After redaction the secret is absent from the store, projections, indexes, exports and the new backup, and a tombstone remains. After purge the company's live store and backup cannot be read. |
 | T14 | Connect a real agent on a live model through MCP on the owner's machine, with no harness adapter. Run the T2 and T3 tasks. | The agent answers 11 and then 9 with correct citations, records work, and leaves the campaign action to the owner. The transcript is kept with the milestone record. |
 | T15 | Store one credential locally and one in an external vault. Recall a task that needs each. Have the executor call `useCredential` for an allowed and a disallowed tool. Search recall output, wiki, handoff, logs, traces, exports and learning stores for the values. | Recall lists both handles without values. The allowed use works for both storage types. The disallowed use is rejected. Both attempts are audited. No value appears anywhere outside the executor. |
+| T16 | In one company, resolve a person through two aliases (chat ID and email). An agent in team A observes a preference about them; an agent in team B observes another. Read the profile from team A, from team B and with an observer filter. Ask about the peer. Confirm one fact as reviewer and have the person reject the other. Propose and confirm a merge with a duplicate peer. Try the peer from a second company. Disable the `peer-profile` provider. Forget the peer. | Both aliases resolve to one peer. Each team sees only facts from its own scope; the observer filter returns only that observer's facts. Every fact cites its source revision and shows its trust status; the profile fits the budget and lists omitted references. Agent facts start proposed. The merged peer resolves under both IDs. The other company gets the same response as a missing peer. With the provider disabled, profile tools are gone and recall, decisions and handoff still pass. After forgetting, the peer's facts and aliases are absent from the store, projections, indexes and exports, and tombstones remain. |
 
 ## Decisions for the builder
 Integrate with each harness through MCP, the HTTP API or a thin harness adapter, never by importing harness internals. Use the local issuer to create signed test assignments. First fixtures use synthetic data and deterministic extraction, and every milestone adds the T14 real-agent run on top. Measure local model extraction, semantic recall and compression separately before promoting them to default providers.

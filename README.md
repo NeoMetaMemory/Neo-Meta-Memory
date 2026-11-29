@@ -258,12 +258,13 @@ See the [development roadmap](docs/02-Development-Roadmap.md) for gates and [rea
 | Milestone | Remaining work |
 | --- | --- |
 | M2 – Reliable work and handoff | Durable event processing and cross-process recovery, concurrent revision conflicts, read traces, operational escalation and owner handoff, complete time-axis and source-conflict acceptance, untrusted-content acceptance, deterministic page rebuilds, redaction, purge and encrypted backup restore. M1 already has revision checks/history, an outbox, in-process post-commit reconciliation, review transitions and escalation functions, scoped work logs/handoffs, untrusted wrappers and storage redaction/purge primitives. M2 completes their operational integration and reliability gates. |
+| M2b – Peer profiles | People and agents with aliases and reviewed merges, agent-proposed cited facts, profiles built on read, perspectives, ask-about-peer and forget-peer, as first-party code with no model calls ([ADR 0003](docs/adr/0003-peer-profiles.md)). Starts after M2. |
 | M3 – Sharing, learning and credentials | Opt-in typed outcome exports with minimum contributor count, confidential group learning, revocation and rebuild, hybrid encrypted credentials with an external vault adapter, and correction replay. |
 | M4 – Extension and pilot acceptance | Isolated third-party providers with brokered handles, a second local retriever and replay/fallback comparison, second harness connection, offline acceptance and setup/backup/recovery instructions. |
 
 ### Ideas under consideration
 
-The PRD and architecture identify identity aliases and peer profiles (Honcho as a candidate), reviewed entity merges, file/Markdown import and export, and experiments with importance scoring, embeddings and compression against the keyword baseline. Wiki period rollups and configurable recall windows are design directions.
+Peer profiles are now planned as M2b: our own implementation of the ideas we need from Honcho (peers, aliases, cited facts, perspectives, ask-about-peer), with no Honcho service or code. Still under consideration: reviewed entity merges beyond peers, file/Markdown import and export, and experiments with importance scoring, embeddings and compression against the keyword baseline. Wiki period rollups and configurable recall windows are design directions.
 
 ## Security model
 

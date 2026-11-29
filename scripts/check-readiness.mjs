@@ -9,7 +9,7 @@ function assert(condition, message) {
 assert(typeof data.updated === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.updated) && !Number.isNaN(Date.parse(data.updated)), 'Invalid readiness date');
 assert(data.milestones && typeof data.milestones === 'object' && !Array.isArray(data.milestones), 'Missing milestones');
 for (const [id, status] of Object.entries(data.milestones)) {
-  assert(/^M\d+$/.test(id) && statuses.has(status), `Invalid milestone: ${id}`);
+  assert(/^M\d+[a-z]?$/.test(id) && statuses.has(status), `Invalid milestone: ${id}`);
 }
 assert(Array.isArray(data.tickets), 'Missing tickets');
 const ids = new Set();

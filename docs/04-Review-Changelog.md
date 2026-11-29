@@ -1,5 +1,5 @@
-# Review changelog: v0.2 to v0.3
-29 November 2026. Records what the review of build pack v0.2 found and where each fix landed.
+# Review changelog: v0.2 to v0.4
+29 November 2026. Records what the review of build pack v0.2 found and where each fix landed. The v0.3 to v0.4 section (30 November 2026) records later owner decisions.
 
 ## Owner decisions applied
 | Decision | Effect |
@@ -32,6 +32,14 @@
 | 20 | Claim types were described three ways. | One list: action, outcome, interpretation. |
 | 21 | R5 promised alternatives and open questions, but T2 did not check them. | T2 now checks the alternative, open questions and owner. |
 | 22 | Sharing policy and learning export were merged in one row. | They are separate rows in the provider table. |
+
+## v0.3 to v0.4: owner decisions, 30 November 2026
+| Decision | Effect |
+|---|---|
+| Build features, not apps: never plug in another product as-is; rebuild only the features we need as our own code. | Peer profiles are first-party, inspired by Honcho, with no Honcho adapter, service or code. This replaces "Honcho adapter candidate" in the v0.3 architecture, PRD and row 15 above. (ADR 0003.) |
+| Peer profiles come after M2. | New milestone M2b between M2 and M3, because profiles hold personal data and need M2's redaction and durable events. (Roadmap; PRD R13; T16.) |
+| Only agents and people write facts about peers. | Agents propose facts through a tool; reviewers or the person confirm them. Memory makes no model calls; a built-in deriver is out of scope. (Architecture: Peer profiles; PRD non-goals.) |
+| Memory is standalone and assumes no harness. | Removed "NeoMetaHarness is the first reference harness" from the architecture and PRD, and the named NeoMetaHarness adapter from M4. Any harness connects like any other client. |
 
 ## Defaults chosen in v0.3 that need owner confirmation
 - Minimum contributor count *k* = 5 for Outcomes Only cells.
