@@ -1,4 +1,4 @@
-import { compareTimestamps, isValidTimestamp } from '@nmm/contracts';
+import { compareTimestamps, isValidTimestamp, normalizeCondition } from '@nmm/contracts';
 import type { Claim, Condition, JsonValue, RecordRef, ValidPeriod } from '@nmm/contracts';
 
 export type ActiveClaim = Extract<Claim, { type: string }>;
@@ -270,7 +270,7 @@ export function evaluateCondition(
   currentClaims: readonly EvaluatableClaim[],
   options: EvaluateConditionOptions = {},
 ): ConditionEvaluation {
-  if (condition.aggregation !== undefined && condition.aggregation !== 'latest') {
+  if (normalizeCondition(condition).aggregation !== 'latest') {
     return {
       status: 'not_evaluable',
       reason: 'aggregation_unsupported_in_m1',

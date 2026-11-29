@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { addTimestampMilliseconds, compareTimestamps, idSchema, MemoryError, reviewSchema } from '@nmm/contracts';
+import { addTimestampMilliseconds, compareTimestamps, idSchema, MemoryError, normalizeCondition, reviewSchema } from '@nmm/contracts';
 import type { Condition, Decision, RecordRef, Review, ReviewAction, ReviewEntry } from '@nmm/contracts';
 import type { ConditionEvaluation, TrustStatus } from './evaluate.js';
 
@@ -52,7 +52,7 @@ function conditionsEqual(left: Condition | undefined, right: Condition | undefin
     && left.units === right.units
     && compareTimestamps(left.period.start, right.period.start) === 0
     && compareTimestamps(left.period.end, right.period.end) === 0
-    && (left.aggregation ?? 'latest') === (right.aggregation ?? 'latest');
+    && normalizeCondition(left).aggregation === normalizeCondition(right).aggregation;
 }
 
 function assertReviewMatchesDecision(decision: Readonly<Decision>, review: Review): void {

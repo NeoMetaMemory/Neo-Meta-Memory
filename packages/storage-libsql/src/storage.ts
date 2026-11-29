@@ -4,10 +4,10 @@ import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import {
   activeClaimSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
-  reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema,
+  reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema, normalizeCondition,
 } from '@nmm/contracts';
 import type {
-  AsOf, AuditEvent, Claim, Decision, Event, EvidenceRef, OperationContext, RecordRef,
+  AsOf, AuditEvent, Claim, Condition, Decision, Event, EvidenceRef, OperationContext, RecordRef,
   Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, ValidPeriod, WorkLogEntry,
 } from '@nmm/contracts';
 import { Database, canonical, sha256, schemaVersion } from './database.js';
@@ -39,6 +39,9 @@ function assignmentAuthor(assignment: OperationContext['assignment']): SourceRev
   return { kind, subject: assignment.subject, assignmentId: parse(idSchema, assignment.id) };
 }
 function refKey(ref: RecordRef): string { return canonical([ref.id, ref.revision]); }
+function conditionIdentity(condition: Condition | undefined): string {
+  return canonical(condition ? normalizeCondition(condition) : null);
+}
 
 interface Head { revision: number }
 interface CaptureReceipt { fingerprint: string; ref: RecordRef }
@@ -259,7 +262,7 @@ export class LibsqlStorage implements StorageProvider {
     return db.run(() => db.list<Decision>('decisions', scope));
   }
 
-  private conditionKey(review: Review): string { return sha256(canonical(review.condition ?? null)); }
+  private conditionKey(review: Review): string { return sha256(conditionIdentity(review.condition)); }
 
   private async appendEntries(db: Database, scope: string, reviewId: string, decisionId: string, conditionKey: string, entries: readonly ReviewEntry[]): Promise<ReviewEntry[]> {
     for (const entry of entries) {
@@ -289,7 +292,7 @@ export class LibsqlStorage implements StorageProvider {
       if (lineage.some(row => row.table === 'decisions' && row.id === latest.id && row.revision === latest.revision)) {
         throw new MemoryError('NOT_FOUND');
       }
-      if (canonical(latest.condition ?? null) !== canonical(review.condition ?? null)) invalid();
+      if (conditionIdentity(latest.condition) !== conditionIdentity(review.condition)) invalid();
       const conditionKey = this.conditionKey(review);
       const matching = (await db.list<StoredReview>('reviews', scope)).filter(row =>
         row.decisionId === review.decisionId && row.conditionKey === conditionKey);
@@ -325,7 +328,7 @@ export class LibsqlStorage implements StorageProvider {
     return db.transaction(async () => {
       const existing = required(await db.get<StoredReview>('reviews', scope, review.id, 1));
       if (existing.review.state !== expectedState) conflict();
-      if (existing.decisionId !== review.decisionId || canonical(existing.review.condition ?? null) !== canonical(review.condition ?? null)) invalid();
+      if (existing.decisionId !== review.decisionId || conditionIdentity(existing.review.condition) !== conditionIdentity(review.condition)) invalid();
       if (['resolved','superseded'].includes(expectedState)) conflict();
       if (expectedState === 'acknowledged' && review.state === 'open') conflict();
       const entries = await this.appendEntries(db, scope, review.id, existing.decisionId, existing.conditionKey, review.entries);

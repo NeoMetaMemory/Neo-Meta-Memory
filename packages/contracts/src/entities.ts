@@ -137,6 +137,11 @@ export const conditionSchema = z.object({
 });
 export type Condition = z.infer<typeof conditionSchema>;
 
+/** Canonical M1 aggregation identity, preserving explicitly configured aggregation. */
+export function normalizeCondition(condition: Readonly<Condition>): Condition & { aggregation: string } {
+  return { ...condition, aggregation: condition.aggregation ?? 'latest' };
+}
+
 export const decisionSchema = z.object({
   id: idSchema,
   scope: scopeSchema,
