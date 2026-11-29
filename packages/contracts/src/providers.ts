@@ -1,0 +1,125 @@
+import type {
+  Assignment, Claim, Condition, CredentialRecord, Decision, EvidenceRef, Event,
+  RecordRef, Review, Scope, SourceRevision, ValidPeriod, WorkLogEntry,
+} from './entities.js';
+import type { ProviderRole } from './manifest.js';
+
+/** Created by the host after assignment verification and scope derivation. */
+export interface OperationContext {
+  readonly assignment: Assignment;
+  readonly scope: Scope;
+}
+
+export interface Provider {
+  isAvailable?(scope: Scope): boolean | Promise<boolean>;
+}
+
+export type SourceInput = Pick<SourceRevision, 'sourceKind' | 'attachment' | 'payload'>;
+export type AsOf = { validPeriod?: ValidPeriod; recordedAt?: string };
+export type WorkInput = Pick<WorkLogEntry, 'done' | 'open' | 'nextSessionNotes' | 'referencedRecords'>;
+export interface DecisionInput {
+  owner: string;
+  evidenceRefs: RecordRef[];
+  condition?: Condition;
+  alternatives: string[];
+  action: string;
+}
+export type ReviewFilter = Partial<Pick<Review, 'state' | 'owner' | 'escalationLevel'>>;
+export type ReviewAction =
+  | { type: 'acknowledge' }
+  | { type: 'resolve'; outcome: 'proceed' | 'revise' | 'cancel' }
+  | { type: 'reassign'; owner: string };
+
+export interface RetrievalQuery {
+  task: string;
+  tokenBudget: number;
+}
+export interface RetrievalMatch {
+  evidenceRef: EvidenceRef;
+  score: number;
+  reason: string;
+}
+export interface RecallCard {
+  text: string;
+  claims: Claim[];
+  evidenceRefs: EvidenceRef[];
+  matchReasons: string[];
+  overviewRef?: RecordRef;
+}
+export interface RecallResult {
+  cards: RecallCard[];
+  context: string;
+  tokensUsed: number;
+  omittedRefs: EvidenceRef[];
+  credentials: CredentialRecord[];
+}
+export interface HandoffResult {
+  decisions: Decision[];
+  stalePremises: RecordRef[];
+  openQuestions: string[];
+  openWork: string[];
+  workLog: WorkLogEntry[];
+  pendingUpdate: boolean;
+}
+
+export interface StorageProvider extends Provider {
+  capture(context: OperationContext, source: SourceRevision, event: Event, requestKey: string): Promise<SourceRevision>;
+  cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
+  correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event): Promise<SourceRevision>;
+  recordWork(context: OperationContext, entry: WorkLogEntry): Promise<WorkLogEntry>;
+  recordDecision(context: OperationContext, decision: Decision): Promise<Decision>;
+  listReviews(context: OperationContext, filter: ReviewFilter): Promise<Review[]>;
+  updateReview(context: OperationContext, review: Review, expectedState: Review['state']): Promise<Review>;
+}
+export interface CaptureProvider extends Provider {
+  capture(context: OperationContext, source: SourceInput, requestKey: string): Promise<SourceRevision>;
+  correct(context: OperationContext, sourceId: string, expectedRevision: number, replacement: SourceInput): Promise<SourceRevision>;
+}
+export interface SecretScannerProvider extends Provider {
+  scan(context: OperationContext, source: SourceInput): Promise<SourceInput>;
+}
+export interface RetrievalProvider extends Provider {
+  retrieve(context: OperationContext, query: RetrievalQuery): Promise<RetrievalMatch[]>;
+}
+export interface WikiProvider extends Provider {
+  recall(context: OperationContext, matches: RetrievalMatch[], tokenBudget: number): Promise<RecallResult>;
+  cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
+}
+export interface HandoffProvider extends Provider {
+  recordWork(context: OperationContext, projectId: string, entry: WorkInput): Promise<WorkLogEntry>;
+  handoff(context: OperationContext, projectId: string): Promise<HandoffResult>;
+}
+export interface DecisionReviewProvider extends Provider {
+  recordDecision(context: OperationContext, decision: DecisionInput): Promise<Decision>;
+  listReviews(context: OperationContext, filter: ReviewFilter): Promise<Review[]>;
+  updateReview(context: OperationContext, reviewId: string, action: ReviewAction): Promise<Review>;
+}
+export interface CredentialsProvider extends Provider {
+  listRecords(context: OperationContext, task: string): Promise<CredentialRecord[]>;
+}
+export interface NotificationProvider extends Provider {
+  notifyReview(context: OperationContext, review: Review): Promise<void>;
+}
+export interface ProviderMap {
+  storage: StorageProvider;
+  capture: CaptureProvider;
+  secretScanner: SecretScannerProvider;
+  retrieval: RetrievalProvider;
+  wiki: WikiProvider;
+  handoff: HandoffProvider;
+  decisionReview: DecisionReviewProvider;
+  credentials: CredentialsProvider;
+  notification: NotificationProvider;
+}
+export type ProviderBindings = { [Role in ProviderRole]?: ProviderMap[Role] };
+
+/** The implementation can persist these checkpoints later without changing dispatch. */
+export interface SubscriberCheckpoint {
+  hasProcessed(subscriberId: string, eventId: string): Promise<boolean>;
+  markProcessed(subscriberId: string, eventId: string): Promise<void>;
+}
+export interface EventSubscriber {
+  id: string;
+  eventVersions: Record<string, readonly number[]>;
+  handle(event: Event): Promise<void>;
+}

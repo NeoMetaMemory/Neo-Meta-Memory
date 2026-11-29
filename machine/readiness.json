@@ -8,7 +8,7 @@
     "M4": "not_started"
   },
   "tickets": [
-    { "id": "NMM-1", "milestone": "M0", "title": "Workspace scaffold, contracts package, host registry with manifest compatibility check", "status": "in_progress" },
+    { "id": "NMM-1", "milestone": "M0", "title": "Workspace scaffold, contracts package, host registry with manifest compatibility check", "status": "review" },
     { "id": "NMM-2", "milestone": "M0", "title": "Assignment tokens spike (Biscuit): issue, verify, narrow, revoke", "status": "in_progress" },
     { "id": "NMM-3", "milestone": "M0", "title": "Encrypted per-company libSQL spike: transactions, outbox, revision check", "status": "in_progress" },
     { "id": "NMM-4", "milestone": "M0", "title": "auth package and local issuer command from the NMM-2 spike", "status": "not_started" },
