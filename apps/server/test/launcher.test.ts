@@ -18,7 +18,7 @@ function harness() {
 describe('F8: nmm-server wrapper', () => {
   it('starts the server asynchronously with the caller arguments and inherited stdio', () => {
     const { spawn } = harness();
-    expect(spawn).toHaveBeenCalledWith('node', ['--experimental-wasm-modules', 'cli.js', 'mcp', '--data-dir', 'd'],
+    expect(spawn).toHaveBeenCalledWith('node', ['--expose-gc', '--experimental-wasm-modules', 'cli.js', 'mcp', '--data-dir', 'd'],
       expect.objectContaining({ stdio: 'inherit' }));
   });
 

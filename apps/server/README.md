@@ -209,4 +209,7 @@ refuses a result containing a decision or work-log entry outside that scope, but
 
 `close()` drains in-flight calls, then closes the HTTP listener and every database, including the audit store. On
 Windows libsql keeps a database file locked until its prepared statements are garbage-collected and offers no way
-to finalize them, so storage closing also forces a collection; afterwards the data directory can be deleted.
+to finalize them. The package launcher starts its dedicated child with `--expose-gc`, allowing storage to collect
+closed handles so the data directory can be deleted immediately. Windows embedders without an exposed GC
+may retain handles until process exit or until they run garbage collection themselves. The server never changes
+process-wide V8 flags.

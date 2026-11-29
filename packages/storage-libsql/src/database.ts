@@ -5,8 +5,6 @@ import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { setFlagsFromString } from 'node:v8';
-import { runInNewContext } from 'node:vm';
 import { MemoryError } from '@nmm/contracts';
 
 export const tables = ['source_heads', 'source_revisions', 'claims', 'decisions', 'conditions',
@@ -247,8 +245,8 @@ export class Database {
 
   /**
    * Close the connection. libsql releases the database file only when every prepared statement is
-   * garbage-collected, and its API has no way to finalize them, so by default this also collects them;
-   * otherwise Windows keeps the file locked after close. Pass `false` to batch several closes and call
+   * garbage-collected, and its API has no way to finalize them. On Windows this also collects them
+   * if the process already exposes gc. Pass `false` to batch several closes and call
    * `releaseNativeHandles()` once afterwards.
    */
   async close(release = true): Promise<void> {
@@ -260,21 +258,6 @@ export class Database {
   }
 }
 
-let collectGarbage: (() => void) | null | undefined;
-
-function garbageCollector(): (() => void) | null {
-  if (collectGarbage === undefined) {
-    try {
-      setFlagsFromString('--expose-gc');
-      const collect: unknown = runInNewContext('gc');
-      collectGarbage = typeof collect === 'function' ? collect as () => void : null;
-    } catch {
-      collectGarbage = null;
-    }
-  }
-  return collectGarbage;
-}
-
 /**
  * Finalize the native statement and connection objects of closed libsql clients so the operating system
  * releases their files. Finalizers run after a collection, so collect, let them run, and collect again.
@@ -282,8 +265,8 @@ function garbageCollector(): (() => void) | null {
 export async function releaseNativeHandles(): Promise<void> {
   // Only Windows refuses to delete a file that a leaked handle still holds open.
   if (process.platform !== 'win32') return;
-  const collect = garbageCollector();
-  if (!collect) return;
+  const collect = globalThis.gc;
+  if (typeof collect !== 'function') return;
   for (let pass = 0; pass < 3; pass++) {
     collect();
     await new Promise<void>(resolve => setImmediate(resolve));

@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { startServer } from '../dist/index.js';
@@ -146,5 +147,40 @@ test('F4: with a verifying token a malformed body is a 400, without one it is th
   } finally {
     await running.close();
     cleanupDir(dir);
+  }
+});
+
+test('closing an embedded server leaves new VM contexts without exposed GC', () => {
+  const { dir, tokenA } = setupDataDir();
+  const probe = fileURLToPath(new URL('./close-probe.mjs', import.meta.url));
+  try {
+    const result = spawnSync(process.execPath, ['--experimental-wasm-modules', probe, dir, 'embed'], {
+      env: { ...process.env, NODE_OPTIONS: '', NMM_ASSIGNMENT: tokenA },
+      encoding: 'utf8', windowsHide: true, timeout: 30000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('launcher-owned child releases database handles before it exits', () => {
+  const { dir, tokenA } = setupDataDir();
+  const probe = fileURLToPath(new URL('./close-probe.mjs', import.meta.url));
+  const launcher = fileURLToPath(new URL('../launcher.cjs', import.meta.url));
+  const script = "require(process.argv[1]).launch({ spawn: require('node:child_process').spawn, process, "
+    + "signals: require('node:os').constants.signals, execPath: process.execPath, "
+    + "entry: process.argv[2], argv: process.argv.slice(3) });";
+  try {
+    const result = spawnSync(process.execPath, ['-e', script, launcher, probe, dir, 'delete'], {
+      env: { ...process.env, NODE_OPTIONS: '', NMM_ASSIGNMENT: tokenA },
+      encoding: 'utf8', windowsHide: true, timeout: 30000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(dir), false);
+  } finally {
+    if (existsSync(dir)) cleanupDir(dir);
   }
 });
