@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vites
 import { redactedClaimSchema } from '@nmm/contracts';
 import type { ActiveClaim, Assignment, Decision, Event, OperationContext, Review, SourceRevision, StorageProvider, WorkLogEntry } from '@nmm/contracts';
 import { LibsqlStorage } from '../src/index.js';
-import { Database, canonical, schemaVersion, sha256 } from '../src/database.js';
+import { Database, canonical, schemaVersion, sha256, tables } from '../src/database.js';
 import { KeyStore } from '../src/keys.js';
 
 const now = '2026-11-29T08:00:00Z';
@@ -18,7 +18,7 @@ const period = { start: '2026-11-01T00:00:00Z', end: '2026-12-01T00:00:00Z' };
 function context(companyId = randomUUID()): OperationContext {
   const assignment: Assignment = {
     id: randomUUID(), issuerId: randomUUID(), subject: 'test actor', companyId,
-    teamId: randomUUID(), projectId: randomUUID(), role: 'test',
+    teamId: randomUUID(), projectId: randomUUID(), role: 'person',
     operations: ['read', 'capture', 'correct', 'record_work', 'decide', 'review', 'redact', 'admin'],
     tokenBudget: 1000, expiresAt: '2030-01-01T00:00:00Z',
   };
@@ -440,18 +440,15 @@ describe('encrypted libSQL storage', () => {
     expect(await store.hasProcessed(ctx, 'different', first.event.id)).toBe(false);
   });
 
-  it('R08 validates claim authorship and agent trust against the company source-kind policy', async () => {
-    const first = record(ctx);
+  it('R08 validates claim authorship and restricts agent claims to proposed trust', async () => {
+    const caller = { ...ctx, assignment: { ...ctx.assignment, role: 'worker' } };
+    const first = record(caller);
     const author = { ...first.source.author, kind: 'agent' as const };
     const source = { ...first.source, author };
-    await expect(store.capture(ctx, source, first.event, 'forged-author', [{ ...first.claim, author: { ...author, subject: 'unrelated', assignmentId: randomUUID() } }])).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(store.capture(caller, source, first.event, 'forged-author', [{ ...first.claim, author: { ...author, subject: 'unrelated', assignmentId: randomUUID() } }])).rejects.toMatchObject({ code: 'INVALID' });
     const claim = { ...first.claim, author };
-    await expect(store.capture(ctx, source, first.event, 'confirmed-agent', [claim])).rejects.toMatchObject({ code: 'INVALID' });
-    await expect(store.capture(ctx, source, first.event, 'proposed-agent', [{ ...claim, trustStatus: 'proposed' }])).resolves.toEqual(source);
-    const trusted = new LibsqlStorage(directory, { systemOfRecordKinds: id => id === ctx.assignment.companyId ? ['report'] : [] });
-    connections.push(trusted);
-    const second = record(ctx);
-    await expect(trusted.capture(ctx, { ...second.source, author }, second.event, 'trusted-agent', [{ ...second.claim, author }])).resolves.toBeDefined();
+    await expect(store.capture(caller, source, first.event, 'confirmed-agent', [claim])).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(store.capture(caller, source, first.event, 'proposed-agent', [{ ...claim, trustStatus: 'proposed' }])).resolves.toEqual(source);
   });
 
   it('R09 rejects a triggering revision already used in a resolved review at the database boundary', async () => {
@@ -546,5 +543,144 @@ describe('encrypted libSQL storage', () => {
     await expect(store.correct(ctx, 1, next.source, next.event, [])).resolves.toEqual(next.source);
     expect(await store.queryClaims(ctx)).toEqual([]);
   });
+
+  it('F01 redacts transitive decision, review and cyclic work-log dependencies in live records and backups', async () => {
+    const first = await capture();
+    const marker = 'synthetic-campaign-marker';
+    const { decision, review } = await decisionAndReview(first, marker);
+    const a = randomUUID(), b = randomUUID(), c = randomUUID();
+    const work = (id: string, referencedRecords: WorkLogEntry['referencedRecords']): WorkLogEntry => ({
+      id, scope: ctx.scope, assignmentId: ctx.assignment.id, projectId: ctx.assignment.projectId,
+      recordedAt: now, done: [marker], open: [marker], nextSessionNotes: [marker], referencedRecords,
+    });
+    await store.recordWork(ctx, work(b, [{ id: a, revision: 1 }]));
+    await store.recordWork(ctx, work(a, [{ id: decision.id, revision: decision.revision }, { id: b, revision: 1 }]));
+    await store.recordWork(ctx, work(c, [{ id: review.id, revision: 1 }]));
+    await store.redact(ctx, first.event.recordRef, 'privacy');
+    expect(JSON.stringify(await store.listWorkLog(ctx))).not.toContain(marker);
+    const backup = join(directory, 'transitive.db');
+    await store.backup(admin(ctx), backup);
+    const key = companyKey();
+    const db = await Database.open(backup, key, false, false);
+    try {
+      for (const table of tables) {
+        expect(JSON.stringify(await db.sql('SELECT * FROM ' + table)), table).not.toContain(marker);
+      }
+      const lineage = await db.list<{ table: string; id: string }>('redaction_lineage', canonical(ctx.scope));
+      expect(lineage.filter(row => row.table === 'work_log').map(row => row.id).sort()).toEqual([a,b,c].sort());
+      expect(lineage).toEqual(expect.arrayContaining([
+        expect.objectContaining({ table: 'source_revisions', id: first.source.id, tombstoneRef: first.event.recordRef }),
+        expect.objectContaining({ table: 'claims', id: first.claim.id, tombstoneRef: first.event.recordRef }),
+      ]));
+    } finally { key.fill(0); await db.close(); }
+  });
+
+  it('F02 reports every affected revision pending until the WAL reader releases its snapshot', async () => {
+    const first = await capture();
+    const { decision, review } = await decisionAndReview(first);
+    const workId = randomUUID();
+    await store.recordWork(ctx, { id: workId, scope: ctx.scope, assignmentId: ctx.assignment.id,
+      projectId: ctx.assignment.projectId, recordedAt: now, done: ['work'], open: [], nextSessionNotes: [],
+      referencedRecords: [{ id: decision.id, revision: 1 }] });
+    const refs = [first.event.recordRef, { id: first.claim.id, revision: 1 }, { id: decision.id, revision: 1 },
+      { id: review.id, revision: 1 }, { id: workId, revision: 1 }];
+    const reader = rawClient();
+    try {
+      await reader.execute('BEGIN');
+      await reader.execute('SELECT body FROM source_revisions');
+      await store.redact(ctx, first.event.recordRef, 'privacy');
+      for (const ref of refs) expect(await store.redactionStatus(ctx, ref)).toBe('pending physical erasure');
+      await reader.execute('COMMIT');
+      for (const ref of refs) expect(await store.redactionStatus(ctx, ref)).toBe('completed');
+    } finally { reader.close(); }
+  });
+
+  it('F03 supersedes acknowledged reviews, preserves condition identity and rejects new or reopened reviews', async () => {
+    const first = await capture();
+    const { review } = await decisionAndReview(first);
+    const { review: openReview } = await decisionAndReview(first, 'another condition');
+    await store.updateReview(ctx, { ...review, state: 'acknowledged' }, 'open');
+    const client = rawClient();
+    try {
+      const before = (await client.execute("SELECT id,json_extract(body,'$.conditionKey') AS key FROM reviews ORDER BY id")).rows;
+      await store.redact(ctx, first.event.recordRef, 'privacy');
+      expect(await store.listReviews(ctx, { state: 'open' })).toEqual([]);
+      expect(await store.listReviews(ctx, { state: 'acknowledged' })).toEqual([]);
+      const reviews = await store.listReviews(ctx);
+      expect(reviews.map(item => item.state)).toEqual(['superseded', 'superseded']);
+      const after = reviews.find(item => item.id === review.id)!;
+      const rows = (await client.execute("SELECT id,json_extract(body,'$.conditionKey') AS key,superseded_reason FROM reviews ORDER BY id")).rows;
+      expect(rows).toEqual(before.map(row => ({ ...row, superseded_reason: 'redacted' })));
+      expect(reviews.find(item => item.id === openReview.id)?.state).toBe('superseded');
+      await expect(store.createReview(ctx, { ...review, id: randomUUID(), condition: undefined, entries: [] })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      await expect(store.updateReview(ctx, { ...after!, state: 'open' }, 'superseded')).rejects.toBeDefined();
+      expect(await store.listReviews(ctx, { state: 'open' })).toEqual([]);
+    } finally { client.close(); }
+  });
+
+  it('F04 refuses unsupported database and manifest versions without rewriting the snapshot', async () => {
+    await capture();
+    const backup = join(directory, 'unknown-version.db');
+    const manifest = await store.backup(admin(ctx), backup);
+    const key = companyKey();
+    try {
+      const client = rawClient(backup);
+      try { await client.execute('PRAGMA user_version = 2'); }
+      finally { client.close(); }
+      const original = readFileSync(backup);
+      for (const initialize of [true, false]) {
+        const result = await Database.open(backup, key, false, initialize).then(async db => {
+          await db.close();
+          return 'opened';
+        }, error => error.code as string);
+        expect(result).toBe('PROVIDER_UNAVAILABLE');
+      }
+      const target = join(directory, 'unknown-restored.db');
+      await expect(store.restore(admin(ctx), backup, manifest, target)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      await expect(store.restore(admin(ctx), backup, { ...manifest, schemaVersion: 3 as typeof manifest.schemaVersion }, target)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      expect(readFileSync(backup)).toEqual(original);
+      expect(existsSync(target)).toBe(false);
+      expect(manifest.schemaVersion).toBe(1);
+    } finally { key.fill(0); }
+  });
+
+  it('F05 rejects a person author asserted by an unrecognized assignment role', async () => {
+    const caller = { ...ctx, assignment: { ...ctx.assignment, role: 'unknown-role' } };
+    const first = record(caller);
+    await expect(store.capture(caller, first.source, first.event, 'misclassified-author', [first.claim])).rejects.toMatchObject({ code: 'INVALID' });
+    expect(await store.listSources(ctx)).toEqual([]);
+  });
+
+  it('F05 rejects confirmed claims from agents even for a system-of-record source', async () => {
+    const caller = { ...ctx, assignment: { ...ctx.assignment, role: 'worker' } };
+    const first = record(caller);
+    const author = { ...first.source.author, kind: 'agent' as const };
+    const trusted = new LibsqlStorage(directory, { systemOfRecordKinds: () => ['report'] });
+    connections.push(trusted);
+    await expect(trusted.capture(caller, { ...first.source, author }, first.event, 'agent-confirmed',
+      [{ ...first.claim, author }])).rejects.toMatchObject({ code: 'INVALID' });
+    expect(await store.listSources(ctx)).toEqual([]);
+  });
+
+  it('F06 times out a hanging restore verifier, waits for its exit and removes temporary files', async () => {
+    await capture();
+    const backup = join(directory, 'hanging-backup.db');
+    const manifest = await store.backup(admin(ctx), backup);
+    const pidFile = join(directory, 'verifier.pid');
+    class HangingStorage extends LibsqlStorage {
+      protected override restoreVerifierCommand(): string[] {
+        return ['-e', 'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); process.stdin.resume(); setTimeout(() => process.exit(1), 4000)', pidFile];
+      }
+    }
+    const hanging = new HangingStorage(directory, { restoreVerificationTimeoutMs: 600 });
+    connections.push(hanging);
+    const target = join(directory, 'hanging-restored.db');
+    const started = Date.now();
+    await expect(hanging.restore(admin(ctx), backup, manifest, target)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(Date.now() - started).toBeLessThan(3500);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect(readdirSync(directory).filter(name => name.startsWith('hanging-restored.db'))).toEqual([]);
+  }, 10000);
 
 });

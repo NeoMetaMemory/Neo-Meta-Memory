@@ -33,14 +33,26 @@ function overlaps(a: ValidPeriod, b: ValidPeriod): boolean {
   return Date.parse(a.start) < Date.parse(b.end) && Date.parse(b.start) < Date.parse(a.end);
 }
 function auditScope(id: string): Scope { return { level: 'company', companyId: companyId(id) }; }
+function assignmentAuthor(assignment: OperationContext['assignment']): SourceRevision['author'] {
+  // Roles are signed but open-ended. Only explicit human roles confer person authorship.
+  const kind = ['human', 'person'].includes(assignment.role) ? 'person' : 'agent';
+  return { kind, subject: assignment.subject, assignmentId: parse(idSchema, assignment.id) };
+}
+function refKey(ref: RecordRef): string { return canonical([ref.id, ref.revision]); }
 
 interface Head { revision: number }
 interface CaptureReceipt { fingerprint: string; ref: RecordRef }
-interface StoredReview { decisionId: string; conditionKey: string; review: Review }
+interface StoredReview { decisionId: string; conditionKey: string; review: Review; supersededReason?: 'redacted' }
+interface RedactionLineage { table: string; id: string; revision: number }
+interface PendingErasure { refs: RecordRef[] }
 interface Checkpoint { consumer: string; eventId: string }
 interface StoredEntry { reviewId: string; decisionId: string; conditionKey: string; entry: ReviewEntry }
 export interface ConsumerCapability { claimCheckpoint(scope: Scope, eventId: string): Promise<boolean>; markProcessed(scope: Scope, eventId: string): Promise<void> }
-export interface StorageOptions { systemOfRecordKinds?: (companyId: string) => readonly string[] }
+export interface StorageOptions {
+  /** Retained for caller compatibility; source kind alone cannot authorize agent confirmation. */
+  systemOfRecordKinds?: (companyId: string) => readonly string[];
+  restoreVerificationTimeoutMs?: number;
+}
 export interface RedactionResult { record: SourceRevision | ClaimTombstone; physicalErasureStatus: PhysicalErasureStatus }
 export type PhysicalErasureStatus = 'completed' | 'pending physical erasure';
 export interface ClaimQuery {
@@ -108,7 +120,8 @@ export class LibsqlStorage implements StorageProvider {
     const event = parse(eventSchema, inputEvent);
     sameScope(context.scope, source.scope);
     sameScope(context.scope, event.scope);
-    if (source.author.subject !== context.assignment.subject || source.author.assignmentId !== context.assignment.id) invalid();
+    const author = assignmentAuthor(context.assignment);
+    if (canonical(source.author) !== canonical(author)) invalid();
     if (event.type !== type || event.version !== 1 || source.tombstone || event.recordRef.id !== source.id || event.recordRef.revision !== source.revision) invalid();
     if (source.payload !== undefined && sha256(JSON.stringify(source.payload)) !== source.hash) invalid();
     if (source.attachment && source.attachment.hash !== source.hash) invalid();
@@ -116,13 +129,12 @@ export class LibsqlStorage implements StorageProvider {
     const claims = inputs.map(inputClaim => {
       const claim = parse(activeClaimSchema, inputClaim);
       sameScope(context.scope, claim.scope);
-      if (canonical(claim.author) !== canonical(source.author)) invalid();
-      if (claim.author.kind === 'agent' && claim.trustStatus !== 'proposed' &&
-        !(claim.trustStatus === 'confirmed' && this.options.systemOfRecordKinds?.(context.assignment.companyId).includes(source.sourceKind))) invalid();
+      if (canonical(claim.author) !== canonical(author)) invalid();
+      if (author.kind === 'agent' && claim.trustStatus !== 'proposed') invalid();
       if (claim.evidence.id !== source.id || claim.evidence.revision !== source.revision) invalid();
-      return claim;
+      return { ...claim, author };
     });
-    return { source, event, claims };
+    return { source: { ...source, author }, event, claims };
   }
 
   async capture(context: OperationContext, input: SourceRevision, inputEvent: Event, requestKey: string, inputs: readonly ActiveClaim[]): Promise<SourceRevision> {
@@ -273,6 +285,10 @@ export class LibsqlStorage implements StorageProvider {
       const decisions = await db.list<Decision>('decisions', scope, review.decisionId);
       if (!decisions.length) throw new MemoryError('NOT_FOUND');
       const latest = decisions.reduce((a,b) => a.revision > b.revision ? a : b);
+      const lineage = await db.list<RedactionLineage>('redaction_lineage', scope);
+      if (lineage.some(row => row.table === 'decisions' && row.id === latest.id && row.revision === latest.revision)) {
+        throw new MemoryError('NOT_FOUND');
+      }
       if (canonical(latest.condition ?? null) !== canonical(review.condition ?? null)) invalid();
       const conditionKey = this.conditionKey(review);
       const matching = (await db.list<StoredReview>('reviews', scope)).filter(row =>
@@ -384,22 +400,10 @@ export class LibsqlStorage implements StorageProvider {
       if (source?.tombstone) return source;
       if (directClaim && isRedacted(directClaim)) return directClaim;
       let replacement: SourceRevision | ClaimTombstone;
-      const affected: RecordRef[] = [ref];
-      if (source) {
-        const { payload, attachment, ...metadata } = source;
-        replacement = parse(sourceRevisionSchema, { ...metadata, tombstone });
-        await db.put('source_revisions', scope, ref.id, ref.revision, replacement, true);
-        for (const claim of await db.list<StoredClaim>('claims', scope)) {
-          if (isRedacted(claim) || !matches(claim.evidence, ref)) continue;
-          await db.put('claims', scope, claim.id, claim.revision, claimTombstone(claim), true);
-          affected.push({ id: claim.id, revision: claim.revision });
-        }
-      } else {
-        replacement = claimTombstone(directClaim as ActiveClaim);
-        await db.put('claims', scope, ref.id, ref.revision, replacement, true);
-      }
-      const depends = (candidate: RecordRef) => affected.some(target => matches(candidate, target));
-      const notice = '[redacted ' + ref.id + '@' + ref.revision + ']';
+      const affected = new Map<string, RecordRef>();
+      const markAffected = (target: RecordRef) => affected.set(refKey(target), target);
+      const depends = (candidate: RecordRef) => affected.has(refKey(candidate));
+      markAffected(ref);
       const retainLineage = async (table: import('./database.js').Table, id: string, revision: number, before: unknown, after: unknown) => {
         const hash = sha256(JSON.stringify(before));
         const lineageId = sha256(canonical([table,id,revision,hash]));
@@ -408,10 +412,26 @@ export class LibsqlStorage implements StorageProvider {
         }
         await db.put(table, scope, id, revision, after, true);
       };
+      if (source) {
+        const { payload, attachment, ...metadata } = source;
+        replacement = parse(sourceRevisionSchema, { ...metadata, tombstone });
+        await retainLineage('source_revisions', ref.id, ref.revision, source, replacement);
+        for (const claim of await db.list<StoredClaim>('claims', scope)) {
+          if (isRedacted(claim) || !matches(claim.evidence, ref)) continue;
+          await retainLineage('claims', claim.id, claim.revision, claim, claimTombstone(claim));
+          markAffected({ id: claim.id, revision: claim.revision });
+        }
+      } else {
+        replacement = claimTombstone(directClaim as ActiveClaim);
+        await retainLineage('claims', ref.id, ref.revision, directClaim, replacement);
+      }
+      const notice = '[redacted ' + ref.id + '@' + ref.revision + ']';
+
       const affectedDecisions = new Set<string>();
       for (const decision of await db.list<Decision>('decisions', scope)) {
         if (!decision.evidenceRefs.some(depends)) continue;
         affectedDecisions.add(decision.id);
+        markAffected({ id: decision.id, revision: decision.revision });
         const { condition, ...rest } = decision;
         await retainLineage('decisions', decision.id, decision.revision, decision,
           { ...rest, owner: notice, status: notice, action: notice, alternatives: [notice] });
@@ -420,20 +440,36 @@ export class LibsqlStorage implements StorageProvider {
       for (const row of await db.list<StoredReview>('reviews', scope)) {
         const review = row.review;
         if (!affectedDecisions.has(row.decisionId) && !review.entries.some(entry => depends(entry.triggeringRevision))) continue;
+        markAffected({ id: review.id, revision: 1 });
         const { condition, ...rest } = review;
         const entries = review.entries.map(entry => ({ ...entry, reason: notice }));
-        await retainLineage('reviews', review.id, 1, row, { ...row, review: { ...rest, owner: notice, entries } });
-        await db.sql('UPDATE reviews SET superseded_reason=NULL WHERE scope=? AND id=? AND rev=1', [scope,review.id]);
+        const supersede = affectedDecisions.has(row.decisionId) && ['open', 'acknowledged'].includes(review.state);
+        const updated: StoredReview = {
+          ...row, ...(supersede ? { supersededReason: 'redacted' as const } : {}),
+          review: { ...rest, owner: notice, entries, state: supersede ? 'superseded' : review.state },
+        };
+        await retainLineage('reviews', review.id, 1, row, updated);
+
         for (const entry of entries) {
           const key = review.id + ':' + entry.triggeringRevision.id;
           const prior = required(await db.get<StoredEntry>('review_entries', scope, key, entry.triggeringRevision.revision));
           await retainLineage('review_entries', key, entry.triggeringRevision.revision, prior, { ...prior, entry });
         }
       }
-      for (const entry of await db.list<WorkLogEntry>('work_log', scope)) {
-        if (!entry.referencedRecords.some(depends)) continue;
-        await retainLineage('work_log', entry.id, 1, entry, { ...entry, done: [notice], open: [notice], nextSessionNotes: [notice] });
-      }
+      // Work logs can reference other work logs, in either insertion order and even in cycles.
+      const work = await db.list<WorkLogEntry>('work_log', scope);
+      const visitedWork = new Set<string>();
+      let changed: boolean;
+      do {
+        changed = false;
+        for (const entry of work) {
+          if (visitedWork.has(entry.id) || !entry.referencedRecords.some(depends)) continue;
+          visitedWork.add(entry.id);
+          markAffected({ id: entry.id, revision: 1 });
+          await retainLineage('work_log', entry.id, 1, entry, { ...entry, done: [notice], open: [notice], nextSessionNotes: [notice] });
+          changed = true;
+        }
+      } while (changed);
       // Events carry only an exact revision reference; reconstruct dependent payloads from the allowlisted fields.
       for (const previous of await db.list<Event>('outbox_events', scope)) {
         if (!depends(previous.recordRef)) continue;
@@ -441,7 +477,7 @@ export class LibsqlStorage implements StorageProvider {
         await retainLineage('outbox_events', id, 1, previous, { id, scope: eventScope, type, version, recordRef });
       }
       await db.put('outbox_events', scope, event.id, 1, event);
-      await db.put('erasure_pending', scope, ref.id, ref.revision, { ref });
+      await db.put('erasure_pending', scope, event.id, 1, { refs: [...affected.values()] } satisfies PendingErasure);
       return replacement;
     });
     const status = await this.redactionStatus(context, ref);
@@ -456,11 +492,17 @@ export class LibsqlStorage implements StorageProvider {
         ref = parse(recordRefSchema, ref);
         const source = await db.get<SourceRevision>('source_revisions', scope, ref.id, ref.revision);
         const claim = await db.get<StoredClaim>('claims', scope, ref.id, ref.revision);
-        if (!source?.tombstone && !(claim && isRedacted(claim))) throw new MemoryError('NOT_FOUND');
+        if (!source?.tombstone && !(claim && isRedacted(claim))) {
+          const lineage = await db.list<RedactionLineage>('redaction_lineage', scope);
+          const target = ref;
+          if (!lineage.some(row => ['decisions', 'reviews', 'work_log'].includes(row.table)
+            && row.id === target.id && row.revision === target.revision)) throw new MemoryError('NOT_FOUND');
+        }
       }
       await db.retryErasure();
-      const pending = await db.list<{ ref: RecordRef }>('erasure_pending', scope);
-      return pending.some(row => !ref || (row.ref.id === ref.id && row.ref.revision === ref.revision))
+      const pending = await db.list<PendingErasure>('erasure_pending', scope);
+      const target = ref;
+      return pending.some(row => !target || row.refs.some(candidate => refKey(candidate) === refKey(target)))
         ? 'pending physical erasure' : 'completed';
     });
   }
@@ -508,7 +550,8 @@ export class LibsqlStorage implements StorageProvider {
   async restore(context: OperationContext, backupPath: string, manifest: BackupManifest, destination = this.keys.database(companyId(context.scope.companyId))): Promise<void> {
     this.requireAdmin(context);
     const id = companyId(context.scope.companyId);
-    if (manifest.companyId !== id || manifest.schemaVersion !== schemaVersion) invalid();
+    if (manifest.companyId !== id) invalid();
+    if (manifest.schemaVersion !== schemaVersion) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Unsupported backup schema version');
     const target = resolve(destination);
     if (existsSync(target)) conflict();
     if (!existsSync(backupPath)) throw new MemoryError('NOT_FOUND');
@@ -534,20 +577,39 @@ export class LibsqlStorage implements StorageProvider {
     }
   }
 
-  private async verifyRestoreFile(path: string, key: Buffer): Promise<string> {
+  protected restoreVerifierCommand(path: string): string[] {
     const module = new URL('../dist/database.js', import.meta.url).href;
     const code = "import { Database } from " + JSON.stringify(module) + "; " +
       "const chunks=[]; for await (const chunk of process.stdin) chunks.push(chunk); " +
       "const key=Buffer.concat(chunks); const db=await Database.open(process.argv[1],key,false,false); " +
       "try { console.log(await db.digest()); } finally { key.fill(0); await db.close(); }";
+    return ['--input-type=module', '-e', code, path];
+  }
+
+  private async verifyRestoreFile(path: string, key: Buffer): Promise<string> {
     return new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, ['--input-type=module', '-e', code, path], { windowsHide: true, stdio: ['pipe','pipe','ignore'] });
+      const child = spawn(process.execPath, this.restoreVerifierCommand(path), { windowsHide: true, stdio: ['pipe','pipe','ignore'] });
       let output = '';
+      let failure: MemoryError | undefined;
+      const fail = (message: string) => {
+        if (failure) return;
+        failure = new MemoryError('PROVIDER_UNAVAILABLE', message);
+        child.kill('SIGKILL');
+      };
+      const requested = this.options.restoreVerificationTimeoutMs ?? 30_000;
+      const deadline = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, 30_000) : 30_000;
+      const timer = setTimeout(() => fail('Restore verification timed out'), deadline);
       child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
-      child.on('error', reject);
-      child.stdin.on('error', reject);
-      child.on('close', exit => exit === 0 ? resolve(output.trim()) : reject(new MemoryError('PROVIDER_UNAVAILABLE', 'Restore verification failed')));
-      child.stdin.end(key);
+      child.on('error', () => fail('Restore verification failed'));
+      child.stdin.on('error', () => fail('Restore verification failed'));
+      child.on('close', exit => {
+        clearTimeout(timer);
+        if (failure) reject(failure);
+        else if (exit !== 0) reject(new MemoryError('PROVIDER_UNAVAILABLE', 'Restore verification failed'));
+        else resolve(output.trim());
+      });
+      try { child.stdin.end(key); }
+      catch { fail('Restore verification failed'); }
     });
   }
 

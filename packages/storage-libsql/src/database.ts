@@ -3,13 +3,14 @@ import type { Client, InValue, Row } from '@libsql/client';
 import { createHash, createHmac } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MemoryError } from '@nmm/contracts';
 
 export const tables = ['source_heads', 'source_revisions', 'claims', 'decisions', 'conditions',
   'reviews', 'review_entries', 'work_log', 'outbox_events', 'consumer_checkpoints', 'capture_idempotency', 'erasure_pending', 'redaction_lineage'] as const;
 export type Table = typeof tables[number] | 'audit_events';
-export const schemaVersion = 2 as const;
+export const schemaVersion = 1 as const;
 
 // A failed native BEGIN can retain a statement until GC. Coordinate local
 // connections to the same file; other processes still use bounded busy retry.
@@ -27,7 +28,9 @@ export function canonical(value: unknown): string {
 export const sha256 = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
 
 function tableSql(table: Table): string {
-  return 'CREATE TABLE ' + table + ' (scope TEXT NOT NULL, id TEXT NOT NULL, rev INTEGER NOT NULL, body TEXT NOT NULL, content_hash TEXT NOT NULL, PRIMARY KEY(scope,id,rev))';
+  const extra = table === 'review_entries' ? ', decision_id TEXT NOT NULL, condition_key TEXT NOT NULL'
+    : table === 'reviews' ? ', superseded_by TEXT, superseded_reason TEXT' : '';
+  return 'CREATE TABLE ' + table + ' (scope TEXT NOT NULL, id TEXT NOT NULL, rev INTEGER NOT NULL, body TEXT NOT NULL, content_hash TEXT NOT NULL' + extra + ', PRIMARY KEY(scope,id,rev))';
 }
 
 const indexes = {
@@ -57,52 +60,41 @@ export class Database {
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
   private ready = false;
-  private constructor(private readonly client: Client, private readonly key: Buffer, readonly audit: boolean, private readonly path: string) {}
+  readonly #key: Buffer;
+  private constructor(private readonly client: Client, key: Buffer, readonly audit: boolean, private readonly path: string) {
+    this.#key = key;
+  }
 
   static async open(path: string, key: Buffer, audit = false, initialize = true): Promise<Database> {
     if (key.length !== 32) throw unavailable();
+    const existed = existsSync(path);
+    if (!initialize && !existed) throw unavailable();
     let client: Client | undefined;
     try {
       client = createClient({ url: pathToFileURL(path).href, encryptionKey: key.toString('hex') });
       const db = new Database(client, Buffer.from(key), audit, process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path));
       await client.execute('PRAGMA busy_timeout = 50');
       await retry(() => client!.execute('SELECT count(*) FROM sqlite_master'));
+      const version = Number((await db.sql('PRAGMA user_version'))[0]?.user_version);
+      // Refuse unsupported existing files before changing their journal mode or schema.
+      if (version !== schemaVersion && !(initialize && !existed && version === 0)) throw unavailable();
       if (initialize) {
+        if (version === schemaVersion) await db.validateSchema();
         await retry(() => client!.execute('PRAGMA journal_mode = WAL'));
         await client.execute('PRAGMA synchronous = FULL');
         await client.execute('PRAGMA secure_delete = ON');
-        await db.transaction(async () => {
-          const version = Number((await db.sql('PRAGMA user_version'))[0]?.user_version);
-          if (version === 0) {
-            for (const table of audit ? ['audit_events'] as const : tables) await db.sql(tableSql(table));
-            if (!audit) {
-              await db.sql(indexes.one_open_review);
-              await db.sql(indexes.claim_lookup);
-            }
+        if (version === 0) await db.transaction(async () => {
+          const current = Number((await db.sql('PRAGMA user_version'))[0]?.user_version);
+          if (current === schemaVersion) return;
+          if (current !== 0) throw unavailable();
+          for (const table of audit ? ['audit_events'] as const : tables) await db.sql(tableSql(table));
+          if (!audit) {
+            for (const sql of Object.values(indexes)) await db.sql(sql);
           }
-          if (version === 0 || version === 1) {
-            if (!audit) {
-              if (version === 1) {
-                await db.sql(tableSql('erasure_pending'));
-                await db.sql(tableSql('redaction_lineage'));
-              }
-              await db.sql("ALTER TABLE review_entries ADD COLUMN decision_id TEXT NOT NULL DEFAULT ''");
-              await db.sql("ALTER TABLE review_entries ADD COLUMN condition_key TEXT NOT NULL DEFAULT ''");
-              await db.sql('ALTER TABLE reviews ADD COLUMN superseded_by TEXT');
-              await db.sql('ALTER TABLE reviews ADD COLUMN superseded_reason TEXT');
-              await db.sql("UPDATE review_entries SET decision_id=(SELECT json_extract(r.body,'$.decisionId') FROM reviews r WHERE r.scope=review_entries.scope AND r.id=json_extract(review_entries.body,'$.reviewId')), condition_key=(SELECT json_extract(r.body,'$.conditionKey') FROM reviews r WHERE r.scope=review_entries.scope AND r.id=json_extract(review_entries.body,'$.reviewId'))");
-              for (const row of await db.sql('SELECT * FROM review_entries')) {
-                const entry = db.decode<{ reviewId: string; entry: unknown }>('review_entries', row);
-                await db.put('review_entries', String(row.scope), String(row.id), Number(row.rev), {
-                  ...entry, decisionId: String(row.decision_id), conditionKey: String(row.condition_key),
-                }, true);
-              }
-              await db.sql(indexes.unique_review_trigger);
-            }
-            await db.sql('PRAGMA user_version = ' + schemaVersion);
-          } else if (version !== schemaVersion) throw unavailable();
+          await db.sql('PRAGMA user_version = ' + schemaVersion);
         });
       }
+
       await db.validateSchema();
       db.ready = true;
       return db;
@@ -152,7 +144,7 @@ export class Database {
   }
 
   private mac(table: Table, scope: string, id: string, rev: number, body: string): string {
-    return createHmac('sha256', this.key).update(canonical([table, scope, id, rev, body])).digest('hex');
+    return createHmac('sha256', this.#key).update(canonical([table, scope, id, rev, body])).digest('hex');
   }
 
   decode<T>(table: Table, row: Row): T {
@@ -162,6 +154,7 @@ export class Database {
     const value = JSON.parse(body);
     if (table === 'review_entries' && ('decisionId' in value || 'conditionKey' in value)
       && (value.decisionId !== row.decision_id || value.conditionKey !== row.condition_key)) throw unavailable();
+    if (table === 'reviews' && (value.supersededReason ?? null) !== row.superseded_reason) throw unavailable();
     return value as T;
   }
 
@@ -183,7 +176,11 @@ export class Database {
     if (replace) {
       // Verify old content before replacing it.
       if (await this.get(table,scope,id,rev) === undefined) throw new MemoryError('NOT_FOUND');
-      await this.sql('UPDATE ' + table + ' SET body=?,content_hash=? WHERE scope=? AND id=? AND rev=?',
+      if (table === 'reviews') {
+        const review = value as { supersededReason?: string };
+        await this.sql('UPDATE reviews SET body=?,content_hash=?,superseded_reason=? WHERE scope=? AND id=? AND rev=?',
+          [body,args[4]!,review.supersededReason ?? null,scope,id,rev]);
+      } else await this.sql('UPDATE ' + table + ' SET body=?,content_hash=? WHERE scope=? AND id=? AND rev=?',
         [body,args[4]!,scope,id,rev]);
     } else if (table === 'review_entries') {
       const entry = value as { decisionId: string; conditionKey: string };
@@ -242,14 +239,14 @@ export class Database {
       for (const row of rows) this.decode(table,row);
       contents.push([table, rows.map(row => [row.scope,row.id,row.rev,row.content_hash])]);
     }
-    return createHmac('sha256', this.key).update(canonical(contents)).digest('hex');
+    return createHmac('sha256', this.#key).update(canonical(contents)).digest('hex');
   }
 
   async close(): Promise<void> {
     await this.queue;
     if (this.closed) return;
     this.closed = true;
-    try { this.client.close(); } finally { this.key.fill(0); }
+    try { this.client.close(); } finally { this.#key.fill(0); }
   }
 }
 
