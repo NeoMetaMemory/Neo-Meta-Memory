@@ -82,27 +82,116 @@ function aliasTargets(target, base) {
   });
 }
 
-function imports(filename, violations) {
-  const source = ts.createSourceFile(filename, readFileSync(filename, 'utf8'), ts.ScriptTarget.Latest, true);
+function imports(filename, pkg, violations) {
+  // Resolve lexical bindings without loading the project's dependencies.
+  const program = ts.createProgram([filename], {
+    allowJs: true, noLib: true, noResolve: true, types: [],
+  });
+  const source = program.getSourceFile(filename);
+  const checker = program.getTypeChecker();
   const specifiers = [];
   function add(node) {
     if (node && ts.isStringLiteralLike(node)) specifiers.push(node.text);
+  }
+  function declaration(node) {
+    return ts.isIdentifier(node) ? checker.getSymbolAtLocation(node)?.valueDeclaration ??
+      checker.getSymbolAtLocation(node)?.declarations?.[0] : undefined;
+  }
+  function initializer(node) {
+    const declared = declaration(node);
+    return declared && ts.isVariableDeclaration(declared) &&
+      (declared.parent.flags & ts.NodeFlags.Const) ? declared.initializer : undefined;
+  }
+  function moduleImport(node, seen = new Set()) {
+    if (!node || seen.has(node)) return false;
+    seen.add(node);
+    if (ts.isCallExpression(node)) {
+      return loader(node.expression) && ['module', 'node:module'].includes(node.arguments[0]?.text);
+    }
+    const declared = declaration(node);
+    if (declared && ts.isNamespaceImport(declared)) {
+      return ['module', 'node:module'].includes(declared.parent.parent.moduleSpecifier.text);
+    }
+    if (declared && ts.isImportClause(declared)) {
+      return ['module', 'node:module'].includes(declared.parent.moduleSpecifier.text);
+    }
+    return moduleImport(initializer(node), seen);
+  }
+  function createRequire(node, seen = new Set()) {
+    if (seen.has(node)) return false;
+    seen.add(node);
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'createRequire') {
+      return moduleImport(node.expression);
+    }
+    if (!ts.isIdentifier(node)) return false;
+    const declared = declaration(node);
+    if (declared && ts.isImportSpecifier(declared)) {
+      return (declared.propertyName ?? declared.name).text === 'createRequire' &&
+        ['module', 'node:module'].includes(declared.parent.parent.parent.moduleSpecifier.text);
+    }
+    if (declared && ts.isBindingElement(declared) && ts.isObjectBindingPattern(declared.parent)) {
+      const variable = declared.parent.parent;
+      return (declared.propertyName ?? declared.name).getText() === 'createRequire' &&
+        ts.isVariableDeclaration(variable) && moduleImport(variable.initializer);
+    }
+    const init = initializer(node);
+    return init ? createRequire(init, seen) : false;
+  }
+  function loader(node, seen = new Set()) {
+    if (seen.has(node)) return false;
+    seen.add(node);
+    if (ts.isCallExpression(node)) return createRequire(node.expression);
+    if (!ts.isIdentifier(node)) return false;
+    if (node.text === 'require' && !declaration(node)) return true;
+    const init = initializer(node);
+    return init ? loader(init, seen) : false;
+  }
+  function staticString(node, seen = new Set()) {
+    if (!node || seen.has(node)) return undefined;
+    const next = new Set(seen).add(node);
+    if (ts.isStringLiteralLike(node)) return node.text;
+    if (ts.isParenthesizedExpression(node)) return staticString(node.expression, next);
+    if (ts.isIdentifier(node)) return staticString(initializer(node), next);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = staticString(node.left, next);
+      const right = staticString(node.right, next);
+      return left !== undefined && right !== undefined ? left + right : undefined;
+    }
+    if (ts.isTemplateExpression(node)) {
+      let value = node.head.text;
+      for (const span of node.templateSpans) {
+        const part = staticString(span.expression, next);
+        if (part === undefined) return undefined;
+        value += part + span.literal.text;
+      }
+      return value;
+    }
   }
   function visit(node) {
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) add(node.moduleSpecifier);
     if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) add(node.moduleReference.expression);
     if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) add(node.argument.literal);
-    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-      (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
+    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || loader(node.expression))) {
       const argument = node.arguments[0];
-      if (!argument || !ts.isStringLiteralLike(argument)) {
-        violations.push(`${path.relative(root, filename)} has a non-literal import() or require() argument`);
-      } else add(argument);
+      if (argument && ts.isStringLiteralLike(argument)) add(argument);
+      else {
+        const target = staticString(argument);
+        if (target === undefined || !/^\.\.?[/\\]/.test(target) ||
+          !contains(pkg.dir, path.resolve(path.dirname(filename), target))) {
+          violations.push(`${path.relative(root, filename)} has a non-literal import() or require() argument`);
+        } else specifiers.push(target);
+      }
     }
     ts.forEachChild(node, visit);
   }
   visit(source);
   return specifiers;
+}
+
+function importTargets(value) {
+  if (typeof value === 'string') return [value];
+  if (value && typeof value === 'object') return Object.values(value).flatMap(importTargets);
+  return [];
 }
 
 const violations = [];
@@ -122,10 +211,16 @@ for (const pkg of packages) {
       }
     }
   }
-  const configs = files(pkg.dir, /^tsconfig(?:\..+)?\.json$/).map(config => {
+  const manifestPath = path.join(pkg.dir, 'package.json');
+  for (const target of importTargets(pkg.manifest.imports)) {
+    check(workspaceTarget(target, manifestPath) ?? dependencyTarget(target, manifestPath), manifestPath);
+  }
+  const rootConfigs = readdirSync(root).filter(name => /^tsconfig(?:\..+)?\.json$/.test(name))
+    .map(name => path.join(root, name));
+  const configs = [...rootConfigs, ...files(pkg.dir, /^tsconfig(?:\..+)?\.json$/)].map(config => {
     const options = configOptions(config);
     const base = options.baseUrl ?? options.pathsBasePath ?? path.dirname(config);
-    for (const targets of Object.values(options.paths ?? {})) {
+    for (const targets of Object.values(contains(pkg.dir, config) ? options.paths ?? {} : {})) {
       for (const target of targets) {
         for (const dependency of aliasTargets(target, base)) check(dependency, config);
       }
@@ -135,7 +230,7 @@ for (const pkg of packages) {
   for (const filename of files(pkg.dir)) {
     // Check every applicable config, including nested project configs and inherited aliases.
     const applicable = configs.filter(({ config }) => contains(path.dirname(config), filename));
-    const specifiers = imports(filename, violations);
+    const specifiers = imports(filename, pkg, violations);
     for (const specifier of specifiers) {
       check(workspaceTarget(specifier, filename), filename);
     }

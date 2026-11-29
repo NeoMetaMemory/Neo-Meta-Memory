@@ -1,7 +1,7 @@
 import semver from 'semver';
-import { manifestSchema, MemoryError, scopeSchema } from '@nmm/contracts';
+import { assignmentSchema, availabilityResultSchema, credentialExecutorResultSchema, manifestSchema, MemoryError, providerResultSchemas, scopeSchema } from '@nmm/contracts';
 import type {
-  CredentialExecutor, Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole, RetrievalMatch,
+  Assignment, CredentialExecutor, Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole, RetrievalMatch,
   RetrievalQuery, Scope,
 } from '@nmm/contracts';
 
@@ -16,19 +16,9 @@ interface Registration {
   disabledRoles: Set<ProviderRole>;
 }
 
-const roleMethods: Record<ProviderRole, readonly string[]> = {
-  storage: ['capture', 'cite', 'correct', 'recordWork', 'recordDecision', 'listReviews', 'updateReview'],
-  capture: ['capture', 'correct'],
-  secretScanner: ['scan'],
-  retrieval: ['retrieve'],
-  wiki: ['recall', 'cite'],
-  handoff: ['recordWork', 'handoff'],
-  decisionReview: ['recordDecision', 'listReviews', 'updateReview'],
-  credentials: ['listRecords'],
-  notification: ['notifyReview'],
-  sharingPolicy: ['authorizeExport', 'authorizeGroupRead'],
-  learningExport: ['exportOutcome', 'storeLearning'],
-};
+function resultSchemas(role: ProviderRole): Readonly<Record<string, { parse(value: unknown): unknown }>> {
+  return providerResultSchemas[role];
+}
 
 export type MemoryOperation = 'capture' | 'recall' | 'cite' | 'recordWork' | 'correct'
   | 'recordDecision' | 'handoff' | 'listReviews' | 'updateReview';
@@ -80,6 +70,10 @@ function deepFreeze<T>(value: T): T {
     Object.freeze(value);
   }
   return value;
+}
+
+function snapshot<T>(value: T): T {
+  return deepFreeze(structuredClone(value));
 }
 
 function bindingContext(entry: Registration, context: OperationContext): OperationContext {
@@ -137,7 +131,7 @@ export class ProviderRegistry {
     for (const role of manifest.roles) {
       const provider = providers[role];
       if (!provider) throw new MemoryError('INVALID', 'Missing implementation for role "' + role + '"');
-      for (const method of roleMethods[role]) {
+      for (const method of Object.keys(resultSchemas(role))) {
         if (typeof Reflect.get(provider, method) !== 'function') {
           throw new MemoryError('INVALID', 'Missing method "' + method + '" for role "' + role + '"');
         }
@@ -252,7 +246,10 @@ export class ProviderRegistry {
         }
       }
       const provider = entry.providers[role];
-      return provider !== undefined && (await provider.isAvailable?.(deepFreeze(structuredClone(entry.scope))) ?? true)
+      if (!provider || !this.current(entry, role)) return false;
+      const check = provider.isAvailable;
+      if (!this.current(entry, role)) return false;
+      return (check === undefined || availabilityResultSchema.parse(await check.call(provider, snapshot(entry.scope))))
         && this.current(entry, role);
     } catch {
       return false;
@@ -274,20 +271,44 @@ export class ProviderRegistry {
       && (entry.manifest.providedCapabilities?.[role]?.includes(capability) ?? false);
   }
 
+  private async invoke<T>(entry: Registration, role: ProviderRole, execute: () => unknown,
+    schema: { parse(value: unknown): T }): Promise<T> {
+    try {
+      if (!await this.available(entry, role) || !this.current(entry, role)) throw unavailable(role, entry.manifest.id);
+      const raw = await execute();
+      let result: T;
+      try {
+        result = schema.parse(raw);
+      } catch {
+        throw unavailable(role, entry.manifest.id);
+      }
+      if (!await this.available(entry, role) || !this.current(entry, role)) throw unavailable(role, entry.manifest.id);
+      return result;
+    } catch (error) {
+      if (error instanceof MemoryError) throw error;
+      throw unavailable(role, entry.manifest.id);
+    }
+  }
+
   private facade<Role extends ProviderRole>(entry: Registration, role: Role): ProviderMap[Role] {
-    const provider = entry.providers[role]!;
-    const facade: Record<string, unknown> = Object.create(null);
-    for (const method of roleMethods[role]) {
-      const implementation = (Reflect.get(provider, method) as (...args: unknown[]) => unknown).bind(provider);
-      facade[method] = (context: OperationContext, ...args: unknown[]) => {
-        if (!this.current(entry, role)) throw unavailable(role, entry.manifest.id);
-        return implementation(bindingContext(entry, context), ...args);
-      };
+    try {
+      const provider = entry.providers[role]!;
+      const facade: Record<string, unknown> = Object.create(null);
+      for (const [method, schema] of Object.entries(resultSchemas(role))) {
+        const implementation = (Reflect.get(provider, method) as (...args: unknown[]) => unknown).bind(provider);
+        facade[method] = async (context: OperationContext, ...args: unknown[]) => {
+          const boundContext = bindingContext(entry, context);
+          const inputs = snapshot(args);
+          return this.invoke(entry, role, () => implementation(boundContext, ...inputs), schema);
+        };
+      }
+      if (provider.isAvailable) {
+        facade.isAvailable = (scope: Scope) => scopeKey(scope) === entry.scopeKey && this.available(entry, role);
+      }
+      return Object.freeze(facade) as unknown as ProviderMap[Role];
+    } catch {
+      throw unavailable(role, entry.manifest.id);
     }
-    if (provider.isAvailable) {
-      facade.isAvailable = (scope: Scope) => scopeKey(scope) === entry.scopeKey && this.available(entry, role);
-    }
-    return Object.freeze(facade) as unknown as ProviderMap[Role];
   }
 
   private async checkRequired(scope: Scope, role: ProviderRole): Promise<void> {
@@ -335,8 +356,8 @@ export class ProviderRegistry {
     if (entries.length !== 1) throw new MemoryError('CONFLICT', 'Multiple ' + role + ' providers; select a provider ID');
     const entry = entries[0]!;
     if (!await this.available(entry, role)) throw unavailable(role, entry.manifest.id);
-    const provider = this.facade(entry, role);
     try {
+      const provider = this.facade(entry, role);
       return await execute(provider);
     } catch (error) {
       if (error instanceof MemoryError) throw error;
@@ -345,28 +366,32 @@ export class ProviderRegistry {
   }
 
   /** Host-only executor entry point. The agent role facade never exposes this binding. */
-  async runCredentialExecutor<T>(
-    scope: Scope, execute: (executor: CredentialExecutor) => Promise<T>, id?: string,
-  ): Promise<T> {
-    const entries = this.entries(scope, 'credentials').filter(entry => entry.executor && (id === undefined || entry.manifest.id === id));
+  async runCredentialExecutor(
+    scope: Scope, assignment: Assignment, handle: string, tool: string, action: string, id?: string,
+  ): Promise<string | void> {
+    const grant = snapshot(assignmentSchema.parse(assignment));
+    const binding = scopeSchema.parse(scope);
+    if (binding.companyId !== grant.companyId ||
+      (binding.level !== 'company' && binding.teamId !== grant.teamId) ||
+      (binding.level === 'project' && binding.projectId !== grant.projectId) ||
+      !grant.operations.includes('use_credential')) {
+      throw new MemoryError('NOT_FOUND');
+    }
+    const entries = this.entries(binding, 'credentials').filter(entry => entry.executor && (id === undefined || entry.manifest.id === id));
     if (entries.length !== 1) {
       if (entries.length > 1) throw new MemoryError('CONFLICT', 'Multiple credential executors; select a provider ID');
       throw unavailable('credentials', id);
     }
     const entry = entries[0]!;
-    if (!await this.available(entry, 'credentials')) throw unavailable('credentials', entry.manifest.id);
-    return execute(Object.freeze({
-      useCredential: (...args: Parameters<CredentialExecutor['useCredential']>) => {
-        if (!this.current(entry, 'credentials')) throw unavailable('credentials', entry.manifest.id);
-        return entry.executor!.useCredential(...args);
-      },
-    }));
+    return this.invoke(entry, 'credentials',
+      () => entry.executor!.useCredential(grant, handle, tool, action), credentialExecutorResultSchema);
   }
 
   /** Merge matches from the host-required capabilities and optional retrieval providers. */
   async retrieve(context: OperationContext, query: RetrievalQuery): Promise<RetrievalMatch[]> {
     const scope = deepFreeze(scopeSchema.parse(context.scope));
     const request = deepFreeze({ assignment: structuredClone(context.assignment), scope });
+    const retrievalQuery = snapshot(query);
     await this.checkRequired(scope, 'retrieval');
     const contributions = new Map<Registration, RetrievalMatch[]>();
     const capabilities = this.requiredCapabilities(scope, 'retrieval');
@@ -376,9 +401,8 @@ export class ProviderRegistry {
     const run = async (entry: Registration) => {
       const provided = required(entry);
       try {
-        if (!await this.available(entry, 'retrieval')) throw unavailable('retrieval', entry.manifest.id);
-        const matches = [...await entry.providers.retrieval!.retrieve(bindingContext(entry, request), query)];
-        if (!this.current(entry, 'retrieval')) throw unavailable('retrieval', entry.manifest.id);
+        const provider = this.facade(entry, 'retrieval');
+        const matches = await provider.retrieve(request, retrievalQuery);
         contributions.set(entry, matches);
       } catch (error) {
         for (const capability of provided) {

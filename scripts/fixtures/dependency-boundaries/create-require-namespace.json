@@ -1,0 +1,3 @@
+{
+  "source": "import * as mod from 'node:module'; const load = mod.createRequire(import.meta.url); load('@nmm/target');"
+}

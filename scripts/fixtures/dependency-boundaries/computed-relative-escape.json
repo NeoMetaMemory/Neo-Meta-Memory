@@ -1,0 +1,4 @@
+{
+  "source": "const name = '../../target/src/index.js'; import('../' + name);",
+  "error": "non-literal import() or require() argument"
+}
