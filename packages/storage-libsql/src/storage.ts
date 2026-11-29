@@ -443,7 +443,9 @@ export class LibsqlStorage implements StorageProvider {
         markAffected({ id: review.id, revision: 1 });
         const { condition, ...rest } = review;
         const entries = review.entries.map(entry => ({ ...entry, reason: notice }));
-        const supersede = affectedDecisions.has(row.decisionId) && ['open', 'acknowledged'].includes(review.state);
+        // Redaction strips the condition from every affected review, whether the decision or only the
+        // triggering evidence was redacted. A review without its condition can't be acted on, so retire it.
+        const supersede = ['open', 'acknowledged'].includes(review.state);
         const updated: StoredReview = {
           ...row, ...(supersede ? { supersededReason: 'redacted' as const } : {}),
           review: { ...rest, owner: notice, entries, state: supersede ? 'superseded' : review.state },

@@ -618,6 +618,33 @@ describe('encrypted libSQL storage', () => {
     } finally { client.close(); }
   });
 
+  it('N01 supersedes a review whose triggering evidence alone is redacted and allows a fresh review', async () => {
+    const first = await capture();
+    const trigger = await capture(13);
+    const { decision } = await decisionAndReview(first);
+    const review: Review = { id: randomUUID(), scope: ctx.scope, decisionId: decision.id,
+      condition: decision.condition!, state: 'open', entries: [{ triggeringRevision: trigger.event.recordRef,
+        reason: 'trigger', recordedAt: now }], owner: 'owner', escalationLevel: 0, deadline: now };
+    // The single open review for this decision and condition absorbs the new trigger.
+    const merged = await store.createReview(ctx, review);
+    // Decision evidence comes from the first source; only one triggering source is redacted.
+    await store.redact(ctx, trigger.event.recordRef, 'privacy');
+    const retired = (await store.listReviews(ctx)).find(item => item.id === merged.id)!;
+    expect(retired.state).toBe('superseded');
+    const client = rawClient();
+    try {
+      const rows = (await client.execute({ sql: 'SELECT superseded_reason FROM reviews WHERE id = ?', args: [merged.id] })).rows;
+      expect(rows).toEqual([{ superseded_reason: 'redacted' }]);
+    } finally { client.close(); }
+    const next = await capture(14);
+    const fresh = await store.createReview(ctx, { ...review, id: randomUUID(),
+      entries: [{ triggeringRevision: next.event.recordRef, reason: 'new trigger', recordedAt: now }] });
+    expect(fresh.id).not.toBe(merged.id);
+    expect(fresh.condition).toEqual(decision.condition);
+    const acknowledged = await store.updateReview(ctx, { ...fresh, state: 'acknowledged' }, 'open');
+    expect(acknowledged.state).toBe('acknowledged');
+  });
+
   it('F04 refuses unsupported database and manifest versions without rewriting the snapshot', async () => {
     await capture();
     const backup = join(directory, 'unknown-version.db');
