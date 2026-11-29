@@ -71,6 +71,8 @@ describe('review regressions', () => {
     }
     const entry = { id: randomUUID(), assignmentId: randomUUID(), scope: project, projectId: project.projectId, recordedAt: time, done: [], open: [], nextSessionNotes: [], referencedRecords: [] };
     expect(workLogEntrySchema.safeParse(entry).success).toBe(true);
+    expect(workLogEntrySchema.safeParse({ ...entry, author: 'worker-alice' }).success).toBe(true);
+    expect(workLogEntrySchema.safeParse({ ...entry, author: '' }).success).toBe(false);
     expect(workLogEntrySchema.safeParse({ ...entry, projectId: randomUUID() }).success).toBe(false);
     expect(workLogEntrySchema.safeParse({ ...entry, scope: team }).success).toBe(false);
   });
