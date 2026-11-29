@@ -1,0 +1,24 @@
+{
+  "updated": "2026-11-29",
+  "milestones": {
+    "M0": "in_progress",
+    "M1": "not_started",
+    "M2": "not_started",
+    "M3": "not_started",
+    "M4": "not_started"
+  },
+  "tickets": [
+    { "id": "NMM-1", "milestone": "M0", "title": "Workspace scaffold, contracts package, host registry with manifest compatibility check", "status": "in_progress" },
+    { "id": "NMM-2", "milestone": "M0", "title": "Assignment tokens spike (Biscuit): issue, verify, narrow, revoke", "status": "in_progress" },
+    { "id": "NMM-3", "milestone": "M0", "title": "Encrypted per-company libSQL spike: transactions, outbox, revision check", "status": "in_progress" },
+    { "id": "NMM-4", "milestone": "M0", "title": "auth package and local issuer command from the NMM-2 spike", "status": "not_started" },
+    { "id": "NMM-5", "milestone": "M0", "title": "storage-libsql provider and schema from the NMM-3 spike; two company stores; offline start", "status": "not_started" },
+    { "id": "NMM-6", "milestone": "M1", "title": "Capture with secret scanner and deterministic campaign-report extraction", "status": "not_started" },
+    { "id": "NMM-7", "milestone": "M1", "title": "Keyword recall, cards, token budget, cite", "status": "not_started" },
+    { "id": "NMM-8", "milestone": "M1", "title": "Decisions, structured conditions, correct, single review", "status": "not_started" },
+    { "id": "NMM-9", "milestone": "M1", "title": "Handoff and recordWork", "status": "not_started" },
+    { "id": "NMM-10", "milestone": "M1", "title": "HTTP API and MCP server", "status": "not_started" },
+    { "id": "NMM-11", "milestone": "M1", "title": "Seed fixture, trace output, tests T1-T3 and T9", "status": "not_started" },
+    { "id": "NMM-12", "milestone": "M1", "title": "T14 real-agent run over MCP on the owner's machine", "status": "not_started" }
+  ]
+}
