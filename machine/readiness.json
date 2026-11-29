@@ -47,8 +47,8 @@
       "id": "NMM-6",
       "milestone": "M1",
       "title": "Capture with secret scanner and deterministic campaign-report extraction",
-      "status": "in_progress",
-      "note": "NMM-6a merged (fixtures, deterministic extractor, secret scanner, untrusted-content wrapper; 6 review findings fixed). Remaining: wire capture to storage. Open design point for that wiring: docs/00-Architecture.md says deterministic extraction from a system-of-record source may be confirmed automatically, but storage (NMM-5) now rejects confirmed claims from any non-person author and has no system author kind. Auto-confirm needs a host-attested system path, never a field in the record body."
+      "status": "done",
+      "note": "NMM-6a: fixtures, deterministic extractor, secret scanner, untrusted-content wrapper. NMM-6b: host capture wired to storage. Auto-confirm works through a host-attested system capability, and only when the source kind is on the company's system-of-record list and the role is on its ingestion-role list. Replay identity is scope, subject, request key and canonical request hash, bound to the persisted source hash. Detected secrets are rejected until credential handles are wired. Provider API bumped to 0.2.0. Three review rounds; the final N1/N2 fixes were verified by the PM (regression tests fail without the fixes). PM rerun: 172 vitest and 21 node tests."
     },
     {
       "id": "NMM-7",
