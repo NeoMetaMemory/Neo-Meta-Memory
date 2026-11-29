@@ -344,3 +344,53 @@ test('MCP StdioClientTransport offline start/stop exits cleanly with zero leaked
   assert.equal(childStderr.includes(tokenA), false);
   cleanupDir(dir);
 });
+
+test('MCP denies malformed arguments before schema validation and advertises strict schemas', async () => {
+  const { dir, tokenA, tokenB } = setupDataDir();
+  let currentToken;
+  const running = await startServer({ dataDir: dir, enableHttp: false, enableMcp: false });
+  const mcp = createMcpServer(running.runtime.service, () => currentToken);
+  const client = new Client({ name: 'validation-order', version: '1.0.0' }, { capabilities: {} });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([mcp.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const { tools } = await client.listTools();
+    const fields = {
+      memory_capture: 'requestKey', memory_recall: 'task', memory_cite: 'evidenceRef',
+      memory_record_work: 'done', memory_correct: 'previous', memory_record_decision: 'owner',
+      memory_handoff: 'projectId', memory_list_reviews: 'state', memory_update_review: 'reviewId',
+    };
+    const denied = { isError: true, content: [{ type: 'text', text: '{"code":"NOT_FOUND","message":"Not found"}' }] };
+    const invalid = { isError: true, content: [{ type: 'text', text: '{"code":"INVALID","message":"Invalid request"}' }] };
+    for (const tool of tools) {
+      const field = fields[tool.name];
+      assert.ok(tool.inputSchema.properties[field], tool.name);
+      assert.ok(tool.inputSchema.properties.scope, tool.name);
+      assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
+      assert.ok(tool.outputSchema, tool.name);
+      const scope = aprilFixture.scope;
+      const malformed = [
+        { scope },
+        { scope, unexpected_secret_field: 'PRIVATE_INPUT_MARKER' },
+        { scope, [field]: { PRIVATE_INPUT_MARKER: true } },
+      ];
+      for (const token of [undefined, 'nmm1.invalid', tokenB]) {
+        currentToken = token;
+        for (const args of malformed) {
+          const result = await client.callTool({ name: tool.name, arguments: args });
+          assert.deepEqual(result, denied, tool.name);
+        }
+      }
+      currentToken = tokenA;
+      for (const args of malformed.slice(tool.inputSchema.required?.length ? 0 : 1)) {
+        const result = await client.callTool({ name: tool.name, arguments: args });
+        assert.deepEqual(result, invalid, tool.name);
+      }
+    }
+  } finally {
+    await client.close();
+    await mcp.close();
+    await running.close();
+    cleanupDir(dir);
+  }
+});

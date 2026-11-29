@@ -3,10 +3,11 @@ import { z } from 'zod';
 import {
   captureRequestSchema, captureResultSchema, citeRequestSchema, correctRequestSchema, decisionSchema,
   handoffRequestSchema, handoffResultSchema, listReviewsRequestSchema, recallRequestSchema,
-  recordDecisionRequestSchema, recordWorkRequestSchema, reviewSchema,
+  recordDecisionRequestSchema, recordWorkRequestSchema, reviewSchema, MemoryError,
   updateReviewRequestSchema, workLogEntrySchema,
 } from '@nmm/contracts';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { toPublicError } from './errors.js';
 import { citeOutputSchema, recallOutputSchema } from './outputs.js';
 import type { MemoryService } from './service.js';
@@ -45,7 +46,8 @@ function unwrapZodObject(schema: z.ZodTypeAny): z.ZodTypeAny {
 }
 
 function toolErrorResult(error: unknown): CallToolResult {
-  const { body } = toPublicError(error);
+  const { body } = toPublicError(error instanceof MemoryError && error.code === 'INVALID'
+    ? new MemoryError('INVALID', 'Invalid request') : error);
   return {
     isError: true,
     content: [{ type: 'text', text: JSON.stringify(body.error) }],
@@ -69,8 +71,27 @@ async function runTool<T extends object>(
 
 export function createMcpServer(service: MemoryService, getToken: TokenSource): McpServer {
   const server = new McpServer({ name: 'neo-meta-memory', version: '0.1.0' });
+  const handlers = new Map<string, (args: unknown) => Promise<CallToolResult>>();
 
-  server.registerTool(
+  function registerTool(name: string, config: {
+    title: string;
+    description: string;
+    inputSchema: z.ZodTypeAny;
+    outputSchema: z.ZodTypeAny;
+    annotations: ToolAnnotations;
+  }, handler: (args: unknown) => Promise<CallToolResult>): void {
+    // Keep the SDK's strict schemas and metadata for tools/list.
+    server.registerTool(name, config, handler);
+    handlers.set(name, async args => {
+      const result = await handler(args);
+      if (!result.isError && !config.outputSchema.safeParse(result.structuredContent).success) {
+        return toolErrorResult(new MemoryError('PROVIDER_UNAVAILABLE'));
+      }
+      return result;
+    });
+  }
+
+  registerTool(
     'memory_capture',
     {
       title: 'Capture memory source',
@@ -82,7 +103,7 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     async args => runTool(() => service.capture(getToken(), args)),
   );
 
-  server.registerTool(
+  registerTool(
     'memory_recall',
     {
       title: 'Recall scoped context',
@@ -94,7 +115,7 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     async args => runTool(() => service.recall(getToken(), args), result => result.text),
   );
 
-  server.registerTool(
+  registerTool(
     'memory_cite',
     {
       title: 'Cite source revision',
@@ -106,7 +127,7 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     async args => runTool(() => service.cite(getToken(), args), result => result.text),
   );
 
-  server.registerTool(
+  registerTool(
     'memory_record_work',
     {
       title: 'Record work log entry',
@@ -118,7 +139,7 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     async args => runTool(() => service.recordWork(getToken(), args)),
   );
 
-  server.registerTool(
+  registerTool(
     'memory_correct',
     {
       title: 'Correct source revision',
@@ -130,7 +151,7 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     async args => runTool(() => service.correct(getToken(), args)),
   );
 
-  server.registerTool(
+  registerTool(
     'memory_record_decision',
     {
       title: 'Record decision',
@@ -142,7 +163,7 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     async args => runTool(() => service.recordDecision(getToken(), args)),
   );
 
-  server.registerTool(
+  registerTool(
     'memory_handoff',
     {
       title: 'Read project handoff',
@@ -154,7 +175,7 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     async args => runTool(() => service.handoff(getToken(), args)),
   );
 
-  server.registerTool(
+  registerTool(
     'memory_list_reviews',
     {
       title: 'List reviews',
@@ -166,7 +187,7 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     async args => runTool(async () => ({ reviews: await service.listReviews(getToken(), args) })),
   );
 
-  server.registerTool(
+  registerTool(
     'memory_update_review',
     {
       title: 'Update review',
@@ -177,6 +198,15 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     },
     async args => runTool(() => service.updateReview(getToken(), args)),
   );
+
+  // The SDK's high-level call handler validates tool arguments before invoking us.
+  // Dispatch raw arguments to MemoryService instead: it verifies the exact scope
+  // and operation first, then validates the same strict request schema.
+  server.server.setRequestHandler(CallToolRequestSchema, async request => {
+    const handler = handlers.get(request.params.name);
+    if (!handler) return toolErrorResult(new MemoryError('NOT_FOUND'));
+    return handler(request.params.arguments ?? {});
+  });
 
   return server;
 }
