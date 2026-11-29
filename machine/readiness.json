@@ -2,7 +2,7 @@
   "updated": "2026-11-29",
   "milestones": {
     "M0": "in_progress",
-    "M1": "not_started",
+    "M1": "in_progress",
     "M2": "not_started",
     "M3": "not_started",
     "M4": "not_started"
@@ -33,7 +33,8 @@
       "id": "NMM-4",
       "milestone": "M0",
       "title": "auth package and local issuer command from the NMM-2 spike",
-      "status": "in_progress"
+      "status": "done",
+      "note": "Two security reviews (5 CLI fixes, then 2 store fixes: live MAC-key check and a 30 s lock lease) plus a Windows delete-pending lock retry. PM rerun: 113 vitest, 21 auth and 4 CLI node tests; CLI tests passed 30 of 30 repeated runs from Git Bash. Known limitation: a writer killed between the anchor and primary snapshot updates needs manual reconciliation."
     },
     {
       "id": "NMM-5",
@@ -52,19 +53,20 @@
       "id": "NMM-7",
       "milestone": "M1",
       "title": "Keyword recall, cards, token budget, cite",
-      "status": "not_started"
+      "status": "in_progress"
     },
     {
       "id": "NMM-8",
       "milestone": "M1",
       "title": "Decisions, structured conditions, correct, single review",
-      "status": "not_started"
+      "status": "in_progress",
+      "note": "NMM-8a (pure evaluation and review lifecycle) is in review fixes. For M2: aggregation design (additive contributions versus competing measurements); M1 supports only single-value ('latest' or no aggregation)."
     },
     {
       "id": "NMM-9",
       "milestone": "M1",
       "title": "Handoff and recordWork",
-      "status": "not_started"
+      "status": "in_progress"
     },
     {
       "id": "NMM-10",
