@@ -49,7 +49,7 @@ See the [OpenAPI 3.1 contract](apps/server/openapi.json) for schemas and the [se
 ## Install
 
 ```powershell
-git clone https://github.com/NeoMetaHarness/Neo-Meta-Memory.git
+git clone https://github.com/NeoMetaMemory/Neo-Meta-Memory.git
 Set-Location Neo-Meta-Memory
 pnpm.cmd install
 pnpm.cmd check
