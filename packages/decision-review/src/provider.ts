@@ -61,7 +61,7 @@ export async function reviewCapture(storage: MemoryViewStorage, context: Operati
     for (const { claim, sequence } of changes) {
       if (sequence <= decisionSequence) continue;
       const dependency = decision.evidenceRefs.some(premise => premise.id === claim.id && premise.revision < claim.revision);
-      if (condition ? claim.metric !== condition.metric || claim.subject !== condition.subject || claim.type !== 'outcome' : !dependency) continue;
+      if (evaluation ? !evaluation.premiseClaims.some(premise => premise.id === claim.id && premise.revision === claim.revision) : !dependency) continue;
       const triggeringRevision = { id: claim.id, revision: claim.revision };
       const transition = reduceReviewLifecycle(decision, existing, {
         triggeringRevision, recordedAt: claim.recordedAt, trustStatus: claim.trustStatus,

@@ -118,6 +118,57 @@ describe('host capture pipeline', () => {
       expect.objectContaining({ decisionId: d.id, state: 'open' }),
     ]);
   });
+  it('does not attribute an April review to a late March claim', async () => {
+    const { reviewer, correction } = await reviewFixture();
+    const [claim] = await host.storage.queryClaims(ctx);
+    const d = await host.registry.recordDecision(reviewer, {
+      owner: ctx.assignment.subject, action: 'Repeat campaign', alternatives: [],
+      evidenceRefs: [{ id: claim!.id, revision: claim!.revision }],
+      condition: { metric: claim!.metric, subject: claim!.subject, operator: '>=', value: 12,
+        units: claim!.units, period: claim!.validPeriod },
+    });
+    await host.registry.capture(ctx, input('t10-late-march-8'));
+    expect(await host.storage.listReviews(reviewer)).toEqual([]);
+    await host.registry.capture(ctx, correction);
+    const [review] = await host.storage.listReviews(reviewer);
+    expect(review).toMatchObject({ decisionId: d.id, entries: [
+      { triggeringRevision: { id: claim!.id, revision: 2 } },
+    ] });
+  });
+
+  it('reconciles both corrected premises in one capture and ignores an unrelated period on replay', async () => {
+    // The M1 extractor emits one outcome; simulate a multi-outcome extractor at the storage boundary.
+    const capture = host.storage.capture.bind(host.storage);
+    const correct = host.storage.correct.bind(host.storage);
+    const march = fixture('t10-late-march-8').payload as { validPeriod: ActiveClaim['validPeriod'] };
+    const expand = (claims: readonly ActiveClaim[]): ActiveClaim[] => {
+      const first = claims[0]!;
+      return [first,
+        { ...first, id: randomUUID(), evidence: { ...first.evidence, locator: '$.secondValue' } },
+        { ...first, id: randomUUID(), validPeriod: march.validPeriod, evidence: { ...first.evidence, locator: '$.marchValue' } },
+      ];
+    };
+    const initialSpy = vi.spyOn(host.storage, 'capture').mockImplementationOnce((context, source, event, key, claims, ...rest) =>
+      capture(context, source, event, key, expand(claims), ...rest));
+    const correctionSpy = vi.spyOn(host.storage, 'correct').mockImplementationOnce((context, expected, source, event, claims, ...rest) =>
+      correct(context, expected, source, event, expand(claims), ...rest));
+    try {
+      const { reviewer, decision, correction } = await reviewFixture();
+      const d = await decision();
+      const corrected = await host.registry.capture(ctx, correction);
+      const current = await host.storage.queryClaims(ctx);
+      const expected = current.filter(claim => claim.validPeriod.start !== march.validPeriod.start)
+        .map(claim => ({ id: claim.id, revision: claim.revision })).sort((a, b) => a.id.localeCompare(b.id));
+      expect(expected).toHaveLength(2);
+      const reviews = await host.storage.listReviews(reviewer);
+      expect(reviews).toHaveLength(1);
+      expect(reviews[0]).toMatchObject({ decisionId: d.id, state: 'open' });
+      expect(reviews[0]!.entries.map(entry => entry.triggeringRevision)).toEqual(expected);
+      for (let i = 0; i < 3; i++) expect(await host.registry.capture(ctx, correction)).toEqual(corrected);
+      expect(await host.storage.listReviews(reviewer)).toEqual(reviews);
+    } finally { initialSpy.mockRestore(); correctionSpy.mockRestore(); }
+  });
+
   it('H3 old receipts cannot trigger reviews for decisions recorded afterwards', async () => {
     const { reviewer, decision, correction } = await reviewFixture();
     const corrected = await host.registry.capture(ctx, correction);
