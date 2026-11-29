@@ -1,10 +1,9 @@
-import { activeClaimSchema, MemoryError, sourceRevisionSchema, validPeriodSchema } from '@nmm/contracts';
-import type { Claim, SourceRevision } from '@nmm/contracts';
+import { claimDraftSchema, MemoryError, sourceRevisionSchema, validPeriodSchema } from '@nmm/contracts';
+import type { ClaimDraft, SourceRevision } from '@nmm/contracts';
 import { scanJsonSecrets, scanSecrets } from './secrets.js';
 
 /** The persistence layer assigns claim identity, revision and supersession. */
-export type ClaimDraft = Omit<Extract<Claim, { type: string }>, 'id' | 'revision' | 'supersedes' | 'conflicted'>;
-const claimDraftSchema = activeClaimSchema.omit({ id: true, revision: true, supersedes: true, conflicted: true });
+export type { ClaimDraft } from '@nmm/contracts';
 
 export interface ExtractionOptions {
   /** Trusted configuration for the source's company, supplied by the caller. */

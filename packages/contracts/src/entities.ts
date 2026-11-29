@@ -5,8 +5,10 @@ const text = z.string().min(1);
 const timestamp = z.string().datetime({ offset: true });
 const revision = z.number().int().positive();
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+// Validate record keys before Zod builds the parsed object and drops __proto__.
+const jsonKeySchema = z.string().refine(key => !['__proto__', 'constructor', 'prototype'].includes(key), 'Forbidden JSON property');
 export const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
-  z.union([z.null(), z.boolean(), z.number().finite(), z.string(), z.array(jsonValueSchema), z.record(jsonValueSchema)]),
+  z.union([z.null(), z.boolean(), z.number().finite(), z.string(), z.array(jsonValueSchema), z.record(jsonKeySchema, jsonValueSchema)]),
 );
 
 export const scopeSchema = z.discriminatedUnion('level', [

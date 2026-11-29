@@ -11,6 +11,12 @@
   "references": [
     {
       "path": "../contracts"
+    },
+    {
+      "path": "../capture"
+    },
+    {
+      "path": "../storage-libsql"
     }
   ]
 }
