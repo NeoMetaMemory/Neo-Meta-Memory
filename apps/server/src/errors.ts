@@ -1,12 +1,14 @@
-import { MemoryError } from '@nmm/contracts';
+import { MemoryError, errorCodeSchema } from '@nmm/contracts';
+import { z } from 'zod';
 import type { ErrorCode } from '@nmm/contracts';
 
-export interface PublicErrorBody {
-  readonly error: {
-    readonly code: ErrorCode | 'INTERNAL_ERROR';
-    readonly message: string;
-  };
-}
+export const publicErrorBodySchema = z.object({
+  error: z.object({
+    code: z.union([errorCodeSchema, z.literal('INTERNAL_ERROR')]),
+    message: z.string(),
+  }).strict(),
+}).strict();
+export type PublicErrorBody = Readonly<{ error: Readonly<z.infer<typeof publicErrorBodySchema>['error']> }>;
 
 export const HTTP_STATUS_BY_CODE: Record<ErrorCode, number> = {
   NOT_FOUND: 404,

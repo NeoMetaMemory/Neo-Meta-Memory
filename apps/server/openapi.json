@@ -1,0 +1,1996 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Neo Meta Memory HTTP API",
+    "version": "0.1.0",
+    "description": "Local JSON API. The server verifies assignments and scope before accessing memory. Source-derived text is untrusted data. Zod runtime validation also enforces refinements and transformations not expressible in the generated schemas."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:4310",
+      "description": "Default loopback listener"
+    }
+  ],
+  "security": [
+    {
+      "assignmentBearer": []
+    }
+  ],
+  "paths": {
+    "/v1/capture": {
+      "post": {
+        "operationId": "capture",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaptureRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_CONFLICT"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large (INVALID)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "BUDGET_EXCEEDED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_BUDGET_EXCEEDED"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INTERNAL_ERROR"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PROVIDER_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_PROVIDER_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/recall": {
+      "post": {
+        "operationId": "recall",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecallRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecallOutput"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_CONFLICT"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large (INVALID)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "BUDGET_EXCEEDED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_BUDGET_EXCEEDED"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INTERNAL_ERROR"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PROVIDER_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_PROVIDER_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/cite": {
+      "post": {
+        "operationId": "cite",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CiteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CiteOutput"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_CONFLICT"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large (INVALID)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "BUDGET_EXCEEDED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_BUDGET_EXCEEDED"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INTERNAL_ERROR"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PROVIDER_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_PROVIDER_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/record-work": {
+      "post": {
+        "operationId": "recordWork",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordWorkRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkLogEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_CONFLICT"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large (INVALID)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "BUDGET_EXCEEDED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_BUDGET_EXCEEDED"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INTERNAL_ERROR"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PROVIDER_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_PROVIDER_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/correct": {
+      "post": {
+        "operationId": "correct",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CorrectRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_CONFLICT"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large (INVALID)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "BUDGET_EXCEEDED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_BUDGET_EXCEEDED"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INTERNAL_ERROR"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PROVIDER_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_PROVIDER_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/record-decision": {
+      "post": {
+        "operationId": "recordDecision",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordDecisionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Decision"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_CONFLICT"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large (INVALID)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "BUDGET_EXCEEDED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_BUDGET_EXCEEDED"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INTERNAL_ERROR"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PROVIDER_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_PROVIDER_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/handoff": {
+      "post": {
+        "operationId": "handoff",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HandoffRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HandoffResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_CONFLICT"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large (INVALID)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "BUDGET_EXCEEDED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_BUDGET_EXCEEDED"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INTERNAL_ERROR"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PROVIDER_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_PROVIDER_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/list-reviews": {
+      "post": {
+        "operationId": "listReviews",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ListReviewsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_CONFLICT"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large (INVALID)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "BUDGET_EXCEEDED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_BUDGET_EXCEEDED"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INTERNAL_ERROR"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PROVIDER_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_PROVIDER_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/update-review": {
+      "post": {
+        "operationId": "updateReview",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateReviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Review"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_CONFLICT"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large (INVALID)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "BUDGET_EXCEEDED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_BUDGET_EXCEEDED"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INTERNAL_ERROR"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PROVIDER_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_PROVIDER_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "assignmentBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Read the assignment token from NMM_ASSIGNMENT_FILE (preferred) or NMM_ASSIGNMENT, never from a command-line argument. Send it in the Authorization: Bearer header of every HTTP request."
+      }
+    },
+    "schemas": {
+      "JsonValue": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "number"
+          },
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JsonValue"
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            }
+          }
+        ]
+      },
+      "Error_NOT_FOUND": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "const": "NOT_FOUND"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Error_INVALID": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "const": "INVALID"
+              },
+              "message": {
+                "$ref": "#/components/schemas/Error_NOT_FOUND/properties/error/properties/message"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Error_CONFLICT": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "const": "CONFLICT"
+              },
+              "message": {
+                "$ref": "#/components/schemas/Error_NOT_FOUND/properties/error/properties/message"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Error_BUDGET_EXCEEDED": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "const": "BUDGET_EXCEEDED"
+              },
+              "message": {
+                "$ref": "#/components/schemas/Error_NOT_FOUND/properties/error/properties/message"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Error_PROVIDER_UNAVAILABLE": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "const": "PROVIDER_UNAVAILABLE"
+              },
+              "message": {
+                "$ref": "#/components/schemas/Error_NOT_FOUND/properties/error/properties/message"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Error_INTERNAL_ERROR": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "const": "INTERNAL_ERROR"
+              },
+              "message": {
+                "$ref": "#/components/schemas/Error_NOT_FOUND/properties/error/properties/message"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "CaptureRequest": {
+        "type": "object",
+        "properties": {
+          "sourceKind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "payload": {
+            "$ref": "#/components/schemas/JsonValue"
+          },
+          "requestKey": {
+            "type": "string",
+            "minLength": 1
+          },
+          "previous": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+              },
+              "revision": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "id",
+              "revision"
+            ],
+            "additionalProperties": false
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "level": {
+                    "type": "string",
+                    "const": "company"
+                  },
+                  "companyId": {
+                    "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+                  }
+                },
+                "required": [
+                  "level",
+                  "companyId"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "level": {
+                    "type": "string",
+                    "const": "team"
+                  },
+                  "companyId": {
+                    "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+                  },
+                  "teamId": {
+                    "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+                  }
+                },
+                "required": [
+                  "level",
+                  "companyId",
+                  "teamId"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "level": {
+                    "type": "string",
+                    "const": "project"
+                  },
+                  "companyId": {
+                    "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+                  },
+                  "teamId": {
+                    "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+                  },
+                  "projectId": {
+                    "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+                  }
+                },
+                "required": [
+                  "level",
+                  "companyId",
+                  "teamId",
+                  "projectId"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "sourceKind",
+          "payload",
+          "requestKey"
+        ],
+        "additionalProperties": false
+      },
+      "CaptureResult": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "captured",
+              "corrected"
+            ]
+          }
+        },
+        "required": [
+          "ref",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "RecallRequest": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tokenBudget": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "additionalProperties": false
+      },
+      "RecallOutput": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "tokensUsed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cards": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "evidenceRefs": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+                      },
+                      "revision": {
+                        "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/revision"
+                      },
+                      "locator": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "revision",
+                      "locator"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "overviewRef": {
+                  "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+                }
+              },
+              "required": [
+                "evidenceRefs"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "omittedRefs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items"
+            }
+          },
+          "credentials": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "handle": {
+                  "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+                },
+                "name": {
+                  "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                },
+                "scope": {
+                  "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+                },
+                "allowedUses": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "tool": {
+                        "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                      },
+                      "actions": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                        }
+                      }
+                    },
+                    "required": [
+                      "tool",
+                      "actions"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "usageNotes": {
+                  "type": "string"
+                },
+                "owner": {
+                  "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                },
+                "storage": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "local"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "external"
+                        },
+                        "reference": {
+                          "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "reference"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "rotationDate": {
+                  "type": "string"
+                },
+                "lastUsedAt": {
+                  "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
+                }
+              },
+              "required": [
+                "handle",
+                "name",
+                "scope",
+                "allowedUses",
+                "usageNotes",
+                "owner",
+                "storage"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "text",
+          "tokensUsed",
+          "cards",
+          "omittedRefs",
+          "credentials"
+        ],
+        "additionalProperties": false
+      },
+      "CiteRequest": {
+        "type": "object",
+        "properties": {
+          "evidenceRef": {
+            "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items"
+          },
+          "asOf": {
+            "type": "object",
+            "properties": {
+              "validPeriod": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
+                  },
+                  "end": {
+                    "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
+                  }
+                },
+                "required": [
+                  "start",
+                  "end"
+                ],
+                "additionalProperties": false
+              },
+              "recordedAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "additionalProperties": false
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          }
+        },
+        "required": [
+          "evidenceRef"
+        ],
+        "additionalProperties": false
+      },
+      "CiteOutput": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "revision": {
+            "type": "integer",
+            "exclusiveMinimum": 0
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          },
+          "recordedAt": {
+            "type": "string"
+          },
+          "predecessor": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "contentKind": {
+            "type": "string",
+            "enum": [
+              "payload",
+              "attachment",
+              "tombstone"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "scope",
+          "recordedAt",
+          "hash",
+          "contentKind",
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "RecordWorkRequest": {
+        "type": "object",
+        "properties": {
+          "done": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecallRequest/properties/task"
+            }
+          },
+          "open": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecallRequest/properties/task"
+            }
+          },
+          "nextSessionNotes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecallRequest/properties/task"
+            }
+          },
+          "referencedRecords": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+            }
+          },
+          "projectId": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          }
+        },
+        "required": [
+          "done",
+          "open",
+          "nextSessionNotes",
+          "referencedRecords"
+        ],
+        "additionalProperties": false
+      },
+      "WorkLogEntry": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "assignmentId": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          },
+          "projectId": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "author": {
+            "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+          },
+          "recordedAt": {
+            "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
+          },
+          "done": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+            }
+          },
+          "open": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+            }
+          },
+          "nextSessionNotes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+            }
+          },
+          "referencedRecords": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "assignmentId",
+          "scope",
+          "projectId",
+          "recordedAt",
+          "done",
+          "open",
+          "nextSessionNotes",
+          "referencedRecords"
+        ],
+        "additionalProperties": false
+      },
+      "CorrectRequest": {
+        "type": "object",
+        "properties": {
+          "sourceKind": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/sourceKind"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/JsonValue"
+          },
+          "requestKey": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/requestKey"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          }
+        },
+        "required": [
+          "sourceKind",
+          "payload",
+          "requestKey",
+          "previous"
+        ],
+        "additionalProperties": false
+      },
+      "RecordDecisionRequest": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "$ref": "#/components/schemas/RecallRequest/properties/task"
+          },
+          "evidenceRefs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+            }
+          },
+          "condition": {
+            "type": "object",
+            "properties": {
+              "metric": {
+                "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+              },
+              "subject": {
+                "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+              },
+              "operator": {
+                "type": "string",
+                "enum": [
+                  ">=",
+                  ">",
+                  "<=",
+                  "<",
+                  "==",
+                  "between"
+                ]
+              },
+              "value": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "items": false
+                  }
+                ]
+              },
+              "units": {
+                "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+              },
+              "period": {
+                "$ref": "#/components/schemas/CiteRequest/properties/asOf/properties/validPeriod"
+              },
+              "aggregation": {
+                "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+              }
+            },
+            "required": [
+              "metric",
+              "subject",
+              "operator",
+              "value",
+              "units",
+              "period"
+            ],
+            "additionalProperties": false
+          },
+          "alternatives": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecallRequest/properties/task"
+            }
+          },
+          "action": {
+            "$ref": "#/components/schemas/RecallRequest/properties/task"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          }
+        },
+        "required": [
+          "owner",
+          "evidenceRefs",
+          "alternatives",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "Decision": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/revision"
+          },
+          "recordedAt": {
+            "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+          },
+          "action": {
+            "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+          },
+          "condition": {
+            "$ref": "#/components/schemas/RecordDecisionRequest/properties/condition"
+          },
+          "evidenceRefs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+            }
+          },
+          "alternatives": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "scope",
+          "revision",
+          "recordedAt",
+          "owner",
+          "status",
+          "action",
+          "evidenceRefs",
+          "alternatives"
+        ],
+        "additionalProperties": false
+      },
+      "HandoffRequest": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          }
+        },
+        "additionalProperties": false
+      },
+      "HandoffResult": {
+        "type": "object",
+        "properties": {
+          "decisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Decision"
+            }
+          },
+          "stalePremises": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+            }
+          },
+          "openQuestions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "openWork": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "workLog": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkLogEntry"
+            }
+          },
+          "pendingUpdate": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "decisions",
+          "stalePremises",
+          "openQuestions",
+          "openWork",
+          "workLog",
+          "pendingUpdate"
+        ],
+        "additionalProperties": false
+      },
+      "ListReviewsRequest": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "open",
+              "acknowledged",
+              "resolved",
+              "superseded"
+            ]
+          },
+          "owner": {
+            "$ref": "#/components/schemas/RecallRequest/properties/task"
+          },
+          "escalationLevel": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReviewList": {
+        "type": "array",
+        "items": {
+          "$ref": "#/components/schemas/Review"
+        }
+      },
+      "UpdateReviewRequest": {
+        "type": "object",
+        "properties": {
+          "reviewId": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "action": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "acknowledge"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "resolve"
+                  },
+                  "outcome": {
+                    "type": "string",
+                    "enum": [
+                      "proceed",
+                      "revise",
+                      "cancel"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "outcome"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "reassign"
+                  },
+                  "owner": {
+                    "$ref": "#/components/schemas/RecallRequest/properties/task"
+                  }
+                },
+                "required": [
+                  "type",
+                  "owner"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          }
+        },
+        "required": [
+          "reviewId",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "Review": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          },
+          "decisionId": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "condition": {
+            "$ref": "#/components/schemas/RecordDecisionRequest/properties/condition"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ListReviewsRequest/properties/state"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/UpdateReviewRequest/properties/action/anyOf/1/properties/outcome"
+          },
+          "supersededBy": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+          },
+          "supersededReason": {
+            "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "triggeringRevision": {
+                  "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+                },
+                "reason": {
+                  "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                },
+                "recordedAt": {
+                  "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
+                }
+              },
+              "required": [
+                "triggeringRevision",
+                "reason",
+                "recordedAt"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "owner": {
+            "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+          },
+          "escalationLevel": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "deadline": {
+            "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
+          }
+        },
+        "required": [
+          "id",
+          "scope",
+          "decisionId",
+          "state",
+          "entries",
+          "owner",
+          "escalationLevel",
+          "deadline"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

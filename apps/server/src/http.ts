@@ -22,6 +22,8 @@ export const DEFAULT_HTTP_LIMITS: Readonly<HttpLimits> = Object.freeze({
   requestTimeout: 30_000,
 });
 
+export const HTTP_METHOD = 'POST' as const;
+
 export const HTTP_ROUTES: Readonly<Record<ServerOperationName, string>> = Object.freeze({
   capture: '/v1/capture',
   recall: '/v1/recall',
@@ -200,7 +202,7 @@ export async function startHttpServer(
         throw new MemoryError('NOT_FOUND');
       }
       const pathname = new URL(req.url ?? '/', `http://${LOOPBACK_HOST}`).pathname;
-      const operation = req.method === 'POST' ? ROUTE_TO_OPERATION.get(pathname) : undefined;
+      const operation = req.method === HTTP_METHOD ? ROUTE_TO_OPERATION.get(pathname) : undefined;
       if (!operation) {
         throw new MemoryError('NOT_FOUND');
       }
