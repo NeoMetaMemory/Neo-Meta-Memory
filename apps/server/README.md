@@ -113,7 +113,7 @@ Example standard stdio config (Claude Code live-agent acceptance has not yet bee
       "type": "stdio",
       "command": "node",
       "args": [
-        "C:/path/to/Neo-Meta-Memory/apps/server/nmm-server.cjs",
+        "<repo>/apps/server/nmm-server.cjs",
         "mcp"
       ],
       "env": {
@@ -138,15 +138,12 @@ Add to `~/.codex/config.toml` (or pass inline with `-c`). Replace `<repo>` and `
 ```toml
 [mcp_servers.neo-memory]
 command = "node"
-args = ["C:/path/to/Neo-Meta-Memory/apps/server/nmm-server.cjs", "mcp"]
+args = ["<repo>/apps/server/nmm-server.cjs", "mcp"]
 env = { NMM_DATA_DIR = "<data-dir>", NMM_ASSIGNMENT_FILE = "<data-dir>/assignment.token" }
-default_tools_approval_mode = "approve"
 default_tools_approval_mode = "approve"
 ```
 
 The [T14 real-agent run](../../docs/milestones/m1-t14/README.md) requires the server-specific approval setting above for MCP write tools such as `memory_record_work` under `approval_policy=never`. The server still enforces the assignment's operations and scope. Use absolute paths to the checkout and data directory.
-
-The [T14 acceptance record](../../docs/milestones/m1-t14/README.md) shows that Codex with `approval_policy=never` required this server-specific setting to record work. The assignment still enforces its allowed operations.
 
 Keep the assignment file private. Never put the token itself in command arguments, including Codex `-c` overrides; pass only its file path.
 
@@ -155,8 +152,7 @@ Or run `codex.cmd exec` with inline overrides:
 ```powershell
 codex.cmd exec `
   -c 'mcp_servers.neo-memory.command="node"' `
-  -c 'mcp_servers.neo-memory.args=["C:/path/to/Neo-Meta-Memory/apps/server/nmm-server.cjs","mcp"]' `
-  -c 'mcp_servers.neo-memory.default_tools_approval_mode="approve"' `
+  -c 'mcp_servers.neo-memory.args=["<repo>/apps/server/nmm-server.cjs","mcp"]' `
   -c 'mcp_servers.neo-memory.env_vars=["NMM_DATA_DIR","NMM_ASSIGNMENT_FILE"]' `
   -c 'mcp_servers.neo-memory.default_tools_approval_mode="approve"' `
   "Capture or cite the campaign report using memory tools."
