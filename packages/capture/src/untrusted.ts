@@ -4,22 +4,41 @@ import { scanJsonSecrets, scanSecrets } from './secrets.js';
 
 export type SourceProvenance = Pick<SourceRevision, 'id' | 'revision' | 'scope' | 'sourceKind' | 'author' | 'recordedAt'>;
 
-/** Detect compatibility forms without normalizing unrelated source text. */
+// UTS #39 confusables (18.0.0) whose single-character skeleton is a delimiter,
+// plus visual bracket punctuation used as alternative source/citation markers.
+// Compatibility forms are covered structurally by NFKC below.
+const delimiterSkeletons = /[\u2039\u203A\u276E\u276F\u02C2\u02C3\u{1D236}\u{1D237}\u2D66\u1438\u1433\u16B2\u{16AEC}\u{1032D}\u{16F3F}\u{1F672}\u{1F674}\u{1F675}\uA778]/u;
+const visualBrackets = /[\u00AB\u00BB\u2329\u232A\u3008-\u300B\u3010\u3011\u3014-\u301B\u27E6-\u27EF\u276C-\u2775\u2983-\u2998\u2308-\u230B]/u;
+const delimiters = '<>[]@&';
+
+function numericReference(character: string): string {
+  const code = character.codePointAt(0)!;
+  return code <= 0x7F ? '&#' + code + ';' : '&#x' + code.toString(16).toUpperCase() + ';';
+}
+
+/** Escape original delimiter code points without normalizing source text. */
 export function escapeUntrustedText(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replace(/[\p{Ps}\p{Pe}<>＜＞﹤﹥]/gu, character => {
+  return text.replace(/\p{Ps}(\s*\p{N}+\s*)\p{Pe}|./gsu, (segment, digits: string | undefined) => {
+    // Retain the original numeric-citation protection for other paired punctuation.
+    if (digits !== undefined && /^\s*\p{Nd}+\s*$/u.test(digits.normalize('NFKC'))) {
+      const characters = [...segment];
+      return numericReference(characters[0]!) + digits + numericReference(characters.at(-1)!);
+    }
+    return [...segment].map(character => {
       const normalized = character.normalize('NFKC');
-      if (normalized === '<') return '&lt;';
-      if (normalized === '>') return '&gt;';
-      return character;
-    })
-    .replace(/\p{Ps}(\s*\p{N}+\s*)\p{Pe}/gu, (citation, digits: string) =>
-      /^\s*\p{Nd}+\s*$/u.test(digits.normalize('NFKC')) ? '&#91;' + digits + '&#93;' : citation)
-    .replace(/[@＠﹫][\p{L}\p{M}\p{N}\p{Pd}-]+/gu, marker => {
-      const normalized = marker.normalize('NFKC');
-      return /^@nmm-meta/i.test(normalized) ? '&#64;' + normalized.slice(1) : marker;
-    });
+      return (normalized.length === 1 && delimiters.includes(normalized)) ||
+        delimiterSkeletons.test(character) || visualBrackets.test(character) || visualBrackets.test(normalized)
+        ? numericReference(character) : character;
+    }).join('');
+  });
+}
+
+/** Recover source data from escaped text only, in one pass. Never decode an entire wrapper. */
+export function unescapeContent(text: string): string {
+  return text.replace(/&#(?:x([0-9A-F]+)|([0-9]+));/g, (entity, hex: string | undefined, decimal: string | undefined) => {
+    const code = hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(decimal!, 10);
+    return code <= 0x10FFFF ? String.fromCodePoint(code) : entity;
+  });
 }
 
 /** Inspect raw text and decoded JSON leaves (including credential-named properties). */
