@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import {
   activeClaimSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
   reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema, normalizeCondition,
+  compareTimestamps, isValidTimestamp, validPeriodSchema,
 } from '@nmm/contracts';
 import type {
   AsOf, AuditEvent, Claim, Condition, Decision, Event, EvidenceRef, OperationContext, RecordRef,
@@ -30,7 +31,11 @@ function required<T>(value: T | undefined): T {
 function conflict(): never { throw new MemoryError('CONFLICT'); }
 function invalid(): never { throw new MemoryError('INVALID', 'Invalid storage input'); }
 function overlaps(a: ValidPeriod, b: ValidPeriod): boolean {
-  return Date.parse(a.start) < Date.parse(b.end) && Date.parse(b.start) < Date.parse(a.end);
+  return compareTimestamps(a.start, b.end) < 0 && compareTimestamps(b.start, a.end) < 0;
+}
+function validateAsOf(query: AsOf): void {
+  if (query.recordedAt !== undefined && !isValidTimestamp(query.recordedAt)) invalid();
+  if (query.validPeriod !== undefined) parse(validPeriodSchema, query.validPeriod);
 }
 function auditScope(id: string): Scope { return { level: 'company', companyId: companyId(id) }; }
 function assignmentAuthor(assignment: OperationContext['assignment']): SourceRevision['author'] {
@@ -182,8 +187,9 @@ export class LibsqlStorage implements StorageProvider {
 
   async cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision> {
     const source = await this.getRevision(context, evidenceRef);
-    if (asOf?.recordedAt && Date.parse(source.recordedAt) > Date.parse(asOf.recordedAt)) throw new MemoryError('NOT_FOUND');
-    if (asOf?.validPeriod || asOf?.recordedAt) {
+    if (asOf) validateAsOf(asOf);
+    if (asOf?.recordedAt !== undefined && compareTimestamps(source.recordedAt, asOf.recordedAt) > 0) throw new MemoryError('NOT_FOUND');
+    if (asOf?.validPeriod || asOf?.recordedAt !== undefined) {
       const refersToEvidence = (claim: ActiveClaim) => claim.evidence.id === source.id &&
         claim.evidence.revision === source.revision && claim.evidence.locator === evidenceRef.locator;
       const claims = await this.queryClaims(context, asOf);
@@ -216,12 +222,13 @@ export class LibsqlStorage implements StorageProvider {
 
   async queryClaims(context: OperationContext, query: ClaimQuery = {}): Promise<ActiveClaim[]> {
     const { db, scope } = await this.scoped(context);
+    validateAsOf(query);
     return db.run(async () => (await db.list<StoredClaim>('claims', scope))
       .filter((claim): claim is ActiveClaim => !isRedacted(claim))
       .filter(claim => (query.metric === undefined || query.metric === claim.metric)
         && (query.subject === undefined || query.subject === claim.subject)
         && (query.validPeriod === undefined || overlaps(claim.validPeriod, query.validPeriod))
-        && (query.recordedAt === undefined || Date.parse(claim.recordedAt) <= Date.parse(query.recordedAt))));
+        && (query.recordedAt === undefined || compareTimestamps(claim.recordedAt, query.recordedAt) <= 0)));
   }
 
   /** Read all scoped revisions, including value-free tombstones, for lineage-aware evaluation. */

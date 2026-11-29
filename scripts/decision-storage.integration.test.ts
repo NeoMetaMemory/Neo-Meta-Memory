@@ -169,4 +169,41 @@ describe('encrypted storage and decision-review integration', () => {
     await expect(store.redact(foreign, { id: randomUUID(), revision: 1 }, 'privacy')).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 
+
+  it('I03 preserves exact recorded-time and period boundaries in claims and citation queries', async () => {
+    const recordedAt = '2026-11-29T08:00:00.0000000009Z';
+    const earlier = '2026-11-29T08:00:00.0000000008Z';
+    const validPeriod = { start: '2026-11-01T00:00:00.0000000009Z', end: '2026-11-01T00:00:00.0000000011Z' };
+    const { claim, source } = await capture(9, { recordedAt, validPeriod });
+    const ref = claim.evidence;
+    expect(await store.queryClaims(ctx, { recordedAt: earlier })).toEqual([]);
+    await expect(store.cite(ctx, ref, { recordedAt: earlier })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(await store.queryClaims(ctx, { recordedAt })).toEqual([claim]);
+    expect(await store.cite(ctx, ref, { recordedAt })).toEqual(source);
+
+    const offset = '2026-11-30T08:00:00.0000000009+24:00';
+    expect(await store.queryClaims(ctx, { recordedAt: offset })).toEqual([claim]);
+    expect(await store.cite(ctx, ref, { recordedAt: offset })).toEqual(source);
+    const offsetRecord = await capture(8, { recordedAt: '2026-11-30T08:00+24:00' });
+    expect(await store.queryClaims(ctx, { recordedAt: '2026-11-29T08:00:00Z' })).toEqual([offsetRecord.claim]);
+    expect(await store.cite(ctx, offsetRecord.claim.evidence, { recordedAt: '2026-11-29T08:00:00Z' })).toEqual(offsetRecord.source);
+
+    const touching = { start: '2026-11-01T00:00:00.0000000008Z', end: validPeriod.start };
+    const overlapping = { start: '2026-11-01T00:00:00.0000000008Z', end: '2026-11-01T00:00:00.0000000010Z' };
+    expect(await store.queryClaims(ctx, { validPeriod: touching })).not.toContainEqual(claim);
+    expect(await store.queryClaims(ctx, { validPeriod: overlapping })).toContainEqual(claim);
+    await expect(store.cite(ctx, ref, { validPeriod: touching })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(await store.cite(ctx, ref, { validPeriod: overlapping })).toEqual(source);
+
+    for (const invalid of ['', 'not a timestamp', '2026-02-30T00:00:00Z']) {
+      await expect(store.queryClaims(ctx, { recordedAt: invalid })).rejects.toMatchObject({ code: 'INVALID' });
+      await expect(store.cite(ctx, ref, { recordedAt: invalid })).rejects.toMatchObject({ code: 'INVALID' });
+      await expect(store.queryClaims(ctx, { validPeriod: { ...validPeriod, start: invalid } })).rejects.toMatchObject({ code: 'INVALID' });
+      await expect(store.cite(ctx, ref, { validPeriod: { ...validPeriod, end: invalid } })).rejects.toMatchObject({ code: 'INVALID' });
+    }
+    const reversed = { start: validPeriod.end, end: validPeriod.start };
+    await expect(store.queryClaims(ctx, { validPeriod: reversed })).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(store.cite(ctx, ref, { validPeriod: reversed })).rejects.toMatchObject({ code: 'INVALID' });
+  });
+
 });
