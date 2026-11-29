@@ -370,3 +370,62 @@ test('a fresh live lock blocks until the acquisition deadline without disturbing
     assert.equal(JSON.parse(readFileSync(join(dir, 'revocations.json'), 'utf8')).generation, 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+test('F3: the unverified scope hint is gone and a scoped verify never falls back to the token scope', async () => {
+  const auth = await import('../dist/index.js');
+  assert.equal(auth.readTokenScopeHint, undefined);
+  const { verifier, audits } = fixture();
+  const token = mint();
+  await assert.rejects(verifier.verify(token, 'read', undefined), error => error.code === 'NOT_FOUND');
+  assert.equal(audits.at(-1).reason, 'invalid_request');
+  await assert.rejects(verifier.verify(token, 'read', { level: 'project' }), error => error.code === 'NOT_FOUND');
+  assert.equal(audits.at(-1).reason, 'invalid_request');
+});
+test('F3: verifyOwnScope checks and returns the verified token project scope', async () => {
+  const { verifier, audits } = fixture();
+  const parent = mint(assignment({ operations: ['read', 'capture'], readScopes: [alternate] }));
+  const verified = await verifier.verifyOwnScope(parent, 'read');
+  assert.deepEqual(verified.scope, scope);
+  assert.equal(verified.assignment.projectId, projectId);
+  assert.deepEqual(audits.at(-1), { reason: 'allowed', allowed: true });
+  assert.deepEqual((await verifier.verifyOwnScope(parent, 'capture')).scope, scope);
+  // A narrowed token reports its own, narrowed project.
+  const child = narrow(parent, { project: second, operations: ['read'] });
+  const narrowed = await verifier.verifyOwnScope(child, 'read');
+  assert.deepEqual(narrowed.scope, alternate);
+  assert.equal(narrowed.assignment.projectId, second);
+  // The operation is still enforced, and an unknown operation is an invalid request.
+  await assert.rejects(verifier.verifyOwnScope(child, 'capture'), error => error.code === 'NOT_FOUND');
+  assert.equal(audits.at(-1).reason, 'scope_or_operation_denied');
+  await assert.rejects(verifier.verifyOwnScope(parent, 'bogus'), error => error.code === 'NOT_FOUND');
+  assert.equal(audits.at(-1).reason, 'invalid_request');
+});
+test('F3: verifyOwnScope denies expired, revoked and foreign-issuer tokens with the same public error', async () => {
+  const uniform = error => error.code === 'NOT_FOUND' && error.message === 'Not found';
+  const { verifier, revoked, audits } = fixture();
+  await assert.rejects(verifier.verifyOwnScope(mint(assignment({ expiresAt: expires(0) })), 'read'), uniform);
+  assert.equal(audits.at(-1).reason, 'expired');
+  const a = assignment();
+  const root = mint(a), child = narrow(root, { operations: ['read'] });
+  await verifier.verifyOwnScope(root, 'read');
+  revoked.revoke(a.id);
+  await assert.rejects(verifier.verifyOwnScope(root, 'read'), uniform);
+  await assert.rejects(verifier.verifyOwnScope(child, 'read'), uniform);
+  assert.equal(audits.at(-1).reason, 'revoked');
+  // Issuer unknown to the registry.
+  const unknown = fixture({ register: false });
+  await assert.rejects(unknown.verifier.verifyOwnScope(mint(), 'read'), uniform);
+  assert.equal(unknown.audits.at(-1).reason, 'issuer_unregistered');
+  // Token signed by a different key under a registered issuer id: the embedded key is not trusted.
+  const stranger = generateIssuerKey();
+  const forged = issueAssignment(assignment(), stranger);
+  const { verifier: strict, audits: strictAudits } = fixture();
+  await assert.rejects(strict.verifyOwnScope(forged, 'read'), uniform);
+  assert.equal(strictAudits.at(-1).reason, 'issuer_key_mismatch');
+  // Issuer registered, but not for the token company.
+  const other = randomUUID();
+  const foreign = fixture();
+  await assert.rejects(foreign.verifier.verifyOwnScope(mint(assignment({ companyId: other })), 'read'), uniform);
+  assert.equal(foreign.audits.at(-1).reason, 'issuer_company_denied');
+  // Garbage never yields a scope.
+  await assert.rejects(verifier.verifyOwnScope('nmm1.not.a.token', 'read'), uniform);
+});
