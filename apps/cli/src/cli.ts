@@ -66,16 +66,29 @@ function bearer(value: string | undefined): string {
 }
 const string = { type: 'string' } as const;
 const globalOptions = { 'data-dir': string };
+function initializeOwner(directory: string) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (!lstatSync(directory).isDirectory() || readdirSync(directory).length !== 0) throw new Error('Data directory must be empty');
+  protectDirectory(directory);
+  const keyDir = join(directory, 'owner');
+  mkdirSync(keyDir, { mode: 0o700 });
+  protectDirectory(keyDir);
+  const keys = { id: randomUUID(), ...generateIssuerKey() };
+  writeFileSync(join(keyDir, 'issuer.json'), JSON.stringify(keys) + '\n', { mode: 0o600, flag: 'wx' });
+  initializeJsonStores(directory);
+  return keys;
+}
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 0 || argv.includes('-h') || argv.includes('--help')) {
     console.log([
-      'Usage: nmm <issuer|assignment> <command> [options]',
+      'Usage: nmm <issuer|assignment|fixture> <command> [options]',
       '  issuer init | register --company ID [--id ID --public-key HEX] | revoke --id ID',
       '  assignment issue --company ID --team ID --project ID --role ROLE --ops OPS --budget N --ttl DURATION [--subject SUBJECT]',
       '  assignment narrow [--project ID] [--ops OPS] [--budget N] [--ttl DURATION | --expires-at DATE]',
       '  assignment verify --op OP --company ID [--team ID] [--project ID]',
       '  assignment revoke --id ID',
+      '  fixture run --data-dir PATH [--json]',
       '  --data-dir PATH   --help, -h',
       '  Narrow and verify accept bearer input on stdin or --token.',
       '  Limits: NMM_MAX_TTL_SECONDS (2592000), NMM_MAX_BUDGET (1000000).',
@@ -84,6 +97,26 @@ async function main() {
   }
   const [group, command, ...args] = argv;
   const action = group + ' ' + command;
+  if (action === 'fixture run') {
+    const { values } = parseArgs({ args, options: { 'data-dir': string, json: { type: 'boolean' } }, strict: true, allowPositionals: false });
+    const directory = resolve(required(values['data-dir']));
+    const keys = initializeOwner(directory);
+    const { reportA, reportB, runM1Scenario, formatTrace } = await import('./fixture.js');
+    const { createMemoryRuntime } = await import('@nmm/server');
+    const companies = [reportA.scope.companyId, reportB.scope.companyId];
+    new JsonIssuerRegistry(directory).register({ id: keys.id, publicKey: keys.publicKey, companyIds: companies, status: 'active' });
+    writeFileSync(join(directory, 'companies.json'), JSON.stringify(Object.fromEntries(companies.map(id =>
+      [id, { sourceKinds: ['campaign-system'], ingestionRoles: ['ingestion'] }]))));
+    const runtime = await createMemoryRuntime({ dataDir: directory });
+    try {
+      const trace = await runM1Scenario(runtime.service, (scope, subject, operations) => issueAssignment(assignmentSchema.parse({
+        id: randomUUID(), issuerId: keys.id, subject, companyId: scope.companyId, teamId: scope.teamId,
+        projectId: scope.projectId, role: 'ingestion', operations, tokenBudget: 2000, expiresAt: expiry('1h'),
+      }), keys));
+      console.log(values.json ? JSON.stringify(trace, null, 2) : formatTrace(trace));
+    } finally { await runtime.close(); }
+    return;
+  }
   const options: Record<string, typeof string> = {
     'issuer init': {},
     'issuer register': { id: string, 'public-key': string, company: string },
@@ -98,15 +131,7 @@ async function main() {
   const { values } = parseArgs({ args, options: config, strict: true, allowPositionals: false });
   const directory = resolve(values['data-dir'] ?? process.env.NMM_DATA_DIR ?? join(homedir(), '.nmm'));
   if (action === 'issuer init') {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (!lstatSync(directory).isDirectory() || readdirSync(directory).length !== 0) throw new Error('Data directory must be empty');
-    protectDirectory(directory);
-    const keyDir = join(directory, 'owner');
-    mkdirSync(keyDir, { mode: 0o700 });
-    protectDirectory(keyDir);
-    const keys = { id: randomUUID(), ...generateIssuerKey() };
-    writeFileSync(join(keyDir, 'issuer.json'), JSON.stringify(keys) + '\n', { mode: 0o600, flag: 'wx' });
-    initializeJsonStores(directory);
+    const keys = initializeOwner(directory);
     console.log(keys.publicKey);
     return;
   }

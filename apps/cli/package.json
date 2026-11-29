@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@nmm/auth": "workspace:*",
-    "@nmm/contracts": "workspace:*"
+    "@nmm/contracts": "workspace:*",
+    "@nmm/server": "workspace:*"
   }
 }

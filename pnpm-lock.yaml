@@ -184,6 +184,9 @@ importers:
       '@nmm/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@nmm/server':
+        specifier: workspace:*
+        version: link:../server
 
   apps/recall:
     dependencies:
