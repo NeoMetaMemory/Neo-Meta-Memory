@@ -1,0 +1,10 @@
+{
+  "name": "nmm-assignment-tokens-spike",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-wasm-modules --test assignment.test.mjs",
+    "bench": "node --experimental-wasm-modules benchmark.mjs"
+  },
+  "dependencies": {"@biscuit-auth/biscuit-wasm": "0.6.0"}
+}
