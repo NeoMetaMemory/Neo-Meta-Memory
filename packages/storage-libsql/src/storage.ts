@@ -49,8 +49,9 @@ interface Checkpoint { consumer: string; eventId: string }
 interface StoredEntry { reviewId: string; decisionId: string; conditionKey: string; entry: ReviewEntry }
 export interface ConsumerCapability { claimCheckpoint(scope: Scope, eventId: string): Promise<boolean>; markProcessed(scope: Scope, eventId: string): Promise<void> }
 export interface StorageOptions {
-  /** Retained for caller compatibility; source kind alone cannot authorize agent confirmation. */
+  /** Company policy supplied by the trusted composition root. */
   systemOfRecordKinds?: (companyId: string) => readonly string[];
+  ingestionRoles?: (companyId: string) => readonly string[];
   /** Identity is injected by the trusted host at composition time. */
   systemCaptureCapability?: object;
   restoreVerificationTimeoutMs?: number;
@@ -135,6 +136,7 @@ export class LibsqlStorage implements StorageProvider {
     const systemAllowed = attestation !== undefined && attestation === this.#systemCaptureCapability &&
       context.assignment.operations.includes('capture') &&
       this.options.systemOfRecordKinds?.(context.scope.companyId).includes(source.sourceKind) &&
+      this.options.ingestionRoles?.(context.scope.companyId).includes(context.assignment.role) &&
       source.sourceKind !== 'agent-note' && source.payload !== null && typeof source.payload === 'object' &&
       !Array.isArray(source.payload) && source.payload.format === 'campaign-report';
     if (canonical(source.author) !== canonical(author)) invalid();

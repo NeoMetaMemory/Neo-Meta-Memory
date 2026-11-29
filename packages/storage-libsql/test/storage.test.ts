@@ -695,6 +695,7 @@ describe('encrypted libSQL storage', () => {
     const capability = Object.freeze(Object.create(null) as object);
     const trusted = new LibsqlStorage(directory, {
       systemOfRecordKinds: () => ['campaign-system'],
+      ingestionRoles: () => ['ingestion'],
       systemCaptureCapability: capability,
     });
     connections.push(trusted);
@@ -705,6 +706,9 @@ describe('encrypted libSQL storage', () => {
     await expect(trusted.capture(caller, source, fixture.event, 'unlisted-source', [claim], capability))
       .rejects.toMatchObject({ code: 'INVALID' });
     await expect(trusted.capture(caller, { ...source, sourceKind: 'campaign-system' }, fixture.event,
+      'unlisted-role', [claim], capability)).rejects.toMatchObject({ code: 'INVALID' });
+    const ingestion = { ...caller, assignment: { ...caller.assignment, role: 'ingestion' } };
+    await expect(trusted.capture(ingestion, { ...source, sourceKind: 'campaign-system' }, fixture.event,
       'interpretation', [{ ...claim, type: 'interpretation' }], capability)).rejects.toMatchObject({ code: 'INVALID' });
     expect(await store.listSources(ctx)).toEqual([]);
   });

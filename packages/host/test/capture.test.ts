@@ -20,7 +20,7 @@ function input(name: string, requestKey = randomUUID()): CaptureInput {
 function context(scope: Scope): OperationContext {
   if (scope.level !== 'project') throw new Error('Project required');
   return { scope, assignment: {
-    id: randomUUID(), issuerId: randomUUID(), subject: 'capture-worker', role: 'worker',
+    id: randomUUID(), issuerId: randomUUID(), subject: 'capture-worker', role: 'ingestion',
     companyId: scope.companyId, teamId: scope.teamId, projectId: scope.projectId,
     operations: ['read', 'capture', 'correct'], tokenBudget: 1000, expiresAt: '2030-01-01T00:00:00Z',
   } };
@@ -36,7 +36,7 @@ describe('host capture pipeline', () => {
     directory = mkdtempSync(join(tmpdir(), 'nmm-host-capture-'));
     ctx = context(fixture('company-a-april').scope);
     foreign = context(fixture('company-b-april').scope);
-    host = createCaptureHost(directory, { [ctx.scope.companyId]: ['campaign-system', 'agent-note'] });
+    host = createCaptureHost(directory, { [ctx.scope.companyId]: { sourceKinds: ['campaign-system', 'agent-note'], ingestionRoles: ['ingestion'] } });
     for (const caller of [ctx, foreign]) {
       await host.storage.initializeCompany(caller.scope.companyId);
       host.registerScope(caller.scope);
@@ -66,6 +66,17 @@ describe('host capture pipeline', () => {
     expect(await host.storage.readOutbox(ctx, 'review')).toEqual([{
       id: expect.any(String), type: 'source.captured', version: 1, scope: ctx.scope, recordRef: result.ref,
     }]);
+  });
+
+  it('keeps self-declared system reports proposed for ordinary agents and rejects request policy overrides', async () => {
+    const agent = { ...ctx, assignment: { ...ctx.assignment, role: 'worker' } };
+    const report = input('company-a-april');
+    const forged = { ...report, payload: { ...(report.payload as object), value: 999 } };
+    await expect(host.registry.capture(agent, { ...forged, systemOfRecord: { sourceKinds: ['campaign-system'], ingestionRoles: ['worker'] } } as CaptureInput)).rejects.toMatchObject({ code: 'INVALID' });
+    await host.registry.capture(agent, forged);
+    expect(await host.storage.queryClaims(ctx)).toEqual([expect.objectContaining({
+      value: 999, trustStatus: 'proposed', author: { kind: 'agent', subject: agent.assignment.subject, assignmentId: agent.assignment.id },
+    })]);
   });
 
   it('T3 corrects atomically, retains exact historical evidence and deduplicates both request types', async () => {

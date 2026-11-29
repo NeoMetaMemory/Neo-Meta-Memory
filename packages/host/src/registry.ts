@@ -88,6 +88,7 @@ export interface CaptureTrust {
   readonly deterministicProvider: ProviderMap['capture'];
   readonly storage: ProviderMap['storage'];
   readonly systemOfRecordKinds: (companyId: string) => readonly string[];
+  readonly ingestionRoles: (companyId: string) => readonly string[];
 }
 
 export class ProviderRegistry {
@@ -420,6 +421,7 @@ export class ProviderRegistry {
       const drafts = await this.facade(captureEntry, 'capture').extract(requestContext, source);
       const eligible = deterministic && source.sourceKind !== 'agent-note' &&
         this.#captureTrust?.systemOfRecordKinds(scope.companyId).includes(source.sourceKind) &&
+        this.#captureTrust.ingestionRoles(scope.companyId).includes(grant.role) &&
         source.payload !== null && typeof source.payload === 'object' && !Array.isArray(source.payload) &&
         source.payload.format === 'campaign-report';
       const claims: ActiveClaim[] = drafts.map(draft => {
