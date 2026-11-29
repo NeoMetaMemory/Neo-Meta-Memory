@@ -188,6 +188,12 @@ importers:
         specifier: ^3.25.76
         version: 3.25.76
 
+  packages/decision-review:
+    dependencies:
+      '@nmm/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
   packages/host:
     dependencies:
       '@nmm/contracts':
