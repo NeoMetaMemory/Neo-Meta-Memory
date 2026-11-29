@@ -224,6 +224,12 @@ importers:
         specifier: workspace:*
         version: link:../contracts
 
+  packages/handoff:
+    dependencies:
+      '@nmm/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
   packages/host:
     dependencies:
       '@nmm/capture':

@@ -198,6 +198,7 @@ export const workLogEntrySchema = z.object({
   assignmentId: idSchema,
   scope: scopeSchema,
   projectId: idSchema,
+  author: text.optional(),
   recordedAt: timestamp,
   done: z.array(text),
   open: z.array(text),

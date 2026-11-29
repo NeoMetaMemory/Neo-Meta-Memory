@@ -20,6 +20,9 @@
       "path": "./packages/decision-review"
     },
     {
+      "path": "./packages/handoff"
+    },
+    {
       "path": "./packages/retrieval-keyword"
     },
     {
