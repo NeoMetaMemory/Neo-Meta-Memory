@@ -1,0 +1,13 @@
+{
+  "name": "nmm-spike-r2",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "measure": "node measure-tokens.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "js-tiktoken": "^1.0.21"
+  }
+}
