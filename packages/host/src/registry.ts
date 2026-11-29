@@ -161,6 +161,8 @@ export class ProviderRegistry {
   private readonly scopes = new Map<string, Map<string, Registration>>();
   private readonly trusted: ReadonlyMap<string, TrustedProvider>;
   private readonly configurations = new Map<string, ScopeConfiguration>();
+  // M2 will replace this in-memory reconciliation marker with a durable outbox consumer.
+  private readonly pendingReviewReconciliation = new Set<string>();
   private readonly disableListeners = new Set<(scope: Scope, id: string) => void>();
 
   constructor(
@@ -454,6 +456,18 @@ export class ProviderRegistry {
     }
   }
 
+  private async reconcileAfterCapture(context: OperationContext, ref: { id: string; revision: number }): Promise<void> {
+    const key = scopeKey(context.scope);
+    try {
+      // Every successful capture, correction and receipt reconciles the scope, including pending failures.
+      await this.#captureTrust?.afterCapture?.(context, ref);
+      this.pendingReviewReconciliation.delete(key);
+    } catch {
+      this.pendingReviewReconciliation.add(key);
+      console.error('Post-capture review reconciliation failed; retry pending');
+    }
+  }
+
   /** The context is constructed by the host after verifying the signed assignment. */
   async capture(context: OperationContext, input: CaptureInput): Promise<CaptureResult> {
     const assignment = assignmentSchema.safeParse(context.assignment);
@@ -491,7 +505,7 @@ export class ProviderRegistry {
       });
       const receipt = await this.runRequired(scope, 'storage', storage => storage.findCaptureReceipt(requestContext, request, source));
       if (receipt) {
-        await this.#captureTrust?.afterCapture?.(requestContext, receipt);
+        await this.reconcileAfterCapture(requestContext, receipt);
         return { ref: receipt, status: request.previous ? 'corrected' : 'captured' };
       }
       const captureEntries = this.entries(scope, 'capture');
@@ -519,7 +533,7 @@ export class ProviderRegistry {
       const saved = await this.#writeCapture(requestContext, source, event, request, claims,
         claims.some(claim => claim.author.kind === 'system') ? this.#captureTrust?.capability : undefined);
       const ref = { id: saved.id, revision: saved.revision };
-      await this.#captureTrust?.afterCapture?.(requestContext, ref);
+      await this.reconcileAfterCapture(requestContext, ref);
       return { ref, status: request.previous ? 'corrected' : 'captured' };
     });
   }
