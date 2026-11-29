@@ -160,6 +160,7 @@ export class MemoryService {
       const { assignment, scope } = await this.authorize(token, 'read', rawInput);
       const parsed = citeRequestSchema.safeParse(rawInput);
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid cite request');
+      await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
       const cleanAsOf: AsOf | undefined = parsed.data.asOf
         ? {
@@ -176,6 +177,7 @@ export class MemoryService {
       const { assignment, scope } = await this.authorize(token, 'read', rawInput);
       const parsed = recallRequestSchema.safeParse(rawInput);
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid recall request');
+      await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
       const budget = Math.min(parsed.data.tokenBudget ?? assignment.tokenBudget, assignment.tokenBudget);
       const result = await this.host.recall({ assignment, scope }, { task: parsed.data.task, tokenBudget: budget });
@@ -191,6 +193,7 @@ export class MemoryService {
       const { assignment, scope } = await this.authorize(token, 'record_work', rawInput);
       const parsed = recordWorkRequestSchema.safeParse(rawInput);
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid work log request');
+      await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
       const projectId = parsed.data.projectId ?? assignment.projectId;
       const entry: WorkInput = {
@@ -208,6 +211,7 @@ export class MemoryService {
       const { assignment, scope } = await this.authorize(token, 'read', rawInput);
       const parsed = handoffRequestSchema.safeParse(rawInput);
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid handoff request');
+      await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
       const projectId = parsed.data.projectId ?? (scope.level === 'project' ? scope.projectId : assignment.projectId);
       return this.host.handoff({ assignment, scope }, projectId);
@@ -219,6 +223,7 @@ export class MemoryService {
       const { assignment, scope } = await this.authorize(token, 'decide', rawInput);
       const parsed = recordDecisionRequestSchema.safeParse(rawInput);
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid decision request');
+      await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
       const decision: DecisionInput = {
         owner: parsed.data.owner,
@@ -236,6 +241,7 @@ export class MemoryService {
       const { assignment, scope } = await this.authorize(token, 'read', rawInput);
       const parsed = listReviewsRequestSchema.safeParse(rawInput);
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid listReviews request');
+      await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
       const filter: ReviewFilter = {
         ...(parsed.data.state !== undefined ? { state: parsed.data.state } : {}),
@@ -251,6 +257,7 @@ export class MemoryService {
       const { assignment, scope } = await this.authorize(token, 'review', rawInput);
       const parsed = updateReviewRequestSchema.safeParse(rawInput);
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid updateReview request');
+      await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
       return this.host.updateReview({ assignment, scope }, parsed.data.reviewId, parsed.data.action);
     })());

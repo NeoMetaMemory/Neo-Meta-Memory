@@ -69,17 +69,25 @@ async function main(): Promise<void> {
   }
 
   let closing = false;
+  const onSigInt = () => { void shutdown(); };
+  const onSigTerm = () => { void shutdown(); };
+  const onStdinEnd = () => { void shutdown(); };
+  const onStdinClose = () => { void shutdown(); };
   const shutdown = async () => {
     if (closing) return;
     closing = true;
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+    process.stdin.off('end', onStdinEnd);
+    process.stdin.off('close', onStdinClose);
     await running.close();
   };
 
-  process.once('SIGINT', () => { void shutdown().then(() => process.exit(0)); });
-  process.once('SIGTERM', () => { void shutdown().then(() => process.exit(0)); });
+  process.once('SIGINT', onSigInt);
+  process.once('SIGTERM', onSigTerm);
   if (mode === 'mcp' || mode === 'start') {
-    process.stdin.once('end', () => { void shutdown(); });
-    process.stdin.once('close', () => { void shutdown(); });
+    process.stdin.once('end', onStdinEnd);
+    process.stdin.once('close', onStdinClose);
   }
 }
 
