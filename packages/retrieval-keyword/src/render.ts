@@ -37,6 +37,10 @@ export interface RenderedRecall {
   omittedRefsTruncated?: true;
 }
 
+// Only the built-in JSON paths and numeric line locators are safe to expose
+// directly. Other provider-defined locators receive response-local opaque IDs.
+const safeLocator = /^(?:line [1-9][0-9]{0,14}|\$\.(?:value|text|notes\[(?:0|[1-9][0-9]{0,14})\]))(?![\s\S])/;
+
 function sourceText(item: RecallEvidence): string | undefined {
   if (item.source.payload !== undefined) {
     return typeof item.source.payload === 'string'
@@ -99,15 +103,28 @@ export function renderRecall(
   });
   const references: Record<number, EvidenceRef> = {};
   const numbers = new Map<string, number>();
-  // Reserve every omitted reference from the outset, including shared evidence.
-  const omitted = new Map<string, EvidenceRef>();
+  const safeRefs = new Map<string, EvidenceRef>();
+  const wrappedLocators = new Map<string, string>();
   for (const item of prepared) {
     for (const ev of item.ordered) {
-      // Exact locators are opaque structured data, but must pass secret scanning.
-      wrap(JSON.stringify(ev.ref), ev.source);
-      omitted.set(evidenceKey(ev.ref), ev.ref);
+      const key = evidenceKey(ev.ref);
+      const unsafe = !safeLocator.test(ev.ref.locator);
+      const ref = safeRefs.get(key) ?? {
+        id: ev.ref.id,
+        revision: ev.ref.revision,
+        locator: unsafe ? 'opaque:' + (wrappedLocators.size + 1) : ev.ref.locator,
+      };
+      // Scan the original reference even if the source or summary is omitted.
+      // For unsafe locators retain the escaped original only within its wrapper.
+      const wrapped = wrap(JSON.stringify(unsafe
+        ? { ...ev.ref, referenceLocator: ref.locator }
+        : ev.ref), ev.source);
+      safeRefs.set(key, ref);
+      if (unsafe && !wrappedLocators.has(key)) wrappedLocators.set(key, wrapped);
     }
   }
+  // Reserve every omitted reference from the outset, including shared evidence.
+  const omitted = new Map(safeRefs);
   const skipped = new Set<string>();
   const renderedDetails = new Set<string>();
   let context = '';
@@ -183,7 +200,7 @@ export function renderRecall(
       const existing = numbers.get(key) ?? pending.get(key)?.number;
       if (existing !== undefined) return '[' + existing + ']';
       const number = numbers.size + pending.size + 1;
-      pending.set(key, { number, ref });
+      pending.set(key, { number, ref: safeRefs.get(key)! });
       return '[' + number + ']';
     });
 
@@ -220,6 +237,11 @@ export function renderRecall(
         '@nmm-meta ' + claimMeta,
         wrap(claimBody, primary.source),
       ].join('\n');
+    }
+
+    for (const key of new Set(ordered.map(ev => evidenceKey(ev.ref)))) {
+      const wrapped = wrappedLocators.get(key);
+      if (wrapped !== undefined) block += '\n' + wrapped;
     }
 
     const nextRefs = { ...references };
@@ -260,13 +282,9 @@ export function renderRecall(
   }
 
   // No blocks fit. Preserve as many omission references as the envelope allows.
-  const allRefs = new Map<string, EvidenceRef>();
-  for (const item of prepared) {
-    for (const ev of item.ordered) allRefs.set(evidenceKey(ev.ref), ev.ref);
-  }
-  const remainingRefs = [...allRefs.values()];
+  const remainingRefs = [...safeRefs.values()];
   do {
-    const result = fits('', {}, remainingRefs.slice(), 0, remainingRefs.length < allRefs.size);
+    const result = fits('', {}, remainingRefs.slice(), 0, remainingRefs.length < safeRefs.size);
     if (result) return result;
   } while (remainingRefs.pop() !== undefined);
 
