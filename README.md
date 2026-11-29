@@ -176,15 +176,26 @@ Add to the project's `.mcp.json`:
 
 ### HTTP
 
-With the HTTP server running, use curl from PowerShell. Pass the authorization header through curl's standard-input configuration to keep the bearer out of process arguments.
+With the HTTP server running, send the bearer from the token file without putting it in any process arguments.
+
+PowerShell (in-process request):
 
 ```powershell
 $bearer = (Get-Content -LiteralPath $env:NMM_ASSIGNMENT_FILE -Raw).Trim()
-('header = "Authorization: Bearer ' + $bearer + '"') |
-  curl.exe --config - --request POST --header 'Content-Type: application/json' `
-    --data '{}' http://127.0.0.1:4310/v1/handoff
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:4310/v1/handoff `
+  -ContentType 'application/json' -Body '{}' -Headers @{ Authorization = "Bearer $bearer" }
 Remove-Variable bearer
 ```
+
+Bash (curl reads the header from its standard-input configuration):
+
+```bash
+printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '\r\n' < "$NMM_ASSIGNMENT_FILE")" |
+  curl -s --config - -X POST -H 'Content-Type: application/json' --data '{}' \
+    http://127.0.0.1:4310/v1/handoff
+```
+
+Piping a curl configuration from Windows PowerShell 5.1 does not work, because of how it encodes pipes to native programs. Use `Invoke-RestMethod` there.
 
 Keep issuer keys, data directories and bearer files private. Never paste tokens into prompts, command arguments, committed configuration or logs. Use stdin for assignment narrowing and verification. Revocation and MCP file rotation take effect on the next call.
 
