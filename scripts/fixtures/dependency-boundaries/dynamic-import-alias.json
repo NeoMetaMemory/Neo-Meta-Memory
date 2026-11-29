@@ -1,0 +1,12 @@
+{
+  "tsconfig": {
+    "compilerOptions": {
+      "paths": {
+        "@hidden/*": [
+          "../target/src/*"
+        ]
+      }
+    }
+  },
+  "source": "export const load = () => import('@hidden/index');\n"
+}

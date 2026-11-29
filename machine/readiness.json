@@ -12,7 +12,8 @@
       "id": "NMM-1",
       "milestone": "M0",
       "title": "Workspace scaffold, contracts package, host registry with manifest compatibility check",
-      "status": "in_progress"
+      "status": "review",
+      "note": "Merged after 12 review fixes (dd48423), pnpm check 44/44 on PM rerun. Awaiting independent re-check."
     },
     {
       "id": "NMM-2",
@@ -38,13 +39,14 @@
       "id": "NMM-5",
       "milestone": "M0",
       "title": "storage-libsql provider and schema from the NMM-3 spike; two company stores; offline start",
-      "status": "not_started"
+      "status": "in_progress"
     },
     {
       "id": "NMM-6",
       "milestone": "M1",
       "title": "Capture with secret scanner and deterministic campaign-report extraction",
-      "status": "not_started"
+      "status": "in_progress",
+      "note": "NMM-6a (fixtures, extractor, scanner, wrapper) on branch nmm-6-capture, in review."
     },
     {
       "id": "NMM-7",

@@ -1,0 +1,3 @@
+{
+  "source": "export const load = () => import('@nmm/target');\n"
+}

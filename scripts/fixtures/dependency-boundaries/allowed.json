@@ -1,0 +1,17 @@
+{
+  "dependencies": {
+    "@nmm/contracts": "workspace:*",
+    "alias": "file:../contracts"
+  },
+  "tsconfig": {
+    "compilerOptions": {
+      "paths": {
+        "@allowed/*": [
+          "../contracts/src/*"
+        ]
+      }
+    }
+  },
+  "source": "export const load = () => import('@allowed/index');\n",
+  "allowed": true
+}

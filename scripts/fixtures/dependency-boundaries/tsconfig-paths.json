@@ -1,0 +1,12 @@
+{
+  "tsconfig": {
+    "compilerOptions": {
+      "baseUrl": ".",
+      "paths": {
+        "@hidden/*": [
+          "../target/src/*"
+        ]
+      }
+    }
+  }
+}

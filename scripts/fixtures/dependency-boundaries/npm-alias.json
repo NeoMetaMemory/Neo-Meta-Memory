@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "alias": "npm:@nmm/target@^1.0.0"
+  }
+}
