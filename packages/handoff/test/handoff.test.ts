@@ -883,6 +883,7 @@ describe('handoff audit regressions (F1-F11, F8 timestamp order)', () => {
       ...baseView,
       stalePremises: [{
         source: 'pending_premise',
+        scope: projectScope,
         ref: { id: sourceA, revision: 1 },
         recordedAt: '2026-05-03T09:00:00Z',
         reason: 'BigInt premise',
@@ -897,6 +898,7 @@ describe('handoff audit regressions (F1-F11, F8 timestamp order)', () => {
       ...baseView,
       stalePremises: [{
         source: 'pending_premise',
+        scope: projectScope,
         ref: { id: sourceA, revision: 1 },
         recordedAt: '2026-05-03T09:00:00Z',
         reason: 'Cyclic premise',
@@ -1095,5 +1097,221 @@ describe('handoff audit regressions (F1-F11, F8 timestamp order)', () => {
     expect(rendered).not.toContain('"value":300');
     expect(rendered).toContain('Task 25');
     expect(rendered).not.toContain('Task 5"');
+  });
+});
+
+describe('handoff re-check follow-ups (N1-N3)', () => {
+  const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+
+  function captureTexts(view: ReturnType<typeof buildHandoff>) {
+    const calls: Array<{ text: string; provenance: Parameters<UntrustedContentWrapper>[1] }> = [];
+    const rendered = renderHandoffPlainText(view, (text, provenance) => {
+      calls.push({ text, provenance });
+      return testUntrustedWrapper(text, provenance);
+    });
+    return { rendered, calls };
+  }
+
+  it('N1: accepts seconds-less timestamps on decisions, claims, premises and text items', () => {
+    const view = buildHandoff({
+      scopeFiltered: true,
+      projectScope,
+      decisions: [
+        makeDecision({ id: id(901), recordedAt: '2026-01-01T00:00Z' }),
+        makeDecision({ id: id(902), recordedAt: '2026-01-01T00:00Z' }),
+      ],
+      claims: [
+        makeClaim({ id: id(911), recordedAt: '2026-01-01T00:00Z' }),
+        makeClaim({ id: id(912), recordedAt: '2026-01-01T00:00Z' }),
+      ],
+      pendingPremises: [{
+        scope: projectScope,
+        claimRef: { id: sourceA, revision: 1 },
+        evidenceRef: { id: sourceA, revision: 1 },
+        value: 1,
+        units: 'count',
+        reason: 'changed',
+        recordedAt: '2026-01-01T00:00Z',
+      }],
+      openQuestions: [{
+        scope: projectScope,
+        text: 'Q?',
+        ref: { id: sourceB, revision: 1 },
+        recordedAt: '2026-01-01T00:00Z',
+      }],
+    });
+    expect(view.decisions.map(item => item.decision.id)).toEqual([id(901), id(902)]);
+    expect(view.currentClaims.map(item => item.claim.id)).toEqual([id(911), id(912)]);
+    expect(view.stalePremises).toHaveLength(1);
+    expect(view.openQuestions).toHaveLength(1);
+  });
+
+  it('N1: orders exactly across offsets and sub-millisecond precision', () => {
+    // 1 = 00:00:00Z via +01:00, 3 = 00:00:00.0000005Z, 2 = 00:00:00.000001Z.
+    // A millisecond-truncating comparator would tie all three and fall back to id order.
+    const stamps: Record<number, string> = {
+      1: '2026-01-01T01:00:00+01:00',
+      2: '2026-01-01T00:00:00.000001Z',
+      3: '2026-01-01T00:00:00.0000005Z',
+    };
+    const view = buildHandoff({
+      scopeFiltered: true,
+      projectScope,
+      decisions: [1, 2, 3].map(n => makeDecision({ id: id(920 + n), recordedAt: stamps[n]! })),
+      claims: [1, 2, 3].map(n => makeClaim({ id: id(930 + n), recordedAt: stamps[n]! })),
+    });
+    expect(view.decisions.map(item => item.decision.id)).toEqual([id(922), id(923), id(921)]);
+    expect(view.currentClaims.map(item => item.claim.id)).toEqual([id(932), id(933), id(931)]);
+
+    const offsetView = buildHandoff({
+      scopeFiltered: true,
+      projectScope,
+      decisions: [
+        makeDecision({ id: id(941), recordedAt: '2026-01-01T01:00:00Z' }),
+        makeDecision({ id: id(942), recordedAt: '2026-01-01T00:30:00-01:00' }),
+      ],
+    });
+    expect(offsetView.decisions.map(item => item.decision.id)).toEqual([id(942), id(941)]);
+  });
+
+  it('N1: rejects updatedAt earlier than recordedAt by an offset or a fraction', () => {
+    expectMemoryError(() => buildHandoff({
+      scopeFiltered: true,
+      projectScope,
+      decisions: [makeDecision({
+        recordedAt: '2026-01-01T12:00:00Z',
+        updatedAt: '2026-01-01T12:30:00+01:00',
+      })],
+    }), 'INVALID');
+    expectMemoryError(() => buildHandoff({
+      scopeFiltered: true,
+      projectScope,
+      decisions: [makeDecision({
+        recordedAt: '2026-01-01T12:00:00.0000002Z',
+        updatedAt: '2026-01-01T12:00:00.0000001Z',
+      })],
+    }), 'INVALID');
+    expectMemoryError(() => buildHandoff({
+      scopeFiltered: true,
+      projectScope,
+      decisions: [makeDecision({ updatedAt: 'not-a-timestamp' })],
+    }), 'INVALID');
+    // Equal instants in different notation are accepted.
+    expect(() => buildHandoff({
+      scopeFiltered: true,
+      projectScope,
+      decisions: [makeDecision({
+        recordedAt: '2026-01-01T12:00:00Z',
+        updatedAt: '2026-01-01T13:00:00+01:00',
+      })],
+    })).not.toThrow();
+  });
+
+  it('N2: duplicate claims that differ only in value key order render and build identically', () => {
+    const claimId = id(950);
+    const forward = makeClaim({ id: claimId, value: { a: 1, b: 2 } as never });
+    const reversed = makeClaim({ id: claimId, value: { b: 2, a: 1 } as never });
+    const build = (claims: Claim[]) => buildHandoff({ scopeFiltered: true, projectScope, claims });
+
+    const viewAB = build([forward, reversed]);
+    const viewBA = build([reversed, forward]);
+    expect(JSON.stringify(viewAB)).toBe(JSON.stringify(viewBA));
+    expect(JSON.stringify(viewAB.currentClaims[0]?.claim.value)).toBe('{"a":1,"b":2}');
+    expect(renderHandoffPlainText(viewAB, testUntrustedWrapper))
+      .toBe(renderHandoffPlainText(viewBA, testUntrustedWrapper));
+  });
+
+  it('N2: separate claims whose values differ only in key order emit identical payloads', () => {
+    const view = buildHandoff({
+      scopeFiltered: true,
+      projectScope,
+      claims: [
+        makeClaim({ id: id(951), value: { z: { y: 1, x: [{ d: 1, c: 2 }] }, a: 0 } as never }),
+        makeClaim({ id: id(952), value: { a: 0, z: { x: [{ c: 2, d: 1 }], y: 1 } } as never }),
+      ],
+    });
+    const { calls } = captureTexts(view);
+    const payloads = calls.filter(call => call.provenance.sourceKind === 'claim').map(call => call.text);
+    expect(payloads).toHaveLength(2);
+    const values = payloads.map(text => JSON.stringify((JSON.parse(text) as { value: unknown }).value));
+    expect(values[0]).toBe('{"a":0,"z":{"x":[{"c":2,"d":1}],"y":1}}');
+    expect(values[1]).toBe(values[0]);
+    expect(payloads[0]).toContain(values[0]!);
+    expect(payloads[1]).toContain(values[0]!);
+  });
+
+  it('N2: render canonicalizes claim and premise values of a hand-built view', () => {
+    const base = buildHandoff({ scopeFiltered: true, projectScope });
+    const make = (value: unknown) => ({
+      ...base,
+      currentClaims: [{
+        ref: { id: id(953), revision: 1 },
+        claim: makeClaim({ id: id(953), value: value as never }) as never,
+      }],
+      stalePremises: [{
+        source: 'pending_premise' as const,
+        scope: projectScope,
+        ref: { id: sourceA, revision: 1 },
+        recordedAt: '2026-05-03T09:00:00Z',
+        reason: 'r',
+        value: value as never,
+        units: 'count',
+      }],
+    });
+    expect(renderHandoffPlainText(make({ a: 1, b: 2 }), testUntrustedWrapper))
+      .toBe(renderHandoffPlainText(make({ b: 2, a: 1 }), testUntrustedWrapper));
+  });
+
+  it('N2: duplicate pending premises that differ only in value key order build identically', () => {
+    const premise = (value: unknown) => ({
+      scope: projectScope,
+      claimRef: { id: sourceA, revision: 1 },
+      evidenceRef: { id: sourceA, revision: 1 },
+      value: value as never,
+      units: 'count',
+      reason: 'changed',
+      recordedAt: '2026-05-03T09:00:00Z',
+    });
+    const build = (premises: ReturnType<typeof premise>[]) => buildHandoff({
+      scopeFiltered: true, projectScope, pendingPremises: premises,
+    });
+    const viewAB = build([premise({ a: 1, b: 2 }), premise({ b: 2, a: 1 })]);
+    const viewBA = build([premise({ b: 2, a: 1 }), premise({ a: 1, b: 2 })]);
+    expect(JSON.stringify(viewAB)).toBe(JSON.stringify(viewBA));
+    expect(JSON.stringify(viewAB.stalePremises[0]?.value)).toBe('{"a":1,"b":2}');
+    expect(renderHandoffPlainText(viewAB, testUntrustedWrapper))
+      .toBe(renderHandoffPlainText(viewBA, testUntrustedWrapper));
+  });
+
+  it('N3: premise-change provenance carries the source review or premise scope, not the view scope', () => {
+    const decisionId = id(960);
+    const review = makeReview(decisionId, { id: id(961), scope: projectScope });
+    const view = buildHandoff({
+      scopeFiltered: true,
+      projectScope,
+      allowedScopes: [companyScope],
+      decisions: [makeDecision({ id: decisionId, scope: companyScope })],
+      reviews: [review],
+      pendingPremises: [{
+        scope: teamScope,
+        claimRef: { id: sourceB, revision: 1 },
+        evidenceRef: { id: sourceB, revision: 1 },
+        value: 5,
+        units: 'count',
+        reason: 'team premise',
+        recordedAt: '2026-05-04T09:00:00Z',
+      }],
+    });
+    expect(view.scope).toEqual(companyScope);
+    const reviewChange = view.stalePremises.find(item => item.source === 'open_review');
+    const premiseChange = view.stalePremises.find(item => item.source === 'pending_premise');
+    expect(reviewChange?.scope).toEqual(projectScope);
+    expect(premiseChange?.scope).toEqual(teamScope);
+
+    const { calls } = captureTexts(view);
+    const changes = calls.filter(call => call.provenance.sourceKind === 'premise_change');
+    expect(changes).toHaveLength(2);
+    expect(changes.find(call => call.provenance.id === sourceA)?.provenance.scope).toEqual(projectScope);
+    expect(changes.find(call => call.provenance.id === sourceB)?.provenance.scope).toEqual(teamScope);
   });
 });

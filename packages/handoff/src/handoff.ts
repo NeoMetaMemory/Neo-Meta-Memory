@@ -1,12 +1,12 @@
 import {
-  claimSchema, decisionSchema, handoffResultSchema, idSchema, MemoryError,
+  claimSchema, compareTimestamps, decisionSchema, handoffResultSchema, idSchema, isValidTimestamp, MemoryError,
   recordRefSchema, reviewSchema, scopeSchema, workLogEntrySchema,
 } from '@nmm/contracts';
 import type {
   Claim, Decision, EvidenceRef, HandoffResult, JsonValue, RecordRef, Review, Scope, WorkLogEntry,
 } from '@nmm/contracts';
 import {
-  compareIsoTimestamps, compareStringsLex, containsScope, normalizeAndSortRecordRefs,
+  compareStringsLex, containsScope, normalizeAndSortRecordRefs,
   parseProjectScope, resolveNarrowestScope,
 } from './scope.js';
 
@@ -73,6 +73,8 @@ export interface HandoffDecisionItem {
 
 export interface HandoffPremiseChange {
   readonly source: 'open_review' | 'pending_premise';
+  /** Scope of the source review or pending premise (not the whole view scope). */
+  readonly scope: Scope;
   readonly ref: RecordRef;
   readonly recordedAt: string;
   readonly reason: string;
@@ -214,6 +216,32 @@ function cloneAndValidateJsonValue(value: unknown, seen = new WeakSet<object>())
   }
 }
 
+/** Clone a JSON value with every object's keys in code-unit order so output is key-order independent. */
+function sortJsonKeys(value: JsonValue): JsonValue {
+  if (Array.isArray(value)) {
+    return value.map(sortJsonKeys);
+  }
+  if (value !== null && typeof value === 'object') {
+    const sorted: Record<string, JsonValue> = {};
+    for (const key of Object.keys(value).sort(compareStringsLex)) {
+      sorted[key] = sortJsonKeys(value[key]!);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+/** Validate and detach a JSON value, emitting it in canonical (key-sorted) form. */
+function canonicalJsonValue(value: unknown): JsonValue {
+  return sortJsonKeys(cloneAndValidateJsonValue(value));
+}
+
+function assertValidTimestamp(value: unknown, label: string): asserts value is string {
+  if (typeof value !== 'string' || !isValidTimestamp(value)) {
+    throw new MemoryError('INVALID', `${label} must be a valid timestamp`);
+  }
+}
+
 function safeJsonStringify(value: unknown): string {
   try {
     const validated = cloneAndValidateJsonValue(value);
@@ -287,7 +315,8 @@ function parseAndSelectDecisions(rawDecisions: readonly unknown[]): {
       if (typeof updatedAt !== 'string') {
         throw new MemoryError('INVALID', 'Decision updatedAt must be a string');
       }
-      if (compareIsoTimestamps(updatedAt, decision.recordedAt) < 0) {
+      assertValidTimestamp(updatedAt, 'Decision updatedAt');
+      if (compareTimestamps(updatedAt, decision.recordedAt) < 0) {
         throw new MemoryError('INVALID', 'Decision updatedAt cannot precede recordedAt');
       }
     }
@@ -318,7 +347,7 @@ function parseAndSelectDecisions(rawDecisions: readonly unknown[]): {
   }
 
   const currentDecisions = [...byId.values()].sort((left, right) => {
-    const timeCmp = compareIsoTimestamps(right.updatedAt, left.updatedAt);
+    const timeCmp = compareTimestamps(right.updatedAt, left.updatedAt);
     if (timeCmp !== 0) return timeCmp;
     return compareStringsLex(left.decision.id, right.decision.id);
   });
@@ -343,7 +372,11 @@ function parseAndSelectClaims(rawClaims: readonly unknown[]): {
     if (!parsed.success) {
       throw new MemoryError('INVALID', parsed.error.issues[0]?.message ?? 'Invalid claim');
     }
-    const claim = parsed.data;
+    const parsedClaim = parsed.data;
+    // Emit the value in canonical key order so copies differing only in key order are interchangeable.
+    const claim: Claim = isActiveClaim(parsedClaim)
+      ? { ...parsedClaim, value: canonicalJsonValue(parsedClaim.value) }
+      : parsedClaim;
     const key = `${claim.id}:${claim.revision}`;
     const existing = byKey.get(key);
     if (existing) {
@@ -403,7 +436,7 @@ function parseAndSelectClaims(rawClaims: readonly unknown[]): {
   }
 
   surviving.sort((left, right) => {
-    const timeCmp = compareIsoTimestamps(right.claim.recordedAt, left.claim.recordedAt);
+    const timeCmp = compareTimestamps(right.claim.recordedAt, left.claim.recordedAt);
     if (timeCmp !== 0) return timeCmp;
     if (right.claim.revision !== left.claim.revision) return right.claim.revision - left.claim.revision;
     return compareStringsLex(left.claim.id, right.claim.id);
@@ -442,9 +475,9 @@ function parseAndSelectReviews(rawReviews: readonly unknown[]): {
     .sort((left, right) => {
       const leftLatest = left.entries.at(-1)?.recordedAt ?? left.deadline;
       const rightLatest = right.entries.at(-1)?.recordedAt ?? right.deadline;
-      const timeCmp = compareIsoTimestamps(rightLatest, leftLatest);
+      const timeCmp = compareTimestamps(rightLatest, leftLatest);
       if (timeCmp !== 0) return timeCmp;
-      const deadlineCmp = compareIsoTimestamps(right.deadline, left.deadline);
+      const deadlineCmp = compareTimestamps(right.deadline, left.deadline);
       if (deadlineCmp !== 0) return deadlineCmp;
       return compareStringsLex(left.id, right.id);
     });
@@ -491,9 +524,9 @@ function parsePendingPremises(rawPendingPremises: readonly unknown[]): PendingPr
     if (typeof raw.recordedAt !== 'string') {
       throw new MemoryError('INVALID', 'Pending premise recordedAt must be a string');
     }
-    compareIsoTimestamps(raw.recordedAt, raw.recordedAt);
+    assertValidTimestamp(raw.recordedAt, 'recordedAt');
 
-    const value = cloneAndValidateJsonValue(raw.value);
+    const value = canonicalJsonValue(raw.value);
     const normalized: PendingPremiseInput = {
       scope: parsedScope.data,
       ...(decisionId !== undefined ? { decisionId } : {}),
@@ -527,6 +560,7 @@ function buildStalePremises(
       const key = `open_review:${review.id}:${entry.triggeringRevision.id}:${entry.triggeringRevision.revision}`;
       const next: HandoffPremiseChange = {
         source: 'open_review',
+        scope: review.scope,
         ref: entry.triggeringRevision,
         recordedAt: entry.recordedAt,
         reason: entry.reason,
@@ -547,17 +581,18 @@ function buildStalePremises(
     const key = `pending_premise:${premise.decisionId ?? ''}:${premise.claimRef.id}:${premise.claimRef.revision}`;
     items.set(key, {
       source: 'pending_premise',
+      scope: premise.scope,
       ref: premise.claimRef,
       evidenceRef: premise.evidenceRef,
       recordedAt: premise.recordedAt,
       reason: premise.reason,
       ...(premise.decisionId !== undefined ? { decisionId: premise.decisionId } : {}),
-      value: cloneAndValidateJsonValue(premise.value),
+      value: canonicalJsonValue(premise.value),
       units: premise.units,
     });
   }
   return [...items.values()].sort((left, right) => {
-    const timeCmp = compareIsoTimestamps(right.recordedAt, left.recordedAt);
+    const timeCmp = compareTimestamps(right.recordedAt, left.recordedAt);
     if (timeCmp !== 0) return timeCmp;
     const idCmp = compareStringsLex(left.ref.id, right.ref.id);
     if (idCmp !== 0) return idCmp;
@@ -592,7 +627,7 @@ function normalizeTextItems(rawItems: readonly unknown[]): HandoffTextItem[] {
       if (typeof raw.recordedAt !== 'string') {
         throw new MemoryError('INVALID', 'Handoff text item recordedAt must be a string');
       }
-      compareIsoTimestamps(raw.recordedAt, raw.recordedAt);
+      assertValidTimestamp(raw.recordedAt, 'recordedAt');
     }
     if (raw.author !== undefined && typeof raw.author !== 'string') {
       throw new MemoryError('INVALID', 'Handoff text item author must be a string');
@@ -628,7 +663,7 @@ function sortTextItems(items: readonly SortableTextItem[]): HandoffTextItem[] {
       const left = leftWrap.item;
       const right = rightWrap.item;
       if (left.recordedAt && right.recordedAt) {
-        const timeCmp = compareIsoTimestamps(right.recordedAt, left.recordedAt);
+        const timeCmp = compareTimestamps(right.recordedAt, left.recordedAt);
         if (timeCmp !== 0) return timeCmp;
       } else if (left.recordedAt || right.recordedAt) {
         return right.recordedAt ? 1 : -1;
@@ -672,7 +707,7 @@ function sortWorkLog(rawEntries: readonly unknown[]): WorkLogEntry[] {
     byId.set(entry.id, entry);
   }
   return [...byId.values()].sort((left, right) => {
-    const timeCmp = compareIsoTimestamps(right.recordedAt, left.recordedAt);
+    const timeCmp = compareTimestamps(right.recordedAt, left.recordedAt);
     if (timeCmp !== 0) return timeCmp;
     return compareStringsLex(left.id, right.id);
   });
@@ -882,7 +917,7 @@ function renderClaimLines(claims: readonly HandoffCanonicalClaim[], heading: str
       `Claim ${claim.id}@${claim.revision} type=${claim.type} trustStatus=${claim.trustStatus} conflicted=${claim.conflicted} evidence=${ev.id}@${ev.revision} recordedAt=${claim.recordedAt}`,
     );
     lines.push(wrapUntrustedContent(
-      safeJsonStringify({ metric: claim.metric, subject: claim.subject, value: claim.value, units: claim.units, locator: ev.locator }),
+      safeJsonStringify({ metric: claim.metric, subject: claim.subject, value: canonicalJsonValue(claim.value), units: claim.units, locator: ev.locator }),
       {
         id: claim.id,
         revision: claim.revision,
@@ -1013,17 +1048,21 @@ export function renderHandoffPlainText(
       if (!premise || typeof premise !== 'object' || !premise.ref || typeof premise.ref !== 'object') {
         throw new MemoryError('INVALID', 'Invalid stale premise entry in HandoffView');
       }
+      const premiseScope = scopeSchema.safeParse(premise.scope);
+      if (!premiseScope.success) {
+        throw new MemoryError('INVALID', 'Stale premise scope is invalid');
+      }
       lines.push(`Premise [${premise.source}] ref=${premise.ref.id}@${premise.ref.revision} recordedAt=${premise.recordedAt}${premise.decisionId ? ` decision=${premise.decisionId}` : ''}`);
       lines.push(wrapUntrustedContent(
         safeJsonStringify({
           reason: premise.reason,
-          ...(premise.value !== undefined ? { value: premise.value } : {}),
+          ...(premise.value !== undefined ? { value: canonicalJsonValue(premise.value) } : {}),
           ...(premise.units !== undefined ? { units: premise.units } : {}),
         }),
         {
           id: premise.ref.id,
           revision: premise.ref.revision,
-          scope: viewScope,
+          scope: premiseScope.data,
           sourceKind: 'premise_change',
           recordedAt: premise.recordedAt,
         },
