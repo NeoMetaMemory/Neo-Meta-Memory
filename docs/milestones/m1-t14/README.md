@@ -2,7 +2,7 @@
 
 T14 (docs/03-Engineering-Handoff.md): connect a real agent on a live model through MCP on the owner's machine, with no harness adapter, and run the T2 and T3 tasks. The agent must answer 11 and then 9 with correct citations, record work, and leave the campaign action to the owner. The transcript is kept with the milestone record.
 
-**Status: awaiting the founder's check** (NMM-12 is `review` in machine/readiness.json).
+**Status: accepted.** On 2026-11-29 the founder approved closing T14, NMM-12 and M1, on the PM's review of this record and its transcripts.
 
 ## Run
 
