@@ -1,4 +1,4 @@
-import { claimDraftSchema, MemoryError, sourceRevisionSchema, validPeriodSchema } from '@nmm/contracts';
+import { claimDraftSchema, labelSchema, MemoryError, sourceRevisionSchema, validPeriodSchema } from '@nmm/contracts';
 import type { ClaimDraft, SourceRevision } from '@nmm/contracts';
 import { scanJsonSecrets, scanSecrets } from './secrets.js';
 
@@ -38,13 +38,14 @@ export function extractClaims(input: SourceRevision, options: ExtractionOptions)
   const { company, campaign, sourceKind, validPeriod, notes } = payload;
   const normalizedCompany = typeof company === 'string' ? company.toLowerCase() : company;
   if (normalizedCompany !== source.scope.companyId) throw new MemoryError('NOT_FOUND');
-  if (sourceKind !== source.sourceKind || !nonempty(campaign)) return invalid();
+  const subject = labelSchema.safeParse(campaign);
+  if (sourceKind !== source.sourceKind || !subject.success) return invalid();
   const period = validPeriodSchema.safeParse(validPeriod);
   if (!period.success) return invalid();
 
   const base = {
     scope: source.scope,
-    subject: campaign,
+    subject: subject.data,
     validPeriod: period.data,
     recordedAt: source.recordedAt,
     author: source.author,

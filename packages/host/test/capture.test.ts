@@ -169,6 +169,40 @@ describe('host capture pipeline', () => {
     } finally { initialSpy.mockRestore(); correctionSpy.mockRestore(); }
   });
 
+  it('reviews a correction for a campaign label containing spaces', async () => {
+    const reviewer: OperationContext = { ...ctx, assignment: { ...ctx.assignment,
+      operations: [...ctx.assignment.operations, 'decide', 'review'] } };
+    const first = input('company-a-april-correction-11');
+    const initial = await host.registry.capture(ctx, { ...first, payload: { ...(first.payload as object), campaign: 'Other campaign' } });
+    const [claim] = await host.storage.queryClaims(ctx);
+    expect(claim!.subject).toBe('Other campaign');
+    const d = await host.registry.recordDecision(reviewer, {
+      owner: ctx.assignment.subject, action: 'Repeat campaign', alternatives: [],
+      evidenceRefs: [{ id: claim!.id, revision: claim!.revision }],
+      condition: { metric: claim!.metric, subject: 'Other campaign', operator: '>=', value: 10,
+        units: claim!.units, period: claim!.validPeriod },
+    });
+    const correction = input('company-a-april-correction-9');
+    await host.registry.capture(ctx, { ...correction, previous: initial.ref,
+      payload: { ...(correction.payload as object), campaign: 'Other campaign' } });
+    expect(await host.storage.listReviews(reviewer)).toEqual([
+      expect.objectContaining({ decisionId: d.id, state: 'open', entries: [
+        expect.objectContaining({ triggeringRevision: { id: claim!.id, revision: 2 } }),
+      ] }),
+    ]);
+  });
+
+  it.each(['Other\ncampaign', 'Other<campaign', 'Other\u2039campaign', 'Other\uFF1Ccampaign',
+    ' Other campaign', 'Other campaign ', 'Other\u200Dcampaign', 'Other\u2028campaign',
+    'Other\u2029campaign', 'Other\u0000campaign', 'Other\u212Acampaign', 'a'.repeat(129)])
+  ('rejects an invalid campaign label at capture (%j)', async campaign => {
+    const first = input('company-a-april-correction-11');
+    await expect(host.registry.capture(ctx, { ...first, payload: { ...(first.payload as object), campaign } }))
+      .rejects.toMatchObject({ code: 'INVALID' });
+    expect(await host.storage.listSources(ctx)).toEqual([]);
+    expect(await host.storage.queryClaims(ctx)).toEqual([]);
+  });
+
   it('H3 old receipts cannot trigger reviews for decisions recorded afterwards', async () => {
     const { reviewer, decision, correction } = await reviewFixture();
     const corrected = await host.registry.capture(ctx, correction);

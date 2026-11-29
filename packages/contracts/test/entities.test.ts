@@ -29,7 +29,14 @@ describe('contracts', () => {
       units: 'count', period: { start: time, end: time }, aggregation: 'sum',
     };
     expect(conditionSchema.safeParse(condition).success).toBe(true);
-    for (const field of ['metric', 'subject', 'units', 'aggregation']) {
+    for (const field of ['metric', 'subject']) {
+      expect(conditionSchema.safeParse({ ...condition, [field]: 'free prose' }).success).toBe(true);
+      for (const invalid of ['', ' leading', 'trailing ', 'a\nb', 'a\u2039b', 'a\u200Db', 'a\u2028b', 'a\u2029b', 'a\u212Ab', 'a'.repeat(129)]) {
+        expect(conditionSchema.safeParse({ ...condition, [field]: invalid }).success).toBe(false);
+      }
+      expect(conditionSchema.safeParse({ ...condition, [field]: 'a'.repeat(128) }).success).toBe(true);
+    }
+    for (const field of ['units', 'aggregation']) {
       expect(conditionSchema.safeParse({ ...condition, [field]: 'free prose' }).success).toBe(false);
       expect(conditionSchema.safeParse({ ...condition, [field]: 'a'.repeat(129) }).success).toBe(false);
     }

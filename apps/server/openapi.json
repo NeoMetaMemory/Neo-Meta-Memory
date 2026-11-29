@@ -1623,10 +1623,12 @@
             "type": "object",
             "properties": {
               "metric": {
-                "$ref": "#/components/schemas/RecordDecisionRequest/properties/owner"
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
               },
               "subject": {
-                "$ref": "#/components/schemas/RecordDecisionRequest/properties/owner"
+                "$ref": "#/components/schemas/RecordDecisionRequest/properties/condition/properties/metric"
               },
               "operator": {
                 "type": "string",
