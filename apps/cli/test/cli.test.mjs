@@ -30,9 +30,10 @@ test('CLI smoke: init, register, issue, narrow, verify, revoke', () => {
     assert.equal(publicKey, key.publicKey);
     assert.notEqual(publicKey, key.privateKey);
     if (process.platform === 'win32') {
-      const acl = spawnSync('icacls.exe', [keyFile], { encoding: 'utf8', windowsHide: true });
+      const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
+      const acl = spawnSync(join(system32, 'icacls.exe'), [keyFile], { encoding: 'utf8', windowsHide: true });
       assert.equal(acl.status, 0);
-      const sid = spawnSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true }).stdout;
+      const sid = spawnSync(join(system32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true }).stdout;
       assert.match(sid, /S-1-[0-9-]+/);
       // Inspect the ACL with PowerShell as SIDs, independent of localized user names.
       const ps = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',

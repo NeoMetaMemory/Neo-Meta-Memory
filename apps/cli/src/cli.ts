@@ -35,13 +35,15 @@ function expiry(value: string): string {
   if (!Number.isSafeInteger(duration) || duration <= 0) throw new Error('Invalid TTL');
   return new Date(Date.now() + duration).toISOString();
 }
+// Absolute System32 paths: shells such as Git Bash put GNU whoami ahead of the Windows tool on PATH.
+const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
 function protectDirectory(directory: string) {
   if (process.platform !== 'win32') return;
-  const user = execFileSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true });
+  const user = execFileSync(join(system32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true });
   const sid = user.match(/S-1-[0-9-]+/)?.[0];
   if (!sid) throw new Error('Cannot determine owner SID');
   // New directory only: grant the current user first, then remove inherited access.
-  execFileSync('icacls.exe', [directory, '/grant:r', '*' + sid + ':(OI)(CI)F', '/inheritance:r'], { stdio: 'pipe', windowsHide: true });
+  execFileSync(join(system32, 'icacls.exe'), [directory, '/grant:r', '*' + sid + ':(OI)(CI)F', '/inheritance:r'], { stdio: 'pipe', windowsHide: true });
 }
 function owner(directory: string): OwnerKey {
   const value = JSON.parse(readFileSync(join(directory, 'owner', 'issuer.json'), 'utf8')) as OwnerKey;
