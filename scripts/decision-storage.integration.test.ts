@@ -110,7 +110,7 @@ describe('encrypted storage and decision-review integration', () => {
     expect(transition.action).toBe('append');
     const appended = await store.updateReview(ctx, transition.review!, 'acknowledged');
     expect(appended.entries).toHaveLength(2);
-    const resolved = await store.updateReview(ctx, { ...appended, condition, state: 'resolved', outcome: 'revise' }, 'acknowledged');
+    const resolved = await store.resolveReview(ctx, { ...appended, condition, state: 'resolved', outcome: 'revise' }, 'acknowledged', { ...revised, revision: 3, status: 'revision_required' });
     expect(await store.createReview(ctx, implicit)).toEqual(resolved);
     expect(await store.listReviews(ctx)).toEqual([resolved]);
 
@@ -219,7 +219,7 @@ describe('encrypted storage and decision-review integration', () => {
 
     const first = await store.createReview(ctx, { ...reviewFor(decision, claim), id: high });
     const second = await store.createReview(ctx, { ...reviewFor(other, claim), id: low });
-    await store.updateReview(ctx, { ...first, state: 'resolved', outcome: 'revise' }, 'open');
+    await store.resolveReview(ctx, { ...first, state: 'resolved', outcome: 'revise' }, 'open', { ...decision, revision: 2, status: 'revision_required' });
     const next = await capture(8);
     const third = await store.createReview(ctx, { ...reviewFor(decision, next.claim), id: middle });
     const persisted = await store.listReviews(ctx);

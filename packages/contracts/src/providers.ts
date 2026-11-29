@@ -200,9 +200,12 @@ export interface StorageProvider extends Provider {
   recordDecision(context: OperationContext, decision: Decision): Promise<Decision>;
   listReviews(context: OperationContext, filter: ReviewFilter): Promise<Review[]>;
   updateReview(context: OperationContext, review: Review, expectedState: Review['state']): Promise<Review>;
+  readDecisionForReview(context: OperationContext, reviewId: string): Promise<Decision>;
+  resolveReview(context: OperationContext, review: Review, expectedState: Review['state'], nextDecision: Decision): Promise<Review>;
 }
 export type MemoryViewStorage = Pick<StorageProvider, 'queryClaims' | 'listSources' | 'cite' | 'readClaimLineage'
   | 'listDecisions' | 'recordDecision' | 'listReviews' | 'updateReview' | 'createReview' | 'readReplayHistory'
+  | 'readDecisionForReview' | 'resolveReview'
   | 'recordWork' | 'listWorkLog' | 'readHandoffReviews'>;
 
 export interface CaptureProvider extends Provider {
@@ -310,6 +313,7 @@ export const providerResultSchemas = {
     readHandoffReviews: z.array(reviewSchema), createReview: reviewSchema, readReplayHistory: z.array(recordRefSchema),
     recordWork: workLogEntrySchema, recordDecision: decisionSchema,
     listReviews: z.array(reviewSchema), updateReview: reviewSchema,
+    readDecisionForReview: decisionSchema, resolveReview: reviewSchema,
   },
   capture: { extract: z.array(claimDraftSchema) },
   secretScanner: { scan: sourceInputSchema },

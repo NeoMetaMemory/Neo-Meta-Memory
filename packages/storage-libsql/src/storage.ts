@@ -476,8 +476,26 @@ export class LibsqlStorage implements StorageProvider {
     });
   }
 
+  async readDecisionForReview(context: OperationContext, reviewId: string): Promise<Decision> {
+    const { db, scope } = await this.scoped(context, 'review');
+    return db.run(async () => {
+      const review = required(await db.get<StoredReview>('reviews', scope, parse(idSchema, reviewId), 1));
+      if (review.review.owner !== context.assignment.subject) throw new MemoryError('NOT_FOUND');
+      return required((await db.list<Decision>('decisions', scope, review.decisionId)).sort((a, b) => b.revision - a.revision)[0]);
+    });
+  }
+
   async updateReview(context: OperationContext, input: Review, expectedState: Review['state']): Promise<Review> {
+    return this.persistReview(context, input, expectedState);
+  }
+
+  async resolveReview(context: OperationContext, input: Review, expectedState: Review['state'], nextDecision: Decision): Promise<Review> {
+    return this.persistReview(context, input, expectedState, parse(decisionSchema, nextDecision));
+  }
+
+  private async persistReview(context: OperationContext, input: Review, expectedState: Review['state'], nextDecision?: Decision): Promise<Review> {
     const review = parse(reviewSchema, input);
+    if ((review.state === 'resolved') !== (nextDecision !== undefined)) invalid();
     sameScope(context.scope, review.scope);
     const { db, scope } = await this.scoped(context, 'review');
     return db.transaction(async () => {
@@ -503,15 +521,17 @@ export class LibsqlStorage implements StorageProvider {
         }
       }
       const updated = { ...review, entries };
-      if (updated.state === 'resolved' && updated.outcome) {
+      await db.put('reviews', scope, review.id, 1, { ...existing, review: updated }, true);
+      if (nextDecision) {
+        sameScope(context.scope, nextDecision.scope);
         const revisions = await db.list<Decision>('decisions', scope, updated.decisionId);
         const decision = required(revisions.sort((a, b) => b.revision - a.revision)[0]);
-        const status = { proceed: 'approved', revise: 'revision_required', cancel: 'cancelled' }[updated.outcome];
-        const next = { ...decision, revision: decision.revision + 1, recordedAt: new Date().toISOString(), status };
-        await db.put('decisions', scope, next.id, next.revision, next);
-        if (next.condition) await db.put('conditions', scope, next.id, next.revision, next.condition);
+        if (nextDecision.revision !== decision.revision + 1) conflict();
+        const expected = { ...decision, revision: nextDecision.revision, recordedAt: nextDecision.recordedAt, status: nextDecision.status };
+        if (canonical(expected) !== canonical(nextDecision) || compareTimestamps(nextDecision.recordedAt, decision.recordedAt) < 0) invalid();
+        await db.put('decisions', scope, nextDecision.id, nextDecision.revision, nextDecision);
+        if (nextDecision.condition) await db.put('conditions', scope, nextDecision.id, nextDecision.revision, nextDecision.condition);
       }
-      await db.put('reviews', scope, review.id, 1, { ...existing, review: updated }, true);
       return updated;
     });
   }

@@ -7,6 +7,7 @@ import { sourceRevisionSchema } from '@nmm/contracts';
 import type { ActiveClaim, CaptureInput, Event, OperationContext, Scope, SourceRevision } from '@nmm/contracts';
 import { captureManifest, deterministicCapture, rejectingSecretScanner, scannerManifest, wrapUntrustedContent } from '@nmm/capture';
 import { createCaptureHost } from '../src/composition.js';
+import { reviewCapture } from '@nmm/decision-review';
 
 function fixture(name: string): SourceRevision {
   return sourceRevisionSchema.parse(JSON.parse(readFileSync(new URL('../../../fixtures/' + name + '.json', import.meta.url), 'utf8')));
@@ -31,12 +32,14 @@ describe('host capture pipeline', () => {
   let host: ReturnType<typeof createCaptureHost>;
   let ctx: OperationContext;
   let foreign: OperationContext;
+  let clock: () => string;
 
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), 'nmm-host-capture-'));
     ctx = context(fixture('company-a-april').scope);
     foreign = context(fixture('company-b-april').scope);
-    host = createCaptureHost(directory, { [ctx.scope.companyId]: { sourceKinds: ['campaign-system', 'agent-note'], ingestionRoles: ['ingestion'] } });
+    clock = () => new Date().toISOString();
+    host = createCaptureHost(directory, { [ctx.scope.companyId]: { sourceKinds: ['campaign-system', 'agent-note'], ingestionRoles: ['ingestion'] } }, () => clock());
     for (const caller of [ctx, foreign]) {
       await host.storage.initializeCompany(caller.scope.companyId);
       host.registerScope(caller.scope);
@@ -141,6 +144,33 @@ describe('host capture pipeline', () => {
     expect(await host.storage.listReviews(reviewer)).toEqual([resolved]);
     expect((await host.storage.listDecisions(reviewer)).filter(item => item.id === d.id).map(item => item.revision).sort()).toEqual([1, 2]);
     await expect(host.registry.updateReview(reviewer, review!.id, { type: 'resolve', outcome: 'revise' })).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+
+  it('L1 uses the injected clock for both decision revisions, including review-only resolution', async () => {
+    const { reviewer, decision, correction } = await reviewFixture();
+    clock = () => '2020-01-01T00:00:00Z';
+    const d = await decision();
+    expect(d.recordedAt).toBe('2020-01-01T00:00:00Z');
+    await host.registry.capture(ctx, correction);
+    const [review] = await host.storage.listReviews(reviewer);
+    expect(review).toBeDefined();
+    clock = () => '2029-01-01T00:00:00Z';
+    const reviewOnly: OperationContext = { ...reviewer, assignment: { ...reviewer.assignment, operations: ['review'] } };
+    await host.registry.updateReview(reviewOnly, review!.id, { type: 'resolve', outcome: 'cancel' });
+    expect(await host.storage.listDecisions(reviewer)).toEqual(expect.arrayContaining([
+      d, { ...d, revision: 2, recordedAt: '2029-01-01T00:00:00Z', status: 'cancelled' },
+    ]));
+  });
+
+  it('L3 rejects a triggering source from a different scope before reconciliation', async () => {
+    const { reviewer } = await reviewFixture();
+    const source = fixture('company-b-april');
+    const sources = vi.spyOn(host.storage, 'listSources').mockResolvedValueOnce([source]);
+    const queries = vi.spyOn(host.storage, 'queryClaims');
+    try {
+      await expect(reviewCapture(host.storage, reviewer, { id: source.id, revision: source.revision })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(queries).not.toHaveBeenCalled();
+    } finally { sources.mockRestore(); queries.mockRestore(); }
   });
 
   it('M4 the first trigger after decision-review re-enables catches up disabled captures', async () => {

@@ -8,7 +8,7 @@ import { createHandoffProvider, handoffManifest } from '@nmm/handoff';
 import { ProviderRegistry, scopeKey } from './registry.js';
 
 /** First-party composition root. Only the capture pipeline receives the attestation identity. */
-export function createCaptureHost(directory: string, companySystemOfRecord: Readonly<Record<string, { readonly sourceKinds: readonly string[]; readonly ingestionRoles: readonly string[] }>>) {
+export function createCaptureHost(directory: string, companySystemOfRecord: Readonly<Record<string, { readonly sourceKinds: readonly string[]; readonly ingestionRoles: readonly string[] }>>, now?: () => string) {
   const policies = new Map(Object.entries(companySystemOfRecord).map(([id, policy]) => [id, Object.freeze({
     sourceKinds: Object.freeze([...policy.sourceKinds]), ingestionRoles: Object.freeze([...policy.ingestionRoles]),
   })]));
@@ -51,6 +51,8 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
     recordDecision: (ctx, decision) => registry.runRequired(ctx.scope, 'storage', p => p.recordDecision(ctx, decision)),
     listReviews: (ctx, filter) => registry.runRequired(ctx.scope, 'storage', p => p.listReviews(ctx, filter)),
     updateReview: (ctx, review, state) => registry.runRequired(ctx.scope, 'storage', p => p.updateReview(ctx, review, state)),
+    readDecisionForReview: (ctx, id) => registry.runRequired(ctx.scope, 'storage', p => p.readDecisionForReview(ctx, id)),
+    resolveReview: (ctx, review, state, decision) => registry.runRequired(ctx.scope, 'storage', p => p.resolveReview(ctx, review, state, decision)),
     createReview: (ctx, review) => registry.runRequired(ctx.scope, 'storage', p => p.createReview(ctx, review)),
     readReplayHistory: (ctx, id, condition) => registry.runRequired(ctx.scope, 'storage', p => p.readReplayHistory(ctx, id, condition)),
     recordWork: (ctx, entry) => registry.runRequired(ctx.scope, 'storage', p => p.recordWork(ctx, entry)),
@@ -61,7 +63,7 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
   const wiki = createWikiProvider(viewStorage, wrapUntrustedContent);
   const reviewProvider = createDecisionReviewProvider(viewStorage, value => {
     if (scanJsonSecrets(value).length) throw new MemoryError('INVALID', 'Decision or review requires secret handling');
-  });
+  }, now);
   const decisionReview: typeof reviewProvider = {
     ...reviewProvider,
     updateReview: (ctx, id, action) => serializeReview(ctx.scope, () => reviewProvider.updateReview(ctx, id, action)),

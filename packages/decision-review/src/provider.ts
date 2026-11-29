@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { compareTimestamps, manifestSchema, MemoryError } from '@nmm/contracts';
-import type { DecisionReviewProvider, MemoryViewStorage, OperationContext, RecordRef, JsonValue } from '@nmm/contracts';
+import type { Decision, DecisionReviewProvider, MemoryViewStorage, OperationContext, RecordRef, JsonValue } from '@nmm/contracts';
 import { evaluateCondition } from './evaluate.js';
 import { applyReviewAction, reduceReviewLifecycle } from './lifecycle.js';
 
@@ -10,12 +10,13 @@ export const decisionReviewManifest = manifestSchema.parse({
   capabilities: [], eventVersions: { 'source.captured': [1], 'source.corrected': [1] }, stateSchemaVersion: 1, firstParty: true,
 });
 
-export function createDecisionReviewProvider(storage: MemoryViewStorage, scan: (value: JsonValue) => void): DecisionReviewProvider {
+export function createDecisionReviewProvider(storage: MemoryViewStorage, scan: (value: JsonValue) => void,
+  now: () => string = () => new Date().toISOString()): DecisionReviewProvider {
   return {
     async recordDecision(context, input) {
       scan(JSON.parse(JSON.stringify(input)) as JsonValue);
       return storage.recordDecision(context, { ...input, scope: context.scope, id: randomUUID(),
-        revision: 1, recordedAt: new Date().toISOString(), status: 'approved' });
+        revision: 1, recordedAt: now(), status: 'approved' });
     },
     async listReviews(context, filter) { return storage.listReviews(context, filter); },
     async updateReview(context, id, action) {
@@ -23,7 +24,13 @@ export function createDecisionReviewProvider(storage: MemoryViewStorage, scan: (
       const review = (await storage.listReviews(context, {})).find(item => item.id === id);
       if (!review) throw new MemoryError('NOT_FOUND');
       if (action.type === 'resolve' && review.owner !== context.assignment.subject) throw new MemoryError('NOT_FOUND');
-      return storage.updateReview(context, applyReviewAction(review, action), review.state);
+      const updated = applyReviewAction(review, action);
+      if (action.type !== 'resolve') return storage.updateReview(context, updated, review.state);
+      const decision = await storage.readDecisionForReview(context, review.id);
+      const status: Decision['status'] = ({ proceed: 'approved', revise: 'revision_required', cancel: 'cancelled' } as const)[action.outcome];
+      return storage.resolveReview(context, updated, review.state, {
+        ...decision, revision: decision.revision + 1, recordedAt: now(), status,
+      });
     },
   };
 }

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createClient } from '@libsql/client';
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { normalizeCondition, redactedClaimSchema } from '@nmm/contracts';
 import type { ActiveClaim, Assignment, Condition, Decision, Event, OperationContext, Review, SourceRevision, StorageProvider, WorkLogEntry } from '@nmm/contracts';
 import { LibsqlStorage } from '../src/index.js';
@@ -208,7 +208,18 @@ describe('encrypted libSQL storage', () => {
     expect(a).toEqual(b);
     expect(a.entries).toHaveLength(1);
     expect(await store.listReviews(ctx, { state: 'open' })).toEqual([a]);
-    const resolved = await store.updateReview(ctx, { ...a, state: 'resolved', outcome: 'revise' }, 'open');
+    const nextDecision: Decision = { ...decision, revision: 2, status: 'revision_required' };
+    const originalPut = Database.prototype.put;
+    const failing = vi.spyOn(Database.prototype, 'put').mockImplementation(async function (this: Database, ...args: Parameters<Database['put']>) {
+      if (args[0] === 'decisions' && args[3] === 2) throw new Error('Injected decision write failure');
+      return originalPut.apply(this, args);
+    });
+    try {
+      await expect(store.resolveReview(ctx, { ...a, state: 'resolved', outcome: 'revise' }, 'open', nextDecision)).rejects.toBeDefined();
+    } finally { failing.mockRestore(); }
+    expect(await store.listReviews(ctx)).toEqual([a]);
+    expect(await store.listDecisions(ctx)).toEqual([decision]);
+    const resolved = await store.resolveReview(ctx, { ...a, state: 'resolved', outcome: 'revise' }, 'open', nextDecision);
     expect(resolved.state).toBe('resolved');
     expect(await store.listReviews(ctx, { state: 'open' })).toEqual([]);
     expect(await second.createReview(ctx, { ...review, id: randomUUID() })).toEqual(resolved);
@@ -492,8 +503,8 @@ describe('encrypted libSQL storage', () => {
 
   it('R09 rejects a triggering revision already used in a resolved review at the database boundary', async () => {
     const first = await capture();
-    const { review } = await decisionAndReview(first);
-    await store.updateReview(ctx, { ...review, state: 'resolved', outcome: 'proceed' }, 'open');
+    const { review, decision } = await decisionAndReview(first);
+    await store.resolveReview(ctx, { ...review, state: 'resolved', outcome: 'proceed' }, 'open', { ...decision, revision: 2 });
     const next = await capture(9);
     const open = await store.createReview(ctx, { ...review, id: randomUUID(), entries: [{ triggeringRevision: next.event.recordRef, reason: 'new', recordedAt: now }] });
     await expect(store.updateReview(ctx, { ...open, entries: [...open.entries, ...review.entries] }, 'open')).rejects.toMatchObject({ code: 'CONFLICT' });

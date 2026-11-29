@@ -390,6 +390,9 @@ export class ProviderRegistry {
             }
             return structuredClone(records);
           }
+          if (role === 'storage' && method === 'readDecisionForReview' && scopeKey((result as { scope: Scope }).scope) !== entry.scopeKey) {
+            throw unavailable(role, entry.manifest.id);
+          }
           return result;
         };
       }

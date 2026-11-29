@@ -56,7 +56,7 @@ function storage(isAvailable = true): StorageProvider {
   return {
     isAvailable: () => isAvailable,
     capture: vi.fn(), findCaptureReceipt: vi.fn(), cite: vi.fn(async () => sourceRevision()), readClaimLineage: vi.fn(async () => []), correct: vi.fn(), recordWork: vi.fn(),
-    recordDecision: vi.fn(), listReviews: vi.fn(), updateReview: vi.fn(),
+    recordDecision: vi.fn(), listReviews: vi.fn(), updateReview: vi.fn(), readDecisionForReview: vi.fn(), resolveReview: vi.fn(),
     queryClaims: vi.fn(async () => []), listSources: vi.fn(async () => []),
     listDecisions: vi.fn(async () => []), listWorkLog: vi.fn(async () => []),
     readHandoffReviews: vi.fn(async () => []), createReview: vi.fn(), readReplayHistory: vi.fn(async () => []),
