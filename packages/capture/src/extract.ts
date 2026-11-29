@@ -1,10 +1,10 @@
-import { claimSchema, MemoryError, sourceRevisionSchema, validPeriodSchema } from '@nmm/contracts';
-import type { Claim, JsonValue, SourceRevision } from '@nmm/contracts';
-import { scanSecrets } from './secrets.js';
+import { activeClaimSchema, MemoryError, sourceRevisionSchema, validPeriodSchema } from '@nmm/contracts';
+import type { Claim, SourceRevision } from '@nmm/contracts';
+import { scanJsonSecrets, scanSecrets } from './secrets.js';
 
 /** The persistence layer assigns claim identity, revision and supersession. */
-export type ClaimDraft = Omit<Claim, 'id' | 'revision' | 'supersedes' | 'conflicted'>;
-const claimDraftSchema = claimSchema.omit({ id: true, revision: true, supersedes: true, conflicted: true });
+export type ClaimDraft = Omit<Extract<Claim, { type: string }>, 'id' | 'revision' | 'supersedes' | 'conflicted'>;
+const claimDraftSchema = activeClaimSchema.omit({ id: true, revision: true, supersedes: true, conflicted: true });
 
 export interface ExtractionOptions {
   /** Trusted configuration for the source's company, supplied by the caller. */
@@ -19,24 +19,17 @@ function nonempty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function containsSecret(value: JsonValue): boolean {
-  if (typeof value === 'string') return scanSecrets(value).length > 0;
-  if (Array.isArray(value)) return value.some(containsSecret);
-  if (value === null || typeof value !== 'object') return false;
-  return Object.entries(value).some(([key, child]) =>
-    scanSecrets(key).length > 0 || containsSecret(child)
-    || (typeof child === 'string' && scanSecrets(`${key}="${child}"`).length > 0),
-  );
-}
-
 /** Extract claims from a sanitized, scoped source revision without I/O. */
 export function extractClaims(input: SourceRevision, options: ExtractionOptions): ClaimDraft[] {
   const parsed = sourceRevisionSchema.safeParse(input);
   if (!parsed.success) return invalid();
   const source = parsed.data;
+  if (scanSecrets(source.author.subject).length > 0 || scanSecrets(source.sourceKind).length > 0) {
+    throw new MemoryError('INVALID', 'Source requires secret handling before extraction');
+  }
   const payload = source.payload;
   if (payload === undefined) return [];
-  if (containsSecret(payload) || scanSecrets(JSON.stringify(payload)).length > 0) {
+  if (scanJsonSecrets(payload).length > 0) {
     throw new MemoryError('INVALID', 'Source requires secret handling before extraction');
   }
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return [];
@@ -44,7 +37,8 @@ export function extractClaims(input: SourceRevision, options: ExtractionOptions)
   if (format !== 'campaign-report' && format !== 'campaign-note' && format !== 'document') return [];
 
   const { company, campaign, sourceKind, validPeriod, notes } = payload;
-  if (company !== source.scope.companyId) throw new MemoryError('NOT_FOUND');
+  const normalizedCompany = typeof company === 'string' ? company.toLowerCase() : company;
+  if (normalizedCompany !== source.scope.companyId) throw new MemoryError('NOT_FOUND');
   if (sourceKind !== source.sourceKind || !nonempty(campaign)) return invalid();
   const period = validPeriodSchema.safeParse(validPeriod);
   if (!period.success) return invalid();

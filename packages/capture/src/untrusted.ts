@@ -5,7 +5,10 @@ import { scanSecrets } from './secrets.js';
 export type SourceProvenance = Pick<SourceRevision, 'id' | 'revision' | 'scope' | 'sourceKind' | 'author' | 'recordedAt'>;
 
 function escapeContent(text: string): string {
-  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  return text
+    .replaceAll('&', '&amp;')
+    .replace(/[<＜﹤]/g, '&lt;')
+    .replace(/[>＞﹥]/g, '&gt;');
 }
 
 /** Format already-scoped, sanitized source text as inert context. */
