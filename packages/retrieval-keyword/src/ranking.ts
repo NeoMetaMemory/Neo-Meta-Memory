@@ -60,7 +60,8 @@ export function evidenceKey(ref: EvidenceRef): string {
 }
 
 function words(text: string): Set<string> {
-  return new Set(text.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+  // Include combining marks (\p{M}) so scripts like Devanagari (कार vs कीर) stay distinct.
+  return new Set(text.normalize('NFKC').toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? []);
 }
 function overlap(left: Set<string>, right: Set<string>): number {
   return [...left].filter(word => right.has(word)).length;
@@ -92,11 +93,22 @@ function score(candidate: RecallCandidate, query: KeywordQuery): RankedMatch | u
   return { candidate, score: total, reason: reasons.join(', ') };
 }
 
+const constructToken = Symbol('ScopeFilteredRankedMatches');
+const verifiedBrand = new WeakSet<ScopeFilteredRankedMatches>();
+
+export function isScopeFilteredRankedMatches(value: unknown): value is ScopeFilteredRankedMatches {
+  return value instanceof ScopeFilteredRankedMatches && verifiedBrand.has(value);
+}
+
 /** A trusted host supplies the scope authorizer; all filtering precedes scoring. */
 export class ScopeFilteredRankedMatches {
   readonly #matches: RankedMatch[];
-  private constructor(matches: RankedMatch[]) {
+  private constructor(matches: RankedMatch[], token?: symbol) {
+    if (token !== constructToken) {
+      throw new TypeError('Use ScopeFilteredRankedMatches.rank()');
+    }
     this.#matches = structuredClone(matches);
+    verifiedBrand.add(this);
   }
 
   static rank(candidates: readonly RecallCandidate[], query: KeywordQuery, canRead: ScopeAuthorizer): ScopeFilteredRankedMatches {
@@ -109,7 +121,7 @@ export class ScopeFilteredRankedMatches {
       if (match) matches.push(match);
     }
     matches.sort((a, b) => b.score - a.score);
-    return new ScopeFilteredRankedMatches(matches);
+    return new ScopeFilteredRankedMatches(matches, constructToken);
   }
 
   /** Return an isolated snapshot so callers cannot change the authorized contents. */
