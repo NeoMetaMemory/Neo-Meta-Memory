@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sourceRevisionSchema } from '@nmm/contracts';
 import type { ActiveClaim, CaptureInput, Event, OperationContext, Scope, SourceRevision } from '@nmm/contracts';
-import { captureManifest, deterministicCapture, wrapUntrustedContent } from '@nmm/capture';
+import { captureManifest, deterministicCapture, rejectingSecretScanner, scannerManifest, wrapUntrustedContent } from '@nmm/capture';
 import { createCaptureHost } from '../src/composition.js';
 
 function fixture(name: string): SourceRevision {
@@ -169,6 +169,44 @@ describe('host capture pipeline', () => {
     await expect(host.registry.capture(ctx, request)).rejects.toMatchObject({ code: 'CONFLICT' });
     expect(await host.storage.getRevision(ctx, event.recordRef)).toMatchObject({ payload: { value: 3 } });
     expect(await host.storage.readOutbox(ctx, 'review')).toHaveLength(previous ? 2 : 1);
+  });
+
+  it.each(['__proto__', 'constructor', 'prototype'])('rejects %s payload keys before scanning or extraction', async key => {
+    const request = input('company-a-april');
+    const first = await host.registry.capture(ctx, request);
+    host.registry.disable(ctx.scope, scannerManifest.id);
+    const scan = vi.fn(rejectingSecretScanner.scan);
+    host.registry.register(ctx.scope, scannerManifest, { secretScanner: { scan } }, '@nmm/capture');
+    host.registry.disable(ctx.scope, captureManifest.id);
+    const extract = vi.fn(deterministicCapture.extract);
+    host.registry.register(ctx.scope, captureManifest, { capture: { extract } }, '@nmm/capture');
+    const payload = request.payload as Record<string, never>;
+    const freshRequests: CaptureInput[] = [];
+    for (const invalid of [{ ...payload, [key]: 1 }, { ...payload, metadata: [{ [key]: 1 }] }]) {
+      const fresh = { ...request, requestKey: randomUUID() };
+      freshRequests.push(fresh);
+      await expect(host.registry.capture(ctx, { ...request, payload: invalid })).rejects.toMatchObject({ code: 'INVALID' });
+      await expect(host.registry.capture(ctx, { ...fresh, payload: invalid })).rejects.toMatchObject({ code: 'INVALID' });
+      expect(scan).not.toHaveBeenCalled();
+      expect(extract).not.toHaveBeenCalled();
+      expect(await host.storage.listSources(ctx)).toHaveLength(1);
+      expect(await host.storage.readOutbox(ctx, 'review')).toHaveLength(1);
+    }
+    expect(await host.storage.queryClaims(ctx, { history: true })).toHaveLength(1);
+    for (const fresh of freshRequests) {
+      const saved = await host.registry.capture(ctx, fresh);
+      expect(saved.ref.id).not.toBe(first.ref.id);
+    }
+  });
+
+  it('preserves unfamiliar JSON properties and includes them in the request fingerprint', async () => {
+    const request = input('company-a-april');
+    const payload = { ...(request.payload as Record<string, never>),
+      metadata: { toString: 'label', hasOwnProperty: true, custom: [{ extra: 42 }] } };
+    const saved = await host.registry.capture(ctx, { ...request, payload });
+    expect((await host.storage.getRevision(ctx, saved.ref)).payload).toEqual(payload);
+    await expect(host.registry.capture(ctx, request)).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(await host.registry.capture(ctx, { ...request, payload })).toEqual(saved);
   });
 
   it('T10 keeps late March and independently reported April observations distinct', async () => {
