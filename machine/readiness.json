@@ -25,13 +25,14 @@
       "id": "NMM-3",
       "milestone": "M0",
       "title": "Encrypted per-company libSQL spike: transactions, outbox, revision check",
-      "status": "in_progress"
+      "status": "done",
+      "note": "Spike merged (9/9 tests on PM rerun). For NMM-5: cipher is aes256cbc with no page authentication (rely on record hashes for tamper detection); avoid client.transaction() (native handle leak, crash on Windows exit); query sqlite_master on open to fail fast on a wrong key; keep busy_timeout low with async retry; close statements before deleting files on Windows."
     },
     {
       "id": "NMM-4",
       "milestone": "M0",
       "title": "auth package and local issuer command from the NMM-2 spike",
-      "status": "not_started"
+      "status": "in_progress"
     },
     {
       "id": "NMM-5",
