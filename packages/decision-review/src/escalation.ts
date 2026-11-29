@@ -1,4 +1,4 @@
-import { compareTimestamps, decisionSchema, MemoryError, parseTimestampNanos, reviewSchema } from '@nmm/contracts';
+import { addTimestampMilliseconds, compareTimestamps, decisionSchema, MemoryError, reviewSchema } from '@nmm/contracts';
 import type { Decision, Review } from '@nmm/contracts';
 
 export type EscalationRole = 'owner' | 'team_supervisor' | 'top_supervisor';
@@ -41,14 +41,12 @@ export function evaluateEscalation(
   if (!Number.isFinite(config.topSupervisorAfterMs) || config.topSupervisorAfterMs < 0) {
     throw new MemoryError('INVALID', 'topSupervisorAfterMs must be non-negative');
   }
-  const nowNanos = parseTimestampNanos(nowIso);
-  const deadlineNanos = parseTimestampNanos(review.deadline);
+  const deadlineComparison = compareTimestamps(nowIso, review.deadline);
 
   let computedLevel = review.escalationLevel;
-  if (review.state === 'open' && compareTimestamps(nowIso, review.deadline) >= 0) {
-    const overdueNanos = nowNanos - deadlineNanos;
-    const afterNanos = BigInt(Math.trunc(config.topSupervisorAfterMs)) * 1_000_000n;
-    const timeLevel = overdueNanos >= afterNanos ? 2 : 1;
+  if (review.state === 'open' && deadlineComparison >= 0) {
+    const topDeadline = addTimestampMilliseconds(review.deadline, config.topSupervisorAfterMs);
+    const timeLevel = compareTimestamps(nowIso, topDeadline) >= 0 ? 2 : 1;
     computedLevel = Math.max(review.escalationLevel, timeLevel);
   }
 

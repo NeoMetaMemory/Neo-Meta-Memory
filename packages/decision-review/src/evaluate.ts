@@ -1,4 +1,4 @@
-import { compareTimestamps } from '@nmm/contracts';
+import { compareTimestamps, isValidTimestamp } from '@nmm/contracts';
 import type { Claim, Condition, JsonValue, RecordRef, ValidPeriod } from '@nmm/contracts';
 
 export type ActiveClaim = Extract<Claim, { type: string }>;
@@ -31,7 +31,8 @@ export type NotEvaluableReason =
   | 'unit_mismatch'
   | 'non_numeric_value'
   | 'aggregation_unsupported_in_m1'
-  | 'invalid_condition';
+  | 'invalid_condition'
+  | 'invalid_timestamp';
 
 export interface ConditionEvaluation {
   readonly status: 'satisfied' | 'violated' | 'not_evaluable';
@@ -114,15 +115,38 @@ function resolveSourceKind(claim: ActiveClaim & { readonly sourceKind?: string }
 /**
  * Resolve claim-ID lineage and redaction tombstones across ALL claims before
  * filtering by period or subject so superseded/redacted claims never reappear.
- * A tombstone terminates its claim lineage for every trust status (confirmed, proposed, rejected).
+ * A tombstone terminates the entire connected supersession lineage across all trust statuses.
  */
 function filterNonSupersededClaims(
   allClaims: readonly EvaluatableClaim[],
 ): (ActiveClaim & { readonly sourceKind?: string })[] {
   const redactedIds = new Set<string>();
+  const neighbors = new Map<string, Set<string>>();
+  function connect(from: string, to: string): void {
+    let linked = neighbors.get(from);
+    if (!linked) {
+      linked = new Set<string>();
+      neighbors.set(from, linked);
+    }
+    linked.add(to);
+  }
   for (const claim of allClaims) {
-    if (!isActiveClaim(claim)) {
-      redactedIds.add(claim.id.toLowerCase());
+    const id = claim.id.toLowerCase();
+    if (!isActiveClaim(claim)) redactedIds.add(id);
+    if (claim.supersedes) {
+      const target = claim.supersedes.id.toLowerCase();
+      connect(id, target);
+      connect(target, id);
+    }
+  }
+  // Walk both directions, including rejected claims and historical revisions.
+  // The visited set also guards against malformed cycles.
+  const queue = [...redactedIds];
+  for (let i = 0; i < queue.length; i++) {
+    for (const linked of neighbors.get(queue[i]!) ?? []) {
+      if (redactedIds.has(linked)) continue;
+      redactedIds.add(linked);
+      queue.push(linked);
     }
   }
 
@@ -239,7 +263,7 @@ function detectConfirmedConflicts(
 
 /**
  * Evaluate a structured condition against current claims using two-axis time rules,
- * trust status gating, M1 `latest`-only aggregation, and source-precedence conflict resolution.
+ * trust status gating, M1 single-value semantics, and source-precedence conflict resolution.
  */
 export function evaluateCondition(
   condition: Condition,
@@ -250,6 +274,22 @@ export function evaluateCondition(
     return {
       status: 'not_evaluable',
       reason: 'aggregation_unsupported_in_m1',
+      usedClaims: [],
+      conflicted: false,
+      conflictingClaims: [],
+      pendingPremises: [],
+    };
+  }
+
+  // Validate even singleton inputs that never reach a recency comparison.
+  if (!isValidTimestamp(condition.period.start) || !isValidTimestamp(condition.period.end)
+    || currentClaims.some(claim => isActiveClaim(claim)
+      ? !isValidTimestamp(claim.recordedAt) || !isValidTimestamp(claim.validPeriod.start)
+        || !isValidTimestamp(claim.validPeriod.end)
+      : !isValidTimestamp(claim.redactedAt))) {
+    return {
+      status: 'not_evaluable',
+      reason: 'invalid_timestamp',
       usedClaims: [],
       conflicted: false,
       conflictingClaims: [],
@@ -269,7 +309,7 @@ export function evaluateCondition(
     options,
   );
   const latestAllBySource = collapsePerSource(periodClaims);
-  const proposedClaims = latestAllBySource.filter(claim => claim.trustStatus === 'proposed');
+  const proposedClaims = latestAllBySource.filter(claim => claim.trustStatus === 'proposed').sort(compareClaimRecency);
 
   const pendingPremises: PendingPremise[] = [];
   for (const proposed of proposedClaims) {

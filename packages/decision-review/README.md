@@ -4,7 +4,8 @@ Pure functions for structured decision condition evaluation, review lifecycle st
 
 ## M1 Design Decisions
 
-### A. Aggregation in M1 (`latest` only)
+### A. Single-value conditions in M1
+- Omitted `aggregation` and `latest` both select one value using source precedence and recency, with the same conflict handling and review identity.
 - Multi-source aggregation (`sum`, `min`, `max`, `average`) is out of scope for M1.
 - Conditions whose `aggregation` is anything other than `'latest'` (or absent/`undefined`) return `{ status: 'not_evaluable', reason: 'aggregation_unsupported_in_m1', usedClaims: [], conflicted: false, conflictingClaims: [], pendingPremises: [] }`.
 - In M2, the data model must first distinguish additive contributions from competing measurements before enabling multi-source aggregation.
@@ -15,19 +16,20 @@ Pure functions for structured decision condition evaluation, review lifecycle st
   1. Latest `recordedAt` (using `compareTimestamps`)
   2. Highest `claim.revision`
   3. Claim ID (lexicographic ascending after lowercase normalization) as the final tie-breaker
-- Selection is completely independent of input array order.
+- Selection and output ordering are independent of input array order. Pending premises use the recency comparator; conflicting claims retain source-precedence order.
 
 ### C. Unified Timestamp Comparison (`@nmm/contracts`)
-- One timestamp parser and comparator (`compareTimestamps` and `parseTimestampNanos` in `packages/contracts/src/timestamps.ts`, exported from `@nmm/contracts`) is used across:
+- One timestamp parser and comparator (`compareTimestamps` and `addTimestampMilliseconds` in `packages/contracts/src/timestamps.ts`, exported from `@nmm/contracts`) is used across:
   - `validPeriodSchema` refinement in `packages/contracts/src/entities.ts`
   - `evaluateCondition` (`periodsEqual` and claim recency)
-  - `reduceReviewLifecycle` (`conditionsEqual` period matching and `computeDeadline`)
+  - `reduceReviewLifecycle` (`conditionsEqual` period matching and deadline arithmetic)
   - `evaluateEscalation` (`nowIso` vs `review.deadline`)
-- It accepts every ISO-8601 offset format valid under the `@nmm/contracts` timestamp schema (including `Z`, `+0530`, and `+05:30`) and compares arbitrary sub-millisecond fractional digits without truncation to milliseconds.
+- Contract validation and comparison share the same grammar, including omitted seconds, `Z`, `+0530`, and `+05:30`. Invalid evaluation timestamps return `not_evaluable` with reason `invalid_timestamp`.
+- Deadline arithmetic and escalation comparisons retain all fractional digits, including beyond nanoseconds.
 
 ### D. Redaction Tombstones Across All Trust Statuses
-- Redaction tombstones remove a claim lineage (`claim.id`) for **every** trust status (`confirmed`, `proposed`, and `rejected`).
-- Redacted proposals never surface as `pendingPremises`, and redacted claims cannot supersede other claims.
+- Redaction tombstones remove all revisions of the redacted claim and every claim linked transitively through supersession in either direction, across **all** trust statuses. Cycles are guarded.
+- Tombstones may retain a value-free `supersedes` reference so correction lineage survives redaction even when the active revision is unavailable. Redacted proposals never surface as `pendingPremises`.
 
 ### E. Required Replay History in `reduceReviewLifecycle`
 - `historicalTriggeringRevisions` is a required, non-optional parameter on `reduceReviewLifecycle(decision, existingReview, trigger, historicalTriggeringRevisions, options?)`.

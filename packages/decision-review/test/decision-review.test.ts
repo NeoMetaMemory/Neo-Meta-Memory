@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { compareTimestamps } from '@nmm/contracts';
+import { claimSchema, compareTimestamps, conditionSchema, validPeriodSchema } from '@nmm/contracts';
 import type { Claim, Condition, Decision, RecordRef, Scope, ValidPeriod } from '@nmm/contracts';
 import {
   applyReviewAction,
@@ -443,7 +443,7 @@ describe('review defect regressions and policy rules', () => {
     expect(evalPartial.usedClaims).toEqual([]);
   });
 
-  it('Decision A: sum and other non-latest aggregations return not_evaluable with aggregation_unsupported_in_m1', () => {
+  it('Decision A: absent and latest select one value; every other aggregation is unsupported in M1', () => {
     const c1 = makeClaim({
       value: 6,
       evidence: { id: '00000000-0000-4000-8000-000000000101', revision: 1, locator: '$.value' },
@@ -469,8 +469,10 @@ describe('review defect regressions and policy rules', () => {
     expect(unsupportedEval.status).toBe('not_evaluable');
     expect(unsupportedEval.reason).toBe('aggregation_unsupported_in_m1');
 
-    const absentAggregation = { ...baseCondition, aggregation: undefined } as unknown as Condition;
-    expect(evaluateCondition(absentAggregation, [c1]).status).toBe('violated');
+    const { aggregation: _aggregation, ...absentAggregation } = baseCondition;
+    const parsed = conditionSchema.parse(absentAggregation);
+    expect(evaluateCondition(parsed, [c1, c2])).toEqual(evaluateCondition(baseCondition, [c1, c2]));
+    expect(evaluateCondition(parsed, [c1, c2]).status).toBe('violated');
   });
 
   it('Defect 5: revision 1 = 12 followed by revision 2 redaction tombstone ends lineage -> not_evaluable', () => {
@@ -797,5 +799,110 @@ describe('review defect regressions and policy rules', () => {
     expect(evalWithSeparateConfirmed.status).toBe('satisfied');
     expect(evalWithSeparateConfirmed.currentValue).toBe(15);
     expect(evalWithSeparateConfirmed.pendingPremises).toEqual([]);
+  });
+});
+
+describe('independent re-check regressions', () => {
+  it('treats omitted and latest aggregation as the same review condition', () => {
+    const { aggregation: _aggregation, ...condition } = baseCondition;
+    const decision = makeDecision(baseCondition);
+    const claim = makeClaim({ value: 9 });
+    const trigger = {
+      triggeringRevision: { id: claim.id, revision: 1 },
+      recordedAt: claim.recordedAt,
+      trustStatus: 'confirmed' as const,
+      evaluation: evaluateCondition(baseCondition, [claim]),
+    };
+    const review = reduceReviewLifecycle(decision, null, trigger, []).review!;
+    expect(reduceReviewLifecycle({ ...decision, condition }, review, {
+      ...trigger, triggeringRevision: { id: claim.id, revision: 2 },
+    }, []).action).toBe('append');
+  });
+
+  it('redacts transitive supersession lineage in both directions across trust statuses and cycles', () => {
+    const a = makeClaim({ value: 12 });
+    const b = makeClaim({ value: 9, supersedes: { id: a.id, revision: 1 } });
+    const c = makeClaim({ value: 8, trustStatus: 'rejected', supersedes: { id: b.id, revision: 1 } });
+    const d = makeClaim({ value: 7, trustStatus: 'proposed', supersedes: { id: c.id, revision: 1 } });
+    const cycle = { ...a, supersedes: { id: d.id, revision: 1 } };
+    const tombstone = {
+      id: b.id, scope, revision: 2, hash: 'hash', reason: 'redacted',
+      redactedBy: 'owner', redactedAt: '2026-05-03T00:00:00Z',
+    };
+    const independent = makeClaim({ value: 15, evidence: { id: randomUUID(), revision: 1, locator: '$.value' } });
+    expect(evaluateCondition(baseCondition, [a, b, c, d, tombstone])).toMatchObject({
+      status: 'not_evaluable', reason: 'no_confirmed_value', usedClaims: [], pendingPremises: [],
+    });
+    expect(evaluateCondition(baseCondition, [cycle, b, c, d, tombstone, independent]))
+      .toEqual(evaluateCondition(baseCondition, [independent]));
+    const redactedCorrection = claimSchema.parse({ ...tombstone, revision: 1, supersedes: { id: a.id, revision: 1 } });
+    expect(evaluateCondition(baseCondition, [a, redactedCorrection, c, d]))
+      .toMatchObject({ status: 'not_evaluable', reason: 'no_confirmed_value', pendingPremises: [] });
+  });
+
+  it('accepts contract timestamps without seconds in periods and claim recency', () => {
+    const period = validPeriodSchema.parse({ start: '2026-04-01T00:00Z', end: '2026-05-01T05:30+0530' });
+    const older = makeClaim({ value: 12, recordedAt: '2026-05-01T23:59:59Z' });
+    const newer = claimSchema.parse(makeClaim({ value: 9, validPeriod: period, recordedAt: '2026-05-02T00:00Z' }));
+    expect(evaluateCondition(baseCondition, [older, newer])).toMatchObject({ status: 'violated', currentValue: 9 });
+  });
+
+  it('reports invalid evaluation timestamps structurally even for a single claim', () => {
+    const invalid = makeClaim({ recordedAt: '2026-05-02T99:00Z' });
+    expect(evaluateCondition(baseCondition, [invalid])).toMatchObject({
+      status: 'not_evaluable', reason: 'invalid_timestamp', usedClaims: [],
+    });
+    expect(evaluateCondition(baseCondition, [makeClaim(), invalid])).toMatchObject({
+      status: 'not_evaluable', reason: 'invalid_timestamp',
+    });
+    expect(evaluateCondition({ ...baseCondition, period: { ...april, start: 'invalid' } }, []))
+      .toMatchObject({ status: 'not_evaluable', reason: 'invalid_timestamp' });
+    expect(validPeriodSchema.safeParse({ start: '2026-04-01T00:00+99:99', end: april.end }).success).toBe(false);
+  });
+
+  it('preserves every fractional digit across deadline arithmetic and UTC rollover', () => {
+    const review = reduceReviewLifecycle(makeDecision(), null, {
+      triggeringRevision: { id: randomUUID(), revision: 1 },
+      recordedAt: '2026-05-02T05:29:59.9990000009+0530',
+      trustStatus: 'confirmed', materialChange: true,
+    }, [], { deadlineMs: 1 }).review!;
+    expect(review.deadline).toBe('2026-05-02T00:00:00.0000000009Z');
+  });
+
+  it('escalates to top supervisor only at the full-precision deadline plus delay', () => {
+    const review = reduceReviewLifecycle(makeDecision(), null, {
+      triggeringRevision: { id: randomUUID(), revision: 1 },
+      recordedAt: '2026-05-02T00:00:00Z',
+      trustStatus: 'confirmed', materialChange: true,
+    }, []).review!;
+    const precise = { ...review, deadline: '2026-05-02T00:00:00.0000000009Z' };
+    const config = { topSupervisorAfterMs: 1 };
+    expect(evaluateEscalation(precise, '2026-05-02T00:00:00.0000000008Z', config).level).toBe(0);
+    expect(evaluateEscalation(precise, '2026-05-02T00:00:00.0010000008Z', config).level).toBe(1);
+    expect(evaluateEscalation(precise, '2026-05-02T00:00:00.0010000009Z', config).level).toBe(2);
+  });
+
+  it('returns identical complete evaluation for every permutation of mixed inputs', () => {
+    const makeDistinct = (value: number, trustStatus: 'confirmed' | 'proposed', recordedAt: string) =>
+      makeClaim({ value, trustStatus, recordedAt, evidence: { id: randomUUID(), revision: 1, locator: '$.value' } });
+    const claims = [
+      makeDistinct(12, 'confirmed', '2026-05-01T00:00:00Z'),
+      makeDistinct(11, 'confirmed', '2026-05-02T00:00:00Z'),
+      makeDistinct(8, 'proposed', '2026-05-01T00:00:00Z'),
+      makeDistinct(9, 'proposed', '2026-05-03T00:00:00Z'),
+    ];
+    const expected = evaluateCondition(baseCondition, claims);
+    expect(expected.usedClaims).toHaveLength(1);
+    expect(expected.conflictingClaims).toHaveLength(2);
+    expect(expected.pendingPremises).toHaveLength(2);
+    function permutations<T>(items: readonly T[]): T[][] {
+      if (items.length === 0) return [[]];
+      return items.flatMap((item, index) =>
+        permutations(items.filter((_, i) => i !== index)).map(rest => [item, ...rest]));
+    }
+    for (const permutation of permutations(claims)) {
+      expect(evaluateCondition(baseCondition, permutation)).toEqual(expected);
+    }
+    expect(expected.pendingPremises.map(premise => premise.value)).toEqual([9, 8]);
   });
 });

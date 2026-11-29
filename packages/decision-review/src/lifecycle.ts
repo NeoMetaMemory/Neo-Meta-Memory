@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { compareTimestamps, idSchema, MemoryError, parseTimestampNanos, reviewSchema } from '@nmm/contracts';
+import { addTimestampMilliseconds, compareTimestamps, idSchema, MemoryError, reviewSchema } from '@nmm/contracts';
 import type { Condition, Decision, RecordRef, Review, ReviewAction, ReviewEntry } from '@nmm/contracts';
 import type { ConditionEvaluation, TrustStatus } from './evaluate.js';
 
@@ -52,7 +52,7 @@ function conditionsEqual(left: Condition | undefined, right: Condition | undefin
     && left.units === right.units
     && compareTimestamps(left.period.start, right.period.start) === 0
     && compareTimestamps(left.period.end, right.period.end) === 0
-    && left.aggregation === right.aggregation;
+    && (left.aggregation ?? 'latest') === (right.aggregation ?? 'latest');
 }
 
 function assertReviewMatchesDecision(decision: Readonly<Decision>, review: Review): void {
@@ -83,25 +83,6 @@ function buildTriggerReason(decision: Decision, trigger: ReviewTrigger): string 
 
 function shouldFlagStructuredReview(evaluation: ConditionEvaluation): boolean {
   return evaluation.status === 'violated' || evaluation.status === 'not_evaluable' || evaluation.conflicted;
-}
-
-function formatTimestampNanos(nanos: bigint): string {
-  const millis = nanos >= 0n
-    ? nanos / 1_000_000n
-    : -((-nanos + 999_999n) / 1_000_000n);
-  const subMsNanos = nanos - millis * 1_000_000n;
-  const iso = new Date(Number(millis)).toISOString();
-  if (subMsNanos === 0n) return iso;
-  const frac = subMsNanos.toString().padStart(6, '0').replace(/0+$/, '');
-  return iso.slice(0, -1) + frac + 'Z';
-}
-
-function computeDeadline(recordedAt: string, deadlineMs: number): string {
-  if (!Number.isFinite(deadlineMs)) {
-    throw new MemoryError('INVALID', 'Invalid trigger deadline offset');
-  }
-  const baseNanos = parseTimestampNanos(recordedAt);
-  return formatTimestampNanos(baseNanos + BigInt(Math.trunc(deadlineMs)) * 1_000_000n);
 }
 
 /**
@@ -217,7 +198,7 @@ export function reduceReviewLifecycle(
     };
   }
 
-  const deadline = computeDeadline(trigger.recordedAt, options.deadlineMs ?? DEFAULT_DEADLINE_MS);
+  const deadline = addTimestampMilliseconds(trigger.recordedAt, options.deadlineMs ?? DEFAULT_DEADLINE_MS);
   const created: Review = reviewSchema.parse({
     id: (options.newReviewId ?? randomUUID)(),
     scope: decision.scope,
