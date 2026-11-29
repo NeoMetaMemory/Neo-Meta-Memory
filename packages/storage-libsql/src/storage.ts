@@ -224,6 +224,12 @@ export class LibsqlStorage implements StorageProvider {
         && (query.recordedAt === undefined || Date.parse(claim.recordedAt) <= Date.parse(query.recordedAt))));
   }
 
+  /** Read all scoped revisions, including value-free tombstones, for lineage-aware evaluation. */
+  async readClaimLineage(context: OperationContext): Promise<Claim[]> {
+    const { db, scope } = await this.scoped(context);
+    return db.run(() => db.list<StoredClaim>('claims', scope));
+  }
+
   async recordWork(context: OperationContext, input: WorkLogEntry): Promise<WorkLogEntry> {
     const entry = parse(workLogEntrySchema, input);
     sameScope(context.scope, entry.scope);
@@ -388,6 +394,7 @@ export class LibsqlStorage implements StorageProvider {
     const matches = (candidate: RecordRef, target: RecordRef) => candidate.id === target.id && candidate.revision === target.revision;
     const claimTombstone = (claim: ActiveClaim) => parse(redactedClaimSchema, {
       id: claim.id, revision: claim.revision, scope: claim.scope, hash: sha256(JSON.stringify(claim)), ...tombstone,
+      ...(claim.supersedes ? { supersedes: claim.supersedes } : {}),
     });
     await db.run(async () => {
       if (!await db.get('source_revisions', scope, ref.id, ref.revision)

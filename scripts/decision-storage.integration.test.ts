@@ -132,5 +132,41 @@ describe('encrypted storage and decision-review integration', () => {
       expect(entries.every(entry => entry.conditionKey === legacyExplicitKey)).toBe(true);
     } finally { key.fill(0); await db.close(); }
   });
-});
 
+  it.each(['claim', 'source'] as const)('I02 removes the entire correction lineage after redacting the %s', async (target) => {
+    const original = await capture(12);
+    const correction = await capture(9, {
+      supersedes: { id: original.claim.id, revision: original.claim.revision },
+      recordedAt: '2026-11-29T09:00:00Z',
+    }, original.source);
+    const before = await store.readClaimLineage(ctx);
+    const corrected = evaluateCondition(condition, before);
+    expect(corrected).toMatchObject({ status: 'violated', currentValue: 9 });
+    const ref = target === 'claim' ? correction.claim : correction.source;
+    await store.redact(ctx, { id: ref.id, revision: ref.revision }, 'privacy');
+
+    const lineage = await store.readClaimLineage(ctx);
+    const tombstone = lineage.find(claim => claim.id === correction.claim.id)!;
+    expect(tombstone).toMatchObject({
+      id: correction.claim.id, revision: correction.claim.revision, scope: ctx.scope,
+      supersedes: { id: original.claim.id, revision: original.claim.revision },
+      hash: sha256(JSON.stringify(before.find(claim => claim.id === correction.claim.id))), reason: 'privacy',
+    });
+    for (const field of ['type', 'metric', 'subject', 'value', 'units', 'evidence', 'author', 'validPeriod']) {
+      expect(tombstone).not.toHaveProperty(field);
+    }
+    expect(await store.queryClaims(ctx)).toEqual([original.claim]);
+    expect(evaluateCondition(condition, lineage)).toMatchObject({
+      status: 'not_evaluable', reason: 'no_confirmed_value', usedClaims: [],
+      conflictingClaims: [], pendingPremises: [],
+    });
+    expect(evaluateCondition(condition, lineage)).not.toHaveProperty('currentValue');
+
+    const foreign = context(ctx.assignment.companyId);
+    expect(await store.readClaimLineage(foreign)).toEqual([]);
+    await expect(store.readClaimLineage({ ...foreign, scope: ctx.scope })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(store.redact(foreign, { id: correction.claim.id, revision: 1 }, 'privacy')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(store.redact(foreign, { id: randomUUID(), revision: 1 }, 'privacy')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+});

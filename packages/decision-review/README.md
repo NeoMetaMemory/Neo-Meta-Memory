@@ -30,6 +30,7 @@ Pure functions for structured decision condition evaluation, review lifecycle st
 ### D. Redaction Tombstones Across All Trust Statuses
 - Redaction tombstones remove all revisions of the redacted claim and every claim linked transitively through supersession in either direction, across **all** trust statuses. Cycles are guarded.
 - Tombstones may retain a value-free `supersedes` reference so correction lineage survives redaction even when the active revision is unavailable. Redacted proposals never surface as `pendingPremises`.
+- Pass the complete scoped claim lineage to the evaluator before filtering by metric, subject or period. The encrypted storage provider exposes this through `readClaimLineage`; its ordinary `queryClaims` returns active claims only.
 
 ### E. Required Replay History in `reduceReviewLifecycle`
 - `historicalTriggeringRevisions` is a required, non-optional parameter on `reduceReviewLifecycle(decision, existingReview, trigger, historicalTriggeringRevisions, options?)`.
