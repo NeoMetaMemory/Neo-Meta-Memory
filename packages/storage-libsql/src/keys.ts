@@ -121,7 +121,15 @@ export class KeyStore {
       try { return operation(); }
       finally {
         const released = path + '.released.' + token;
-        renameSync(path, released);
+        // On Windows a contender reading the owner file briefly pins the directory.
+        // Retry so a successful operation is not failed by releasing its lock.
+        for (let attempt = 0; ; attempt++) {
+          try { renameSync(path, released); break; }
+          catch (error) {
+            if (!['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '') || attempt >= 250) throw error;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+          }
+        }
         rmSync(released, { recursive: true, force: true });
       }
     } finally { rmSync(candidate, { recursive: true, force: true }); }

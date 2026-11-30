@@ -1,16 +1,16 @@
 import { createClient } from '@libsql/client';
 import type { Client, InValue, Row } from '@libsql/client';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { resolve } from 'node:path';
-import { existsSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { closeSync, existsSync, fsyncSync, openSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MemoryError } from '@nmm/contracts';
 
 export const tables = ['source_heads', 'source_revisions', 'claims', 'decisions', 'conditions',
   'reviews', 'review_entries', 'work_log', 'outbox_events', 'consumer_checkpoints', 'capture_idempotency', 'revision_order', 'erasure_pending', 'redaction_lineage'] as const;
 export type Table = typeof tables[number] | 'audit_events';
-export const schemaVersion = 1 as const;
+export const schemaVersion = 2 as const;
 
 // A failed native BEGIN can retain a statement until GC. Coordinate local
 // connections to the same file; other processes still use bounded busy retry.
@@ -38,6 +38,8 @@ const indexes = {
   claim_lookup: "CREATE INDEX claim_lookup ON claims(scope,json_extract(body,'$.metric'),json_extract(body,'$.subject'),json_extract(body,'$.validPeriod.start'),json_extract(body,'$.validPeriod.end'))",
   unique_review_trigger: "CREATE UNIQUE INDEX unique_review_trigger ON review_entries(scope,decision_id,condition_key,json_extract(body,'$.entry.triggeringRevision.id'),rev)",
 };
+
+const outboxIndex = "CREATE INDEX processed_checkpoint ON consumer_checkpoints(scope,json_extract(body,'$.consumer'),json_extract(body,'$.eventId')) WHERE json_extract(body,'$.state')='processed'";
 
 function unavailable(): MemoryError {
   return new MemoryError('PROVIDER_UNAVAILABLE', 'Encrypted database operation failed or integrity check failed');
@@ -77,12 +79,13 @@ export class Database {
       await retry(() => client!.execute('SELECT count(*) FROM sqlite_master'));
       const version = Number((await db.sql('PRAGMA user_version'))[0]?.user_version);
       // Refuse unsupported existing files before changing their journal mode or schema.
-      if (version !== schemaVersion && !(initialize && !existed && version === 0)) throw unavailable();
+      if (version !== schemaVersion && !(initialize && (version === 1 || (!existed && version === 0)))) throw unavailable();
       if (initialize) {
         if (version === schemaVersion) await db.validateSchema();
         await retry(() => client!.execute('PRAGMA journal_mode = WAL'));
         await client.execute('PRAGMA synchronous = FULL');
         await client.execute('PRAGMA secure_delete = ON');
+        if (version === 1) await db.migrateV1(path);
         if (version === 0) await db.transaction(async () => {
           const current = Number((await db.sql('PRAGMA user_version'))[0]?.user_version);
           if (current === schemaVersion) return;
@@ -90,6 +93,7 @@ export class Database {
           for (const table of audit ? ['audit_events'] as const : tables) await db.sql(tableSql(table));
           if (!audit) {
             for (const sql of Object.values(indexes)) await db.sql(sql);
+            await db.sql(outboxIndex);
           }
           await db.sql('PRAGMA user_version = ' + schemaVersion);
         });
@@ -103,6 +107,46 @@ export class Database {
       await releaseNativeHandles();
       throw unavailable();
     }
+  }
+
+  private async migrateV1(path: string): Promise<void> {
+    await this.transaction(async () => {
+      const current = Number((await this.sql('PRAGMA user_version'))[0]?.user_version);
+      if (current === schemaVersion) return;
+      if (current !== 1) throw unavailable();
+      const expected = await this.digest(1);
+      // BEGIN IMMEDIATE excludes competing writers. A separate WAL reader can
+      // vacuum the committed v1 snapshot while the migration holds that lock.
+      const backup = path + '.v1-' + randomUUID() + '.backup';
+      // A prior interrupted migration left the original v1 intact. Remove its
+      // incomplete snapshot before creating a replacement under the writer lock.
+      await this.removeMigrationSnapshots();
+      writeFileSync(path + '.v1-manifest.json', JSON.stringify({ snapshots: [basename(backup)] }), { mode: 0o600, flush: true });
+      const reader = createClient({ url: pathToFileURL(path).href, encryptionKey: this.#key.toString('hex') });
+      try {
+        await reader.execute('PRAGMA busy_timeout = 50');
+        await reader.execute('PRAGMA synchronous = FULL');
+        await reader.execute({ sql: 'VACUUM INTO ?', args: [backup] });
+      } finally { reader.close(); }
+      const snapshotClient = createClient({ url: pathToFileURL(backup).href, encryptionKey: this.#key.toString('hex') });
+      const snapshot = new Database(snapshotClient, Buffer.from(this.#key), this.audit, backup);
+      try {
+        if (await snapshot.digest(1) !== expected) throw unavailable();
+      } finally { await snapshot.close(false); }
+      const fd = openSync(backup, 'r+');
+      try { fsyncSync(fd); } finally { closeSync(fd); }
+      if (process.platform !== 'win32') {
+        const directory = openSync(resolve(backup, '..'), 'r');
+        try { fsyncSync(directory); } finally { closeSync(directory); }
+      }
+      // V1 recorded a claim as completion. It cannot distinguish success from
+      // a crashed claimant. Replay these events using the idempotency contract.
+      if (!this.audit) { 
+        await this.sql('DELETE FROM consumer_checkpoints');
+        await this.sql(outboxIndex);
+      }
+      await this.sql('PRAGMA user_version = ' + schemaVersion);
+    });
   }
 
   async sql(sql: string, args: InValue[] = []): Promise<Row[]> {
@@ -189,8 +233,8 @@ export class Database {
     } else await this.sql('INSERT INTO ' + table + '(scope,id,rev,body,content_hash) VALUES(?,?,?,?,?)',args);
   }
 
-  async validateSchema(): Promise<void> {
-    if (Number((await this.sql('PRAGMA user_version'))[0]?.user_version) !== schemaVersion) throw unavailable();
+  async validateSchema(version: 1 | 2 = schemaVersion): Promise<void> {
+    if (Number((await this.sql('PRAGMA user_version'))[0]?.user_version) !== version) throw unavailable();
     const objects = await this.sql("SELECT name,type,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'");
     for (const table of this.audit ? ['audit_events'] as const : tables) {
       if (!objects.some(row => row.name === table && row.type === 'table')) throw unavailable();
@@ -208,8 +252,29 @@ export class Database {
         if (!objects.some(row => row.name === name && row.type === 'index' && row.sql === sql)) throw unavailable();
       }
     }
-    const expectedCount = this.audit ? 1 : tables.length + Object.keys(indexes).length;
+    if (!this.audit && version === 2 && !objects.some(row => row.name === 'processed_checkpoint' && row.type === 'index' && row.sql === outboxIndex)) throw unavailable();
+    const expectedCount = this.audit ? 1 : tables.length + Object.keys(indexes).length + (version === 2 ? 1 : 0);
     if (objects.length !== expectedCount) throw unavailable();
+  }
+
+  private migrationSnapshots(): string[] {
+    // Scan as well as recording a manifest so an interrupted manifest write
+    // or a snapshot produced by an older build cannot hide retained data.
+    const prefix = basename(this.path) + '.v1-';
+    return readdirSync(dirname(this.path))
+      .filter(name => name.toLowerCase().startsWith(prefix.toLowerCase()) &&
+        /\.backup(?:-wal|-shm|-journal)?$/.test(name))
+      .map(name => join(dirname(this.path), name));
+  }
+
+  hasMigrationSnapshots(): boolean {
+    return this.migrationSnapshots().length > 0;
+  }
+
+  async removeMigrationSnapshots(): Promise<void> {
+    await releaseNativeHandles();
+    for (const path of this.migrationSnapshots()) rmSync(path);
+    rmSync(this.path + '.v1-manifest.json', { force: true });
   }
 
   async retryErasure(): Promise<boolean> {
@@ -232,8 +297,8 @@ export class Database {
     }
   }
 
-  async digest(): Promise<string> {
-    await this.validateSchema();
+  async digest(version: 1 | 2 = schemaVersion): Promise<string> {
+    await this.validateSchema(version);
     const contents: unknown[] = [];
     for (const table of this.audit ? ['audit_events'] as const : tables) {
       const rows = await this.sql('SELECT * FROM ' + table + ' ORDER BY scope,id,rev');

@@ -90,7 +90,7 @@ export async function createMemoryRuntime(options: RuntimeOptions): Promise<Memo
     if (closed) return;
     closed = true;
     await service.drain();
-    await host.storage.close();
+    await host.close();
   };
 
   return { dataDir, storageDir, host, service, close };

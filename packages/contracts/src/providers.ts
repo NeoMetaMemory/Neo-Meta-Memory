@@ -312,7 +312,43 @@ export interface SubscriberCheckpoint {
 export interface EventSubscriber {
   id: string;
   eventVersions: Record<string, readonly number[]>;
+  /** Delivery is at least once and may be concurrent, including after an
+   * effect commits. Use event.id as the idempotency key. The first subscriber
+   * after a v1-to-v2 migration replays historical events. Events carry only
+   * references; handlers must re-read records through scoped storage.
+   * Resolve only after durable effects have committed. */
   handle(event: Event): Promise<void>;
+}
+
+/** Trusted host-only capability bound to one consumer and one exact scope.
+ * A lease token fences stale completions, including repeated claims by one owner. */
+export interface OutboxLease {
+  event: Event;
+  token: string;
+  expiresAt: number;
+}
+export type OutboxClaim =
+  | { state: 'empty' }
+  | { state: 'blocked'; retryAt: number }
+  | { state: 'claimed'; lease: OutboxLease };
+/** An unprocessed event whose delivery has been attempted at least a threshold
+ * number of times. `lastError` is a short error code, never message text. */
+export interface StuckOutboxEvent {
+  eventId: string;
+  attempts: number;
+  lastError?: string;
+  state: 'claimed' | 'waiting';
+  retryAt: number;
+}
+export interface DurableOutboxConsumer {
+  claimCheckpoint(now: number, leaseMs: number): Promise<OutboxClaim>;
+  renew(lease: OutboxLease, now: number, leaseMs: number): Promise<boolean>;
+  markProcessed(lease: OutboxLease, now: number): Promise<boolean>;
+  /** `errorCode` is recorded on the checkpoint. Storage keeps only a short
+   * upper-case code and replaces anything else, so message text is never stored. */
+  release(lease: OutboxLease, now: number, retryAt: number, errorCode?: string): Promise<boolean>;
+  /** Events of this consumer and scope with at least `minAttempts` claims that are not processed. */
+  stuck?(minAttempts: number): Promise<StuckOutboxEvent[]>;
 }
 
 /** Runtime result contracts for the in-process provider boundary. */
