@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -48,10 +49,8 @@ describe('host capture pipeline', () => {
 
   afterEach(async () => {
     await host.storage.close();
-    try { rmSync(directory, { recursive: true, force: true }); }
-    catch (error) {
-      if (!['EBUSY', 'EPERM', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-    }
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    expect(existsSync(directory)).toBe(false);
   });
 
   async function reviewFixture() {

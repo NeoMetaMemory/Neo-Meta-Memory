@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -732,7 +733,8 @@ describe('ADR 0002 provider integrity', () => {
       }, []).action).toBe('no-op');
     } finally {
       await realStorage.close();
-      try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows native lock cleanup */ }
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      expect(existsSync(dir)).toBe(false);
     }
   });
 });
