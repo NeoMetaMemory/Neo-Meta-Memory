@@ -87,6 +87,12 @@ describe('valid and recording time axes', () => {
       expect(await store.queryClaims(ctx, { validPeriod: april, recordedAt: competitor.source.recordedAt })).toEqual(disputed);
       expect(await store.cite(ctx, competitor.claim.evidence, { validPeriod: april })).toEqual(competitor.source);
       expect(await store.queryClaims(other)).toEqual([]);
+      const may = { start: '2026-05-01T00:00:00Z', end: '2026-06-01T00:00:00Z' };
+      const trusted = fixture(20, '2026-05-08T09:00:00Z', may);
+      const newerProposed = { ...trusted.claim, id: randomUUID(), value: 21, trustStatus: 'proposed' as const,
+        recordedAt: '2026-05-08T10:00:00Z', evidence: { ...trusted.claim.evidence, locator: '$.notes[0]' } };
+      await store.capture(ctx, trusted.source, trusted.event, randomUUID(), [newerProposed, trusted.claim]);
+      expect(await store.queryClaims(ctx, { validPeriod: may })).toEqual([trusted.claim]);
       await expect(store.cite(other, first.claim.evidence)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     } finally {
       await store.close();
