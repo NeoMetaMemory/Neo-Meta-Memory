@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -48,10 +49,8 @@ describe('host capture pipeline', () => {
 
   afterEach(async () => {
     await host.storage.close();
-    try { rmSync(directory, { recursive: true, force: true }); }
-    catch (error) {
-      if (!['EBUSY', 'EPERM', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-    }
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    expect(existsSync(directory)).toBe(false);
   });
 
   async function reviewFixture() {
@@ -136,8 +135,9 @@ describe('host capture pipeline', () => {
     ] });
   });
 
-  it('reconciles both corrected premises in one capture and ignores an unrelated period on replay', async () => {
+  it('collapses one source same-cell outcomes to its current claim and ignores an unrelated period on replay', async () => {
     // The M1 extractor emits one outcome; simulate a multi-outcome extractor at the storage boundary.
+    // NMM-16: each source counts once per cell, so two April outcomes from one capture yield one current premise.
     const capture = host.storage.capture.bind(host.storage);
     const correct = host.storage.correct.bind(host.storage);
     const march = fixture('t10-late-march-8').payload as { validPeriod: ActiveClaim['validPeriod'] };
@@ -159,7 +159,7 @@ describe('host capture pipeline', () => {
       const current = await host.storage.queryClaims(ctx);
       const expected = current.filter(claim => claim.validPeriod.start !== march.validPeriod.start)
         .map(claim => ({ id: claim.id, revision: claim.revision })).sort((a, b) => a.id.localeCompare(b.id));
-      expect(expected).toHaveLength(2);
+      expect(expected).toHaveLength(1);
       const reviews = await host.storage.listReviews(reviewer);
       expect(reviews).toHaveLength(1);
       expect(reviews[0]).toMatchObject({ decisionId: d.id, state: 'open' });

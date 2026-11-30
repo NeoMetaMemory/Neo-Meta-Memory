@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -62,11 +63,8 @@ describe('encrypted libSQL storage', () => {
   });
   afterEach(async () => {
     await Promise.all(connections.map(connection => connection.close()));
-    // Native prepared statement handles may live until the Windows worker exits.
-    try { rmSync(directory, { recursive: true, force: true }); }
-    catch (error) {
-      if (!['EBUSY', 'EPERM', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-    }
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    expect(existsSync(directory)).toBe(false);
   });
   function secondConnection(): LibsqlStorage {
     const connection = new LibsqlStorage(directory);

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -40,11 +41,8 @@ describe('encrypted storage and decision-review integration', () => {
 
   afterEach(async () => {
     await store.close();
-    try { rmSync(directory, { recursive: true, force: true }); }
-    catch (error) {
-      // Native prepared statements can keep Windows file handles alive until worker exit.
-      if (!['EBUSY', 'EPERM', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-    }
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    expect(existsSync(directory)).toBe(false);
   });
 
   async function capture(value: number, overrides: Partial<ActiveClaim> = {}, previous?: SourceRevision, caller = ctx) {
