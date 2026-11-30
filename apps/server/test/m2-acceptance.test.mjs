@@ -140,7 +140,11 @@ describe('T12 supersede and review lifecycle completion', () => {
     const running = await startServer({ dataDir: f.dir, httpPort: 0, enableHttp: true, enableMcp: false });
     const ownerToken = f.issue(reportA.scope, owner, full);
     const workerToken = f.issue(reportA.scope, 'agent-worker', ['read', 'capture'], { role: 'worker' });
-    const supervisorToken = f.issue(reportA.scope, 'supervisor-bob', ['read', 'review']);
+    // Only a person confirms or rejects. These are people with and without `read`, and agents holding `review`.
+    const supervisorToken = f.issue(reportA.scope, 'supervisor-bob', ['read', 'review'], { role: 'human' });
+    const reviewOnlyToken = f.issue(reportA.scope, 'reviewer-carol', ['review'], { role: 'human' });
+    const selfReviewingWorker = f.issue(reportA.scope, 'agent-worker', ['read', 'capture', 'review'], { role: 'worker' });
+    const authorAsPerson = f.issue(reportA.scope, 'agent-worker', ['read', 'review'], { role: 'human' });
 
     let activeToken = ownerToken;
     const mcp = createMcpServer(running.runtime.service, () => activeToken);
@@ -193,6 +197,26 @@ describe('T12 supersede and review lifecycle completion', () => {
       assert.equal(pending1.value, 9);
       assert.equal(pending1.reason, 'proposed_crosses_condition');
 
+      // `review` without `read` lists the premise by refs and ids only: no value, and none of its text.
+      const bare = await post('/v1/list-reviews', reviewOnlyToken, { includePendingPremises: true });
+      assert.equal(bare.status, 200);
+      assert.equal(bare.json.pendingPremises.length, 1);
+      assert.deepEqual(bare.json.pendingPremises[0].claimRef, pending1.claimRef);
+      assert.ok(!('value' in bare.json.pendingPremises[0]));
+      assert.ok(!JSON.stringify(bare.json).includes('"value"'));
+
+      // The agent that proposed the claim cannot confirm it, even holding `review`, and neither can a person
+      // acting under the author's own subject. Both get the answer for a claim that does not exist.
+      const missing = await post('/v1/confirm-claim', supervisorToken, { claimId: randomUUID(), verdict: 'confirm' });
+      assert.equal(missing.status, 404);
+      for (const token of [selfReviewingWorker, authorAsPerson, ownerToken]) {
+        const denied = await post('/v1/confirm-claim', token, { claimId: pending1.claimRef.id, verdict: 'confirm' });
+        assert.equal(denied.status, 404);
+        assert.deepEqual(denied.json, missing.json);
+      }
+      const stillPending = await post('/v1/list-reviews', supervisorToken, { includePendingPremises: true });
+      assert.equal(stillPending.json.pendingPremises.length, 1);
+
       activeToken = supervisorToken;
       const mcpQueue1 = await client.callTool({ name: 'memory_list_reviews', arguments: {} });
       assert.notEqual(mcpQueue1.isError, true);
@@ -207,6 +231,15 @@ describe('T12 supersede and review lifecycle completion', () => {
       assert.equal(rejected.status, 200);
       assert.equal(rejected.json.revision, 2);
       assert.equal(rejected.json.trustStatus, 'rejected');
+      assert.equal(rejected.json.value, 9);
+
+      // A review-only person sees refs and trust status, not the value. Repeating the verdict is idempotent.
+      const repeat = await post('/v1/confirm-claim', reviewOnlyToken, { claimId: pending1.claimRef.id, verdict: 'reject' });
+      assert.equal(repeat.status, 200);
+      assert.equal(repeat.json.revision, 2);
+      assert.equal(repeat.json.trustStatus, 'rejected');
+      assert.ok(!('value' in repeat.json));
+      assert.equal((await post('/v1/confirm-claim', supervisorToken, { claimId: pending1.claimRef.id, verdict: 'confirm' })).status, 409);
 
       const queueAfterReject = await post('/v1/list-reviews', supervisorToken, { includePendingPremises: true });
       assert.equal(queueAfterReject.json.reviews.length, 0);
@@ -239,18 +272,34 @@ describe('T12 supersede and review lifecycle completion', () => {
       assert.equal(review.state, 'open');
       assert.deepEqual(review.entries[0].triggeringRevision, { id: pending2.claimRef.id, revision: 2 });
 
-      // Reassign to supervisor-bob without changing decision status
-      const reassigned = await post('/v1/update-review', supervisorToken, {
-        reviewId: review.id,
-        action: { type: 'reassign', owner: 'supervisor-bob' },
-      });
+      // A holder of `review` who does not own it cannot take it, and so cannot reach resolve through it.
+      const mine = { reviewId: review.id, action: { type: 'reassign', owner: 'supervisor-bob' } };
+      const unknown = await post('/v1/update-review', supervisorToken, { ...mine, reviewId: randomUUID() });
+      assert.equal(unknown.status, 404);
+      for (const action of [mine.action, { type: 'resolve', outcome: 'cancel' }]) {
+        const taken = await post('/v1/update-review', supervisorToken, { reviewId: review.id, action });
+        assert.equal(taken.status, 404);
+        assert.deepEqual(taken.json, unknown.json);
+      }
+      const unchanged = await post('/v1/list-reviews', ownerToken, { state: 'open' });
+      assert.deepEqual(unchanged.json.map(item => [item.id, item.owner]), [[review.id, owner]]);
+
+      // The owner acknowledges, then reassigns: the review is open again for the new owner and the decision is untouched.
+      assert.equal((await post('/v1/update-review', ownerToken, { reviewId: review.id, action: { type: 'acknowledge' } })).json.state, 'acknowledged');
+      const reassigned = await post('/v1/update-review', ownerToken, mine);
       assert.equal(reassigned.status, 200);
       assert.equal(reassigned.json.owner, 'supervisor-bob');
       assert.equal(reassigned.json.state, 'open');
+      const handover = reassigned.json.entries.at(-1);
+      assert.deepEqual(handover.reassignment, { from: owner, to: 'supervisor-bob', by: owner });
 
       const handoff = await post('/v1/handoff', ownerToken, {});
       assert.equal(handoff.json.decisions[0].revision, 1);
       assert.equal(handoff.json.decisions[0].status, 'approved');
+
+      // The former owner has lost it; the new owner holds it.
+      assert.equal((await post('/v1/update-review', ownerToken, { reviewId: review.id, action: { type: 'resolve', outcome: 'proceed' } })).status, 404);
+      assert.equal((await post('/v1/update-review', supervisorToken, { reviewId: review.id, action: { type: 'acknowledge' } })).status, 200);
     } finally {
       await client.close();
       await mcp.close();

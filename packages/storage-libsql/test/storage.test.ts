@@ -956,6 +956,58 @@ describe('encrypted libSQL storage', () => {
     expect(await store.readHandoffReviews(ctx)).toEqual([r1Superseded, r2]);
   });
 
+  describe('review reassignment', () => {
+    async function acknowledgedReview() {
+      const first = await capture(9);
+      const condition: Condition = { metric: 'inquiries', subject: 'campaign', operator: '>=', value: 10, units: 'count', period, aggregation: 'latest' };
+      const decision: Decision = { id: randomUUID(), revision: 1, scope: ctx.scope, recordedAt: now, owner: 'owner', status: 'approved',
+        action: 'repeat', alternatives: [], evidenceRefs: [{ id: first.claim.id, revision: 1 }], condition };
+      await store.recordDecision(ctx, decision);
+      const review = await store.createReview(ctx, { id: randomUUID(), scope: ctx.scope, decisionId: decision.id, condition, state: 'open',
+        entries: [{ triggeringRevision: first.event.recordRef, reason: 'violated (9)', recordedAt: now }], owner: 'owner', escalationLevel: 0, deadline: now });
+      const acknowledged = await store.updateReview(ctx, { ...review, state: 'acknowledged' }, 'open');
+      const reassignment = { from: 'owner', to: 'bob', by: 'owner' };
+      const handover = { ...acknowledged, state: 'open' as const, owner: 'bob', entries: [...acknowledged.entries, {
+        triggeringRevision: { id: review.id, revision: 1 }, reason: 'Reassigned from owner to bob by owner', recordedAt: now, reassignment }] };
+      return { first, condition, decision, acknowledged, handover };
+    }
+    const asOwner = (subject: string): OperationContext => ({ ...ctx, assignment: { ...ctx.assignment, subject } });
+
+    it('lets only the current owner reassign, resets acknowledged, records the handover and an event', async () => {
+      const { acknowledged, handover, decision, condition, first } = await acknowledgedReview();
+      // Anyone else, including a holder of `review`, gets the answer for a missing review and changes nothing.
+      await expect(store.updateReview(asOwner('mallory'), handover, 'acknowledged')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(await store.listReviews(ctx)).toEqual([acknowledged]);
+
+      const reassigned = await store.updateReview(asOwner('owner'), handover, 'acknowledged');
+      expect(reassigned).toMatchObject({ state: 'open', owner: 'bob' });
+      expect(reassigned.entries.at(-1)).toMatchObject({ reassignment: { from: 'owner', to: 'bob', by: 'owner' } });
+      expect(await store.listReviews(ctx, { state: 'open', owner: 'bob' })).toEqual([reassigned]);
+      expect((await store.listDecisions(ctx)).map(item => [item.revision, item.status])).toEqual([[1, 'approved']]);
+      expect(await store.readOutbox(ctx, 'worker')).toContainEqual(expect.objectContaining({
+        type: 'review.reassigned', version: 1, recordRef: { id: acknowledged.id, revision: 1 } }));
+      // The handover is not a trigger: replay history holds only the real triggering revision.
+      expect(await store.readReplayHistory(ctx, decision.id, condition)).toEqual([first.event.recordRef]);
+      // The former owner can no longer reassign or resolve it.
+      await expect(store.updateReview(asOwner('owner'), { ...reassigned, owner: 'owner', entries: [...reassigned.entries, { ...handover.entries.at(-1)!,
+        triggeringRevision: { id: acknowledged.id, revision: 2 }, reassignment: { from: 'bob', to: 'owner', by: 'owner' } }] }, 'open'))
+        .rejects.toMatchObject({ code: 'NOT_FOUND' });
+    });
+
+    it('refuses an owner change that is not a recorded handover by the caller', async () => {
+      const { handover, acknowledged } = await acknowledgedReview();
+      const unrecorded = { ...handover, entries: acknowledged.entries };
+      const forged = { ...handover, entries: [...acknowledged.entries, { ...handover.entries.at(-1)!, reassignment: { from: 'owner', to: 'bob', by: 'mallory' } }] };
+      const stillAcknowledged = { ...handover, state: 'acknowledged' as const };
+      for (const input of [unrecorded, forged, stillAcknowledged]) {
+        await expect(store.updateReview(asOwner('owner'), input, 'acknowledged')).rejects.toMatchObject({ code: 'INVALID' });
+      }
+      // Without a new owner an acknowledged review still cannot go back to open.
+      await expect(store.updateReview(asOwner('owner'), { ...acknowledged, state: 'open' }, 'acknowledged')).rejects.toMatchObject({ code: 'CONFLICT' });
+      expect(await store.listReviews(ctx)).toEqual([acknowledged]);
+    });
+  });
+
   describe('confirmClaim', () => {
     const confirmedAt = '2026-11-29T09:00:00Z';
     /** An agent in the same project, with a subject and assignment of its own. */
