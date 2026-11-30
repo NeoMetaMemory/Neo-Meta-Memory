@@ -39,7 +39,7 @@ describe('apps/server unit tests', () => {
       [company.toUpperCase()]: { sourceKinds: ['campaign-system'], ingestionRoles: ['ingestion'] },
     }));
     expect(loadCompanyConfig(dir)).toEqual({
-      [company]: { sourceKinds: ['campaign-system'], ingestionRoles: ['ingestion'] },
+      [company]: { sourceKinds: ['campaign-system'], ingestionRoles: ['ingestion'], sourcePrecedence: [] },
     });
 
     writeFileSync(join(dir, 'bad.json'), '{"__proto__": {"admin": true}}');

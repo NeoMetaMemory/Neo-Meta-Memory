@@ -16,7 +16,7 @@ interface Metadata {
 }
 export type RecallCandidate = Metadata & (
   | { kind: 'card'; page: WikiPage; evidence: readonly RecallEvidence[] }
-  | { kind: 'claim'; claim: Claim; evidence: readonly RecallEvidence[] }
+  | { kind: 'claim'; claim: Claim; evidence: readonly RecallEvidence[]; alternatives?: readonly ActiveClaim[] }
 );
 export type KeywordQuery = {
   task: string;
@@ -34,7 +34,7 @@ export type ScopeAuthorizer = (scope: Scope) => boolean;
 function allowed(candidate: RecallCandidate, canRead: ScopeAuthorizer): boolean {
   const scopes = candidate.kind === 'card'
     ? [candidate.page.scope, ...candidate.page.contributingScopes]
-    : [candidate.claim.scope];
+    : [candidate.claim.scope, ...(candidate.alternatives ?? []).map(claim => claim.scope)];
   return [...scopes, ...candidate.evidence.map(item => item.source.scope)]
     .every(scope => canRead(scopeSchema.parse(scope)));
 }
@@ -52,7 +52,9 @@ function normalized(candidate: RecallCandidate): RecallCandidate | undefined {
   if (!('value' in candidate.claim)) return undefined;
   const claim = activeClaimSchema.parse(candidate.claim);
   if (!evidence.some(({ ref }) => evidenceKey(ref) === evidenceKey(claim.evidence))) return undefined;
-  return { ...candidate, claim, evidence };
+  const alternatives = candidate.alternatives?.map(item => activeClaimSchema.parse(item));
+  if (alternatives?.some(item => !evidence.some(({ ref }) => evidenceKey(ref) === evidenceKey(item.evidence)))) return undefined;
+  return { ...candidate, claim, evidence, ...(alternatives ? { alternatives } : {}) };
 }
 
 export function evidenceKey(ref: EvidenceRef): string {
@@ -73,6 +75,7 @@ function score(candidate: RecallCandidate, query: KeywordQuery): RankedMatch | u
     : 'value' in candidate.claim ? JSON.stringify({
       metric: candidate.claim.metric, subject: candidate.claim.subject,
       value: candidate.claim.value, units: candidate.claim.units,
+      alternatives: candidate.alternatives?.map(claim => claim.value),
     }) : '';
   const topics = words((candidate.topics ?? []).join(' '));
   const task = words(query.task);

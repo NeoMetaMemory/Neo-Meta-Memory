@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { manifestSchema, MemoryError } from '@nmm/contracts';
+import { manifestSchema, MemoryError, claimCellKey, claimMeasurementKey } from '@nmm/contracts';
 import type { Decision, DecisionReviewProvider, MemoryViewStorage, OperationContext, RecordRef, JsonValue } from '@nmm/contracts';
 import { evaluateCondition } from './evaluate.js';
 import { applyReviewAction, reduceReviewLifecycle } from './lifecycle.js';
@@ -36,7 +36,7 @@ export function createDecisionReviewProvider(storage: MemoryViewStorage, scan: (
 }
 
 /** Host-only post-commit subscriber. Reconciles the exact scope of the committed capture. */
-export async function reviewCapture(storage: MemoryViewStorage, context: OperationContext, ref: RecordRef): Promise<void> {
+export async function reviewCapture(storage: MemoryViewStorage, context: OperationContext, ref: RecordRef, sourcePrecedence: readonly string[] = []): Promise<void> {
   const sources = await storage.listSources(context);
   const trigger = sources.find(source => source.id === ref.id && source.revision === ref.revision);
   if (!trigger || trigger.scope.level !== context.scope.level || trigger.scope.companyId !== context.scope.companyId
@@ -56,11 +56,19 @@ export async function reviewCapture(storage: MemoryViewStorage, context: Operati
     let existing = reviews.find(r => r.decisionId === decision.id && (r.state === 'open' || r.state === 'acknowledged')) ?? null;
     const history = await storage.readReplayHistory(context, decision.id, decision.condition);
     const condition = decision.condition;
-    const evaluation = condition ? evaluateCondition(condition, lineage) : undefined;
+    const evaluation = condition ? evaluateCondition(condition, lineage, {
+      sourcePrecedence, sourceKindOf: claim => sources.find(source => source.id === claim.evidence.id && source.revision === claim.evidence.revision)?.sourceKind,
+    }) : undefined;
     const decisionSequence = await storage.readRevisionSequence(context, 'decision', { id: decision.id, revision: decision.revision });
     for (const { claim, sequence } of changes) {
       if (sequence <= decisionSequence) continue;
-      const dependency = decision.evidenceRefs.some(premise => premise.id === claim.id && premise.revision < claim.revision);
+      const dependency = decision.evidenceRefs.some(premise => {
+        if (premise.id === claim.id && premise.revision < claim.revision) return true;
+        const original = lineage.find(item => item.id === premise.id && item.revision === premise.revision);
+        return original && 'type' in original && original.trustStatus === 'confirmed' &&
+          claim.trustStatus === 'confirmed' && claim.conflicted && original.evidence.id !== claim.evidence.id &&
+          claimCellKey(original) === claimCellKey(claim) && claimMeasurementKey(original) !== claimMeasurementKey(claim);
+      });
       if (evaluation ? !evaluation.premiseClaims.some(premise => premise.id === claim.id && premise.revision === claim.revision) : !dependency) continue;
       const triggeringRevision = { id: claim.id, revision: claim.revision };
       const transition = reduceReviewLifecycle(decision, existing, {

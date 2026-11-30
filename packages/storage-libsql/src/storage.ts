@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import {
   activeClaimSchema, captureInputSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
   reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema, normalizeCondition,
-  compareTimestamps, isValidTimestamp, validPeriodSchema,
+  compareTimestamps, isValidTimestamp, validPeriodSchema, claimCellKey, claimMeasurementKey, compareClaimRecency,
 } from '@nmm/contracts';
 import type {
   AsOf, AuditEvent, CaptureInput, Claim, ClaimQuery, Condition, Decision, Event, EvidenceRef, OperationContext, RecordRef,
@@ -336,19 +336,36 @@ export class LibsqlStorage implements StorageProvider {
     validateAsOf(query);
     return db.run(async () => {
       const current = new Map<string, number>();
-      if (!query.history) {
-        for (const source of await db.list<SourceRevision>('source_revisions', scope)) {
-          if (query.recordedAt !== undefined && compareTimestamps(source.recordedAt, query.recordedAt) > 0) continue;
-          current.set(source.id, Math.max(current.get(source.id) ?? 0, source.revision));
-        }
+      const knownSources = await db.list<SourceRevision>('source_revisions', scope);
+      const knownRefs = new Set<string>();
+      for (const source of knownSources) {
+        if (query.recordedAt !== undefined && compareTimestamps(source.recordedAt, query.recordedAt) > 0) continue;
+        current.set(source.id, Math.max(current.get(source.id) ?? 0, source.revision));
+        if (!source.tombstone) knownRefs.add(refKey(source));
       }
-      return (await db.list<StoredClaim>('claims', scope))
+      const known = (await db.list<StoredClaim>('claims', scope))
         .filter((claim): claim is ActiveClaim => !isRedacted(claim))
-        .filter(claim => (query.history || current.get(claim.evidence.id) === claim.evidence.revision)
-          && (query.metric === undefined || query.metric === claim.metric)
+        .filter(claim => knownRefs.has(refKey(claim.evidence)) &&
+          (query.recordedAt === undefined || compareTimestamps(claim.recordedAt, query.recordedAt) <= 0));
+      const superseded = new Set(known.flatMap(claim => claim.supersedes ? [refKey(claim.supersedes)] : []));
+      const active = known.filter(claim => current.get(claim.evidence.id) === claim.evidence.revision &&
+        claim.trustStatus !== 'rejected' && !superseded.has(refKey(claim)));
+      const cells = new Map<string, Map<string, ActiveClaim>>();
+      for (const claim of active) {
+        const key = claimCellKey(claim);
+        const sources = cells.get(key) ?? new Map<string, ActiveClaim>();
+        const previous = sources.get(claim.evidence.id);
+        if (!previous || compareClaimRecency(claim, previous) < 0) sources.set(claim.evidence.id, claim);
+        cells.set(key, sources);
+      }
+      const conflicts = new Set([...cells].filter(([, sources]) =>
+        new Set([...sources.values()].map(claimMeasurementKey)).size > 1).map(([key]) => key));
+      const activeRefs = new Set(active.map(refKey));
+      return (query.history ? known : active)
+        .filter(claim => (query.metric === undefined || query.metric === claim.metric)
           && (query.subject === undefined || query.subject === claim.subject)
-          && (query.validPeriod === undefined || overlaps(claim.validPeriod, query.validPeriod))
-          && (query.recordedAt === undefined || compareTimestamps(claim.recordedAt, query.recordedAt) <= 0));
+          && (query.validPeriod === undefined || overlaps(claim.validPeriod, query.validPeriod)))
+        .map(claim => ({ ...claim, conflicted: activeRefs.has(refKey(claim)) && conflicts.has(claimCellKey(claim)) }));
     });
   }
 
