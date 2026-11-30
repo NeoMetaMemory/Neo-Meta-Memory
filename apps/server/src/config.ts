@@ -7,11 +7,15 @@ import { parseSafeJson } from './errors.js';
 export const companyPolicySchema = z.object({
   sourceKinds: z.array(z.string().min(1)).default([]),
   ingestionRoles: z.array(z.string().min(1)).default([]),
+  // Custom kinds are allowed; unlisted kinds rank after all listed kinds.
+  sourcePrecedence: z.array(z.string().min(1).refine(kind => kind === kind.trim()))
+    .refine(kinds => new Set(kinds).size === kinds.length).default([]),
 }).strict();
 
 export type CompanyPolicy = Readonly<{
   sourceKinds: readonly string[];
   ingestionRoles: readonly string[];
+  sourcePrecedence: readonly string[];
 }>;
 export type CompanyConfigMap = Readonly<Record<string, CompanyPolicy>>;
 
@@ -36,6 +40,7 @@ export function loadCompanyConfig(dataDir: string, configPath?: string): Company
     normalized[idSchema.parse(id)] = Object.freeze({
       sourceKinds: Object.freeze([...policy.sourceKinds]),
       ingestionRoles: Object.freeze([...policy.ingestionRoles]),
+      sourcePrecedence: Object.freeze([...policy.sourcePrecedence]),
     });
   }
   return Object.freeze(normalized);

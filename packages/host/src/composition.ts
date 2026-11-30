@@ -8,12 +8,14 @@ import { createHandoffProvider, handoffManifest } from '@nmm/handoff';
 import { ProviderRegistry, scopeKey } from './registry.js';
 
 /** First-party composition root. Only the capture pipeline receives the attestation identity. */
-export function createCaptureHost(directory: string, companySystemOfRecord: Readonly<Record<string, { readonly sourceKinds: readonly string[]; readonly ingestionRoles: readonly string[] }>>, now?: () => string) {
+export function createCaptureHost(directory: string, companySystemOfRecord: Readonly<Record<string, { readonly sourceKinds: readonly string[]; readonly ingestionRoles: readonly string[]; readonly sourcePrecedence?: readonly string[] }>>, now?: () => string) {
   const policies = new Map(Object.entries(companySystemOfRecord).map(([id, policy]) => [id, Object.freeze({
     sourceKinds: Object.freeze([...policy.sourceKinds]), ingestionRoles: Object.freeze([...policy.ingestionRoles]),
+    sourcePrecedence: Object.freeze([...(policy.sourcePrecedence ?? [])]),
   })]));
   const systemOfRecordKinds = (companyId: string): readonly string[] => policies.get(companyId)?.sourceKinds ?? [];
   const ingestionRoles = (companyId: string): readonly string[] => policies.get(companyId)?.ingestionRoles ?? [];
+  const sourcePrecedence = (companyId: string): readonly string[] => policies.get(companyId)?.sourcePrecedence ?? [];
   const capability = Object.freeze(Object.create(null) as object);
   const storage = new LibsqlStorage(directory, { systemOfRecordKinds, ingestionRoles, systemCaptureCapability: capability });
   const reviewQueues = new Map<string, Promise<unknown>>();
@@ -31,7 +33,7 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
       const internal: OperationContext = { scope: context.scope, assignment: {
         ...context.assignment, operations: ['read', 'review'], readScopes: [],
       } };
-      await reviewCapture(viewStorage, internal, ref);
+      await reviewCapture(viewStorage, internal, ref, sourcePrecedence(context.scope.companyId));
     });
   const registry = new ProviderRegistry({
     [storageManifest.id]: '@nmm/storage-libsql',
@@ -60,8 +62,8 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
     listWorkLog: ctx => registry.runRequired(ctx.scope, 'storage', p => p.listWorkLog(ctx)),
     readHandoffReviews: ctx => registry.runRequired(ctx.scope, 'storage', p => p.readHandoffReviews(ctx)),
   };
-  const retrieval = createKeywordProvider(viewStorage);
-  const wiki = createWikiProvider(viewStorage, wrapUntrustedContent);
+  const retrieval = createKeywordProvider(viewStorage, sourcePrecedence);
+  const wiki = createWikiProvider(viewStorage, wrapUntrustedContent, sourcePrecedence);
   const reviewProvider = createDecisionReviewProvider(viewStorage, value => {
     if (scanJsonSecrets(value).length) throw new MemoryError('INVALID', 'Decision or review requires secret handling');
   }, now);

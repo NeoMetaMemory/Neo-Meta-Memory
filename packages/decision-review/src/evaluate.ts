@@ -1,4 +1,4 @@
-import { compareTimestamps, isValidTimestamp, normalizeCondition } from '@nmm/contracts';
+import { claimMeasurementKey, compareClaimTrust, compareTimestamps, isValidTimestamp, normalizeCondition } from '@nmm/contracts';
 import type { Claim, Condition, JsonValue, RecordRef, ValidPeriod } from '@nmm/contracts';
 
 export type ActiveClaim = Extract<Claim, { type: string }>;
@@ -226,7 +226,8 @@ function collapsePerSource(
   for (const claim of claims) {
     const sourceKey = claim.evidence.id.toLowerCase();
     const existing = bySource.get(sourceKey);
-    if (!existing || compareClaimRecency(claim, existing) < 0) {
+    // Same per-source selection as storage queryClaims: confirmed beats proposed, then recency.
+    if (!existing || (compareClaimTrust(claim, existing) || compareClaimRecency(claim, existing)) < 0) {
       bySource.set(sourceKey, claim);
     }
   }
@@ -254,9 +255,8 @@ function detectConfirmedConflicts(
   confirmedClaims: readonly ActiveClaim[],
 ): { conflicted: boolean; refs: RecordRef[] } {
   if (confirmedClaims.length === 0) return { conflicted: false, refs: [] };
-  const explicitConflict = confirmedClaims.some(claim => claim.conflicted);
-  const distinctValues = new Set(confirmedClaims.map(claim => `${claim.units}:${JSON.stringify(claim.value)}`));
-  const conflicted = explicitConflict || distinctValues.size > 1;
+  const distinctValues = new Set(confirmedClaims.map(claimMeasurementKey));
+  const conflicted = distinctValues.size > 1;
   return {
     conflicted,
     refs: conflicted ? confirmedClaims.map(toRecordRef) : [],
