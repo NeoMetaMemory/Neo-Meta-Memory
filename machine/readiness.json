@@ -102,7 +102,7 @@
       "acceptance": [
         "tsc -b",
         "pnpm exec vitest run packages/host/test/durable-events.test.ts packages/storage-libsql/test/outbox.test.ts",
-        "node --expose-gc --experimental-wasm-modules --test packages/storage-libsql/test/outbox-multiprocess.test.mjs  (two dispatcher processes on one company store: every event handled exactly once; a killed claimant's event is reclaimed after the lease)",
+        "node --expose-gc --experimental-wasm-modules --test packages/host/test/outbox-multiprocess.test.mjs  (two dispatcher processes on one company store: every event handled exactly once; a killed claimant's event is reclaimed after the lease)",
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
       "note": "Replace the in-process InMemoryCheckpoint path with a storage-backed dispatcher that drains outbox_events per company. A claim is atomic in storage (claim row with owner and lease expiry; an expired lease can be reclaimed), markProcessed is separate from claim (today it re-calls claim), and subscribers stay idempotent by event ID. Drain on start-up and after each commit. Closes the ADR 0002 point 4 race and the NMM-5 \"durable dispatch unverified\" note. No client.transaction(); keep busy_timeout low with async retry."

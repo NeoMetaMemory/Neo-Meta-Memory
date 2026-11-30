@@ -7,11 +7,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { LibsqlStorage } from '../dist/index.js';
-import { Database, canonical, releaseNativeHandles } from '../dist/database.js';
-import { KeyStore } from '../dist/keys.js';
-import { openV1 } from './fixtures/v1.mjs';
-import { DurableEventDispatcher, ProviderRegistry } from '../../host/dist/index.js';
+import { LibsqlStorage } from '../../storage-libsql/dist/index.js';
+import { Database, canonical, releaseNativeHandles } from '../../storage-libsql/dist/database.js';
+import { KeyStore } from '../../storage-libsql/dist/keys.js';
+import { openV1 } from '../../storage-libsql/test/fixtures/v1.mjs';
+import { DurableEventDispatcher, ProviderRegistry } from '../dist/index.js';
 
 const identity = JSON.stringify(['test-subscriber', 'reader']);
 const versions = { 'source.captured': [1] };
