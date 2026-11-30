@@ -97,7 +97,7 @@
       "id": "NMM-13",
       "milestone": "M2",
       "title": "Durable outbox dispatcher: atomic checkpoint claims in storage with a lease, safe across processes",
-      "status": "not_started",
+      "status": "done",
       "depends": [],
       "acceptance": [
         "tsc -b",
@@ -105,7 +105,7 @@
         "node --expose-gc --experimental-wasm-modules --test packages/host/test/outbox-multiprocess.test.mjs  (two dispatcher processes on one company store: every event handled exactly once; a killed claimant's event is reclaimed after the lease)",
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
-      "note": "Replace the in-process InMemoryCheckpoint path with a storage-backed dispatcher that drains outbox_events per company. A claim is atomic in storage (claim row with owner and lease expiry; an expired lease can be reclaimed), markProcessed is separate from claim (today it re-calls claim), and subscribers stay idempotent by event ID. Drain on start-up and after each commit. Closes the ADR 0002 point 4 race and the NMM-5 \"durable dispatch unverified\" note. No client.transaction(); keep busy_timeout low with async retry."
+      "note": "Replace the in-process InMemoryCheckpoint path with a storage-backed dispatcher that drains outbox_events per company. A claim is atomic in storage (claim row with owner and lease expiry; an expired lease can be reclaimed), markProcessed is separate from claim (today it re-calls claim), and subscribers stay idempotent by event ID. Drain on start-up and after each commit. Closes the ADR 0002 point 4 race and the NMM-5 \"durable dispatch unverified\" note. No client.transaction(); keep busy_timeout low with async retry. DONE 2026-12-01: leased claims fenced by owner, token and exact scope; renew extends only the caller's live lease and never shortens it; heartbeat tolerates one transient renew error; at-least-once, possibly concurrent delivery keyed on event.id with a subscriber conformance helper; lost-wakeup and bounded shutdown fixes; empty polls are a read-only query using all three processed_checkpoint index columns (was quadratic, about 3.7 s at 2000 events; the test asserts the plan); each claim counts attempts and stores only an error code; DurableEventDispatcher.status() reports deliveries stuck past stuckAttempts (default 10) and never skips; v1-to-v2 migration with a verified snapshot and manifest, deleteMigrationSnapshots gating physical erasure, replay of historical events once after migration, concurrent and interrupted migration tests; KeyStore lock release retries transient Windows EPERM/EACCES/EBUSY. Several fix rounds plus a Sonnet re-check (approve after F1); PM fixed F1-F6 with mutation-checked tests. Audit-store migration snapshot is removed by an operator (documented). Known gap: status() is not yet exposed by the server. Evidence: full check exit 0 (362 vitest, 48 node pass / 1 skip, readiness and dependency checks pass); M2 acceptance plus multiprocess 5/5."
     },
     {
       "id": "NMM-14",
@@ -305,6 +305,130 @@
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
       "note": "Fix the flaky compile-time test in packages/contracts/test/entities.test.ts (ts.createProgram can pass the 5 s timeout under load): give it its own timeout or a shared program. Restore coverage in the two recall escaping tests for a malicious metric, subject and units under the tightened label and identifier schemas. Make test cleanups retry EBUSY on Windows instead of swallowing it, and fail if the directory is still there. DONE: compile-time checks share one TypeScript program per file (beforeAll 60 s; fixtures keep @ts-expect-error, so a lost compile error fails the test, reviewer confirmed by mutation); entities test passed 20/20 under concurrent load. Recall escaping coverage restored for metric and subject with schema-valid paired-punctuation citations; both tests fail when escaping is disabled (helper and reviewer confirmed). Units cannot hold escapable characters under identifierSchema, so only secret-scan and untrusted-block coverage applies. Host, storage and decision-storage cleanups retry EBUSY with rm maxRetries 10 and then assert removal. Left as is: spikes/libsql-store cleanup (spike is outside the workspace and not runnable)."
+    },
+    {
+      "id": "NMM-27",
+      "milestone": "M2b",
+      "title": "Peer and alias core records, schema migration and resolvePeer",
+      "status": "not_started",
+      "depends": [
+        "NMM-13"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node scripts/check-deps.mjs",
+        "pnpm exec vitest run packages/contracts packages/storage-libsql/test/peers.test.ts packages/host",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/server-security.test.mjs apps/server/test/server-http.test.mjs apps/server/test/m1-acceptance.test.mjs",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "ADR 0003 items 1, 8, 9. Contracts: Peer (random ID, company, creation scope, kind person|agent, display name, status, mergedInto), PeerAlias (namespace + external ID unique per company, peer, addedBy, addedAt, tombstone), and optional aboutPeer / observerPeer refs on claims. Storage: peer and alias tables in each company store as the next sequential schema migration (the PM reconciles version numbers at merge). resolvePeer(assignment, alias, create?) returns the peer or creates peer and alias with capture; scope derived first; another company or a missing alias give the same NOT_FOUND. MCP memory_peer_resolve and HTTP route; OpenAPI regenerated. T1/T5 coverage: cross-company and cross-scope denial tests."
+    },
+    {
+      "id": "NMM-28",
+      "milestone": "M2b",
+      "title": "observePeer facts and self-confirmation by the peer",
+      "status": "not_started",
+      "depends": [
+        "NMM-27",
+        "NMM-17"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node scripts/check-deps.mjs",
+        "pnpm exec vitest run packages/storage-libsql packages/host packages/decision-review apps/server/test/server-unit.test.ts",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/server-security.test.mjs apps/server/test/server-http.test.mjs apps/server/test/m2-acceptance.test.mjs",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "ADR 0003 items 2, 3. observePeer(assignment, peerID, fact, evidenceRef?, requestKey) captures an agent-note source revision when no evidence is given, then records a proposed claim about the peer citing it, with the caller's peer as observer; needs capture; idempotent on requestKey. Facts are ordinary claims (two time axes, corrections, conflicts, untrusted rendering). confirmClaim extension: a person whose assignment subject is an alias of the peer may confirm or reject facts about that peer (NMM-17 rules otherwise unchanged; agents never confirm). MCP memory_peer_observe. Memory makes no model calls."
+    },
+    {
+      "id": "NMM-29",
+      "milestone": "M2b",
+      "title": "peer-profile provider: profile, perspectives and askAboutPeer",
+      "status": "not_started",
+      "depends": [
+        "NMM-28"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node scripts/check-deps.mjs",
+        "pnpm exec vitest run packages/peer-profile packages/host apps/recall",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/server-security.test.mjs apps/server/test/server-http.test.mjs",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "ADR 0003 items 4, 5, 6, 8. New optional first-party provider packages/peer-profile (depends on @nmm/contracts only). peerProfile(assignment, peerID, tokenBudget, observer?) builds on read: visible aliases and facts within the caller's grants, trust status and citations, inside the budget (o200k_base x1.10, full response), listing omitted references; narrowest-scope rule; never cached or stored across scopes. Observer filter returns only that observer's facts. askAboutPeer runs scoped recall restricted to the peer's facts and returns cited cards (no model answer). MCP memory_peer_profile and memory_peer_ask disappear when the provider is disabled; recall, decisions and handoff keep working."
+    },
+    {
+      "id": "NMM-30",
+      "milestone": "M2b",
+      "title": "Peer merge proposed and confirmed by review",
+      "status": "not_started",
+      "depends": [
+        "NMM-27",
+        "NMM-17"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node scripts/check-deps.mjs",
+        "pnpm exec vitest run packages/storage-libsql packages/host packages/decision-review",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/server-security.test.mjs apps/server/test/server-http.test.mjs",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "ADR 0003 item 1. proposePeerMerge(assignment, peerA, peerB) needs capture and opens a merge that a holder of review (not the proposer) confirms or rejects. A confirmed merge sets mergedInto; both IDs and all aliases resolve to the surviving peer; facts of both appear in its profile. Merges across companies are impossible (uniform NOT_FOUND). MCP memory_peer_merge. Audited."
+    },
+    {
+      "id": "NMM-31",
+      "milestone": "M2b",
+      "title": "forgetPeer through the redaction path",
+      "status": "not_started",
+      "depends": [
+        "NMM-27",
+        "NMM-22",
+        "NMM-20"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node scripts/check-deps.mjs",
+        "pnpm exec vitest run packages/storage-libsql packages/host packages/peer-profile",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-acceptance.test.mjs apps/server/test/server-security.test.mjs",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "ADR 0003 item 7. forgetPeer(assignment, peerID, reason) needs redact; redacts every revision about the peer the caller may redact, tombstones its aliases, and purges profile projections and indexes through the M2 redaction path (NMM-22) and projection purge (NMM-20). Audited; HTTP only, not an MCP tool. T13 coverage extends to peers: after forgetting, facts and aliases are absent from tables, projections, indexes and exports, and tombstones remain."
+    },
+    {
+      "id": "NMM-32",
+      "milestone": "M2b",
+      "title": "M2b fixture command and T16 acceptance suite",
+      "status": "not_started",
+      "depends": [
+        "NMM-28",
+        "NMM-29",
+        "NMM-30",
+        "NMM-31"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node scripts/check-deps.mjs",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2b-acceptance.test.mjs",
+        "pnpm nmm fixture run --scenario m2b --data-dir <temp> (exit 0)",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "T16 exactly as in docs/03-Engineering-Handoff.md, through the real server over HTTP and MCP: two aliases, team A and team B observations, profile per team and with observer filter, ask, reviewer confirm plus self-reject, merge, second-company denial, provider disabled, forget. Add m2b-acceptance to pnpm check."
+    },
+    {
+      "id": "NMM-33",
+      "milestone": "M2b",
+      "title": "M2b real-agent run over MCP on the owner's machine",
+      "status": "not_started",
+      "depends": [
+        "NMM-32",
+        "NMM-25"
+      ],
+      "acceptance": [
+        "A live model agent connected over stdio MCP runs T16 end to end; transcript and evidence under docs/milestones/M2b-real-agent-run.md",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "T14-style gate for M2b. Real agent, live model, real server on the owner's PC; no fakes."
     }
   ]
 }
