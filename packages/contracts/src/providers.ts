@@ -274,8 +274,10 @@ export interface SubscriberCheckpoint {
 export interface EventSubscriber {
   id: string;
   eventVersions: Record<string, readonly number[]>;
-  /** Persist effects idempotently by event ID. A crash or expired lease can
-   * cause concurrent or repeated delivery, including after an effect commits.
+  /** Delivery is at least once and may be concurrent, including after an
+   * effect commits. Use event.id as the idempotency key. The first subscriber
+   * after a v1-to-v2 migration replays historical events. Events carry only
+   * references; handlers must re-read records through scoped storage.
    * Resolve only after durable effects have committed. */
   handle(event: Event): Promise<void>;
 }

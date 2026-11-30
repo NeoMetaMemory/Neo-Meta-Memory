@@ -597,6 +597,8 @@ export class LibsqlStorage implements StorageProvider {
     const validateTime = (value: number) => {
       if (!Number.isSafeInteger(value) || value < 0) invalid();
     };
+    // Local libSQL processes share the host wall clock. Keep caller-provided
+    // time for deterministic lease tests; SQL time uses the same OS clock.
     const claimCheckpoint = async (now: number, leaseMs: number): Promise<OutboxClaim> => {
       validateTime(now);
       validateTime(now + leaseMs);

@@ -6,9 +6,22 @@ import { expect, it, vi } from 'vitest';
 import type { Event, OperationContext, Scope, SourceRevision } from '@nmm/contracts';
 import { LibsqlStorage } from '@nmm/storage-libsql';
 import { createCaptureHost, DurableEventDispatcher, ProviderRegistry } from '../src/index.js';
+import { assertSubscriberIdempotency } from './helpers/subscriber-conformance.js';
 
 const versions = { 'source.captured': [1] };
 const identity = JSON.stringify(['test-subscriber', 'reader']);
+
+it('subscriber conformance detects duplicate durable effects', async () => {
+  const ctx = context();
+  const event: Event = { id: randomUUID(), scope: ctx.scope, type: 'source.captured', version: 1,
+    recordRef: { id: randomUUID(), revision: 1 } };
+  const effects = new Set<string>();
+  await assertSubscriberIdempotency({ id: 'reader', eventVersions: versions,
+    async handle(entry) { effects.add(entry.id); } }, [event], async () => [...effects]);
+  const duplicates: string[] = [];
+  await expect(assertSubscriberIdempotency({ id: 'reader', eventVersions: versions,
+    async handle(entry) { duplicates.push(entry.id); } }, [event], async () => duplicates)).rejects.toThrow();
+});
 
 function context(): OperationContext {
   const companyId = randomUUID(), teamId = randomUUID(), projectId = randomUUID();
