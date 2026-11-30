@@ -275,6 +275,77 @@ test('file stores reject authentic older snapshots and modified MACs across rest
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('anchor recovery completes interrupted issuer, revocation and clock writes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-anchor-recovery-'));
+  try {
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    const registry = new JsonIssuerRegistry(dir);
+    registry.register(issuer);
+    const prior = assignment();
+    const interrupted = assignment();
+    new JsonRevocationStore(dir).revoke(prior.id);
+    new JsonClockStore(dir).observe(now, 5000);
+    const extra = { ...issuer, id: randomUUID(), publicKey: generateIssuerKey().publicKey };
+    const moduleUrl = new URL('../dist/index.js', import.meta.url).href;
+    // Intercept the actual atomic rename in the child. This also injects the
+    // crash when the production implementation is replaced by the old version.
+    function crash(file, operation, value) {
+      const path = join(dir, file);
+      const before = readFileSync(path);
+      const child = spawnSync(process.execPath, ['--experimental-wasm-modules', '--input-type=module', '-e', `
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        import { join } from 'node:path';
+        const { dir, file, operation, value, moduleUrl } = JSON.parse(process.env.NMM_TEST_ANCHOR_CRASH);
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+          rename(from, to);
+          if (to === join(dir, 'owner', file + '.anchor')) process.kill(process.pid, 'SIGKILL');
+        };
+        syncBuiltinESMExports();
+        const auth = await import(moduleUrl);
+        if (operation === 'register') new auth.JsonIssuerRegistry(dir).register(value);
+        if (operation === 'revokeIssuer') new auth.JsonIssuerRegistry(dir).revoke(value);
+        if (operation === 'revoke') new auth.JsonRevocationStore(dir).revoke(value);
+        if (operation === 'clock') new auth.JsonClockStore(dir).observe(value, 5000);
+      `], { env: { ...process.env, NMM_TEST_ANCHOR_CRASH: JSON.stringify({ dir, file, operation, value, moduleUrl }) },
+        encoding: 'utf8', timeout: 15000, windowsHide: true });
+      assert.ifError(child.error);
+      assert.ok(child.signal === 'SIGKILL' || (process.platform === 'win32' && child.status === 1), child.stderr);
+      assert.deepEqual(readFileSync(path), before);
+      const anchor = join(dir, 'owner', file + '.anchor');
+      assert.equal(JSON.parse(readFileSync(anchor)).generation, JSON.parse(before).generation + 1);
+      return () => {
+        assert.deepEqual(readFileSync(path), readFileSync(anchor));
+        assert.equal(existsSync(anchor + '.pending'), false);
+      };
+    }
+    let repaired = crash('issuers.json', 'register', extra);
+    assert.deepEqual(new JsonIssuerRegistry(dir).get(extra.id), extra);
+    assert.deepEqual(registry.get(issuerId), issuer);
+    repaired();
+    repaired = crash('revocations.json', 'revoke', interrupted.id);
+    const revoked = new JsonRevocationStore(dir);
+    assert.equal(revoked.hasAny([prior.id]), true);
+    assert.equal(revoked.hasAny([interrupted.id]), true);
+    repaired();
+    const clock = new JsonClockStore(dir);
+    const verifier = new AssignmentVerifier(registry, revoked, clock, { clock: () => now });
+    await denied(verifier, mint(prior));
+    await denied(verifier, mint(interrupted));
+    await verifier.verify(mint(), 'read', scope);
+    repaired = crash('issuers.json', 'revokeIssuer', issuerId);
+    assert.equal(new JsonIssuerRegistry(dir).get(issuerId).status, 'revoked');
+    assert.deepEqual(registry.get(extra.id), extra);
+    repaired();
+    await denied(verifier, mint());
+    repaired = crash('clock.json', 'clock', now + 1000);
+    assert.equal(new JsonClockStore(dir).observe(now, 5000), now + 1000);
+    repaired();
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
 test('clock does not rewrite unchanged high-water marks and dead or incomplete locks recover', () => {
   const dir = mkdtempSync(join(tmpdir(), 'nmm-lock-'));
   try {

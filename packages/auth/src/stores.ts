@@ -229,10 +229,12 @@ function withLock<T>(filename: string, action: () => T): T {
 class JsonState<T> {
   private readonly filename: string;
   private readonly anchor: string;
+  private readonly pending: string;
   private readonly key: Buffer;
   constructor(private readonly directory: string, private readonly name: string, private readonly parse: (value: unknown) => T) {
     this.filename = join(directory, name);
     this.anchor = join(directory, 'owner', name + '.anchor');
+    this.pending = this.anchor + '.pending';
     this.key = stateKey(directory);
     this.read();
   }
@@ -251,8 +253,23 @@ class JsonState<T> {
     const state = this.snapshot(this.filename);
     const anchor = this.snapshot(this.anchor);
     if (state.generation !== anchor.generation || state.mac !== anchor.mac) {
-      throw new Error('State generation mismatch');
+      // Only a protected, outstanding write intent can explain a mismatch.
+      // An older authenticated primary alone is not evidence of an interrupted write.
+      let intent: string;
+      try { intent = readFileSync(this.pending, 'utf8'); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        throw new Error('State generation mismatch');
+      }
+      if (anchor.generation !== state.generation + 1 ||
+          intent !== JSON.stringify([state.mac, anchor.mac])) throw new Error('State generation mismatch');
+      atomicWrite(this.filename, readFileSync(this.anchor, 'utf8'));
+      rmSync(this.pending, { force: true });
+      return anchor;
     }
+    // A crash before advancing the anchor or after publishing the primary leaves
+    // matching snapshots. The outstanding intent is no longer needed.
+    rmSync(this.pending, { force: true });
     return state;
   }
   read(): T { return withLock(this.filename, () => this.checked().value); }
@@ -265,9 +282,12 @@ class JsonState<T> {
       if (!Number.isSafeInteger(generation)) throw new Error('State generation exhausted');
       const state = sealed(this.key, this.name, generation, next);
       const contents = JSON.stringify(state) + '\n';
-      // Advance the protected anchor first. An interrupted pair of writes fails closed.
+      // Record the exact transition in the protected directory before advancing
+      // the anchor. Recovery can then finish the same write under the store lock.
+      atomicWrite(this.pending, JSON.stringify([current.mac, state.mac]));
       atomicWrite(this.anchor, contents);
       atomicWrite(this.filename, contents);
+      rmSync(this.pending, { force: true });
       return next;
     });
   }
