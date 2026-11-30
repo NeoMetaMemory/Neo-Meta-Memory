@@ -6,6 +6,7 @@ import { expect, it } from 'vitest';
 import type { Event, OperationContext, Scope, SourceRevision } from '@nmm/contracts';
 import { Database, canonical, sha256 } from '../src/database.js';
 import { LibsqlStorage } from '../src/storage.js';
+import { KeyStore } from '../src/keys.js';
 import { openV1 } from './fixtures/v1.mjs';
 
 function context(): OperationContext {
@@ -168,5 +169,35 @@ it('renews only the current owner and token and extends the claim', async () => 
     expect(await a.renew(first.lease, 116, 10)).toBe(false);
     expect(await a.markProcessed(first.lease, 116)).toBe(false);
     expect(await a.markProcessed(next.lease, 116)).toBe(true);
+  } finally { await storage.close(); cleanup(directory); }
+});
+it('keeps physical erasure pending while a migration snapshot exists', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'nmm-snapshot-redaction-'));
+  const ctx = context();
+  ctx.assignment.operations.push('redact');
+  const keys = new KeyStore(directory);
+  const key = keys.get(ctx.scope.companyId, true);
+  const path = keys.database(ctx.scope.companyId);
+  const entry = event(ctx.scope);
+  const payload = { value: 'synthetic redaction target' };
+  const source: SourceRevision = { ...entry.recordRef, scope: ctx.scope, payload, hash: sha256(JSON.stringify(payload)),
+    sourceKind: 'report', recordedAt: '2026-11-30T00:00:00Z',
+    author: { kind: 'person', subject: ctx.assignment.subject, assignmentId: ctx.assignment.id } };
+  const old = await openV1(path, key);
+  await old.put('source_revisions', canonical(ctx.scope), source.id, 1, source);
+  await old.put('source_heads', canonical(ctx.scope), source.id, 1, { revision: 1 });
+  old.close();
+  keys.close();
+  key.fill(0);
+  const storage = new LibsqlStorage(directory);
+  try {
+    await storage.initializeCompany(ctx.scope.companyId);
+    expect((await storage.redact(ctx, entry.recordRef, 'fixture')).physicalErasureStatus).toBe('pending physical erasure');
+    expect(await storage.redactionStatus(ctx, entry.recordRef)).toBe('pending physical erasure');
+    expect(readdirSync(directory)).toContain(ctx.scope.companyId + '.db.v1-manifest.json');
+    const admin = { ...ctx, scope: { level: 'company' as const, companyId: ctx.scope.companyId } };
+    await storage.deleteMigrationSnapshots(admin);
+    expect(await storage.redactionStatus(ctx, entry.recordRef)).toBe('completed');
+    expect(readdirSync(directory).filter(file => file.endsWith('.backup'))).toHaveLength(0);
   } finally { await storage.close(); cleanup(directory); }
 });

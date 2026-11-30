@@ -2,8 +2,8 @@ import { createClient } from '@libsql/client';
 import type { Client, InValue, Row } from '@libsql/client';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { resolve } from 'node:path';
-import { closeSync, existsSync, fsyncSync, openSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { closeSync, existsSync, fsyncSync, openSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MemoryError } from '@nmm/contracts';
 
@@ -115,6 +115,10 @@ export class Database {
       // BEGIN IMMEDIATE excludes competing writers. A separate WAL reader can
       // vacuum the committed v1 snapshot while the migration holds that lock.
       const backup = path + '.v1-' + randomUUID() + '.backup';
+      // A prior interrupted migration left the original v1 intact. Remove its
+      // incomplete snapshot before creating a replacement under the writer lock.
+      await this.removeMigrationSnapshots();
+      writeFileSync(path + '.v1-manifest.json', JSON.stringify({ snapshots: [basename(backup)] }), { mode: 0o600, flush: true });
       const reader = createClient({ url: pathToFileURL(path).href, encryptionKey: this.#key.toString('hex') });
       try {
         await reader.execute('PRAGMA busy_timeout = 50');
@@ -244,6 +248,26 @@ export class Database {
     }
     const expectedCount = this.audit ? 1 : tables.length + Object.keys(indexes).length;
     if (objects.length !== expectedCount) throw unavailable();
+  }
+
+  private migrationSnapshots(): string[] {
+    // Scan as well as recording a manifest so an interrupted manifest write
+    // or a snapshot produced by an older build cannot hide retained data.
+    const prefix = basename(this.path) + '.v1-';
+    return readdirSync(dirname(this.path))
+      .filter(name => name.toLowerCase().startsWith(prefix.toLowerCase()) &&
+        /\.backup(?:-wal|-shm|-journal)?$/.test(name))
+      .map(name => join(dirname(this.path), name));
+  }
+
+  hasMigrationSnapshots(): boolean {
+    return this.migrationSnapshots().length > 0;
+  }
+
+  async removeMigrationSnapshots(): Promise<void> {
+    await releaseNativeHandles();
+    for (const path of this.migrationSnapshots()) rmSync(path);
+    rmSync(this.path + '.v1-manifest.json', { force: true });
   }
 
   async retryErasure(): Promise<boolean> {

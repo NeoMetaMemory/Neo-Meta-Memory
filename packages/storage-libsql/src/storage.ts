@@ -820,7 +820,7 @@ export class LibsqlStorage implements StorageProvider {
       await db.retryErasure();
       const pending = await db.list<PendingErasure>('erasure_pending', scope);
       const target = ref;
-      return pending.some(row => !target || row.refs.some(candidate => refKey(candidate) === refKey(target)))
+      return db.hasMigrationSnapshots() || pending.some(row => !target || row.refs.some(candidate => refKey(candidate) === refKey(target)))
         ? 'pending physical erasure' : 'completed';
     });
   }
@@ -841,6 +841,13 @@ export class LibsqlStorage implements StorageProvider {
   private requireAdmin(context: OperationContext): void {
     if (context.scope.level !== 'company' || companyId(context.scope.companyId) !== companyId(context.assignment.companyId)
       || !context.assignment.operations.includes('admin')) throw new MemoryError('NOT_FOUND');
+  }
+
+  /** Trusted administrative operation; removes only this company's migration snapshots. */
+  async deleteMigrationSnapshots(context: OperationContext): Promise<void> {
+    this.requireAdmin(context);
+    const db = await this.open(context.scope.companyId);
+    await db.transaction(() => db.removeMigrationSnapshots());
   }
 
   async backup(context: OperationContext, destination: string): Promise<BackupManifest> {
