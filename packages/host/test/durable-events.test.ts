@@ -5,10 +5,15 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { Event, OperationContext, Scope, SourceRevision } from '@nmm/contracts';
 import { LibsqlStorage } from '@nmm/storage-libsql';
+import { KeyStore } from '../../storage-libsql/src/keys.js';
+import { openV1 } from '../../storage-libsql/test/fixtures/v1.mjs';
 import { createCaptureHost, DurableEventDispatcher, ProviderRegistry } from '../src/index.js';
+import { canonical } from '../../storage-libsql/src/database.js';
 import { assertSubscriberIdempotency } from './helpers/subscriber-conformance.js';
 
 const versions = { 'source.captured': [1] };
+const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
+const canonicalJson = canonical;
 const identity = JSON.stringify(['test-subscriber', 'reader']);
 
 it('subscriber conformance detects duplicate durable effects', async () => {
@@ -280,4 +285,44 @@ it('reports stuck deliveries past ten attempts by default and honors the configu
   await make(3).status();
   expect(stuck.mock.calls).toEqual([[10], [3]]);
   expect(() => new DurableEventDispatcher(registry, () => consumer as never, { stuckAttempts: 0 })).toThrow();
+});
+
+it('replays each historical event once to a subscriber registered after a v1 to v2 migration', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'nmm-replay-'));
+  const ctx = context();
+  const scopeKey = canonicalJson(ctx.scope);
+  const keys = new KeyStore(directory);
+  const key = keys.get(ctx.scope.companyId, true);
+  const history: Event[] = [0, 1, 2].map(() => ({ id: randomUUID(), scope: ctx.scope, type: 'source.captured',
+    version: 1, recordRef: { id: randomUUID(), revision: 1 } }));
+  const old = await openV1(keys.database(ctx.scope.companyId), key);
+  try {
+    for (const entry of history) await old.put('outbox_events', scopeKey, entry.id, 1, entry);
+    // v1 recorded a claim as completion, so this event looks handled but may never have been.
+    await old.put('consumer_checkpoints', scopeKey, sha256(canonicalJson([identity, history[0]!.id])), 1,
+      { consumer: identity, eventId: history[0]!.id });
+  } finally { old.close(); keys.close(); key.fill(0); }
+  const storage = new LibsqlStorage(directory);
+  const registry = new ProviderRegistry({ 'test-subscriber': '@nmm/test-subscriber' });
+  register(registry, ctx.scope);
+  const dispatcher = new DurableEventDispatcher(registry, (consumer, scope) => storage.createConsumer(consumer, scope),
+    { pollMs: 60_000 });
+  try {
+    await storage.initializeCompany(ctx.scope.companyId);
+    const calls: string[] = [];
+    const effects = new Map<string, number>();
+    // The effect is keyed by event.id, so a repeated delivery changes nothing.
+    const subscriber = { id: 'reader', eventVersions: versions, async handle(entry: Event) {
+      calls.push(entry.id);
+      effects.set(entry.id, 1);
+    } };
+    dispatcher.subscribe('test-subscriber', ctx.scope, subscriber);
+    await dispatcher.start();
+    expect(calls).toEqual(history.map(entry => entry.id));
+    await dispatcher.trigger(ctx.scope);
+    expect(calls).toHaveLength(history.length);
+    expect(await storage.readOutbox(ctx, identity)).toEqual([]);
+    await assertSubscriberIdempotency(subscriber, history, async () => [...effects.entries()]);
+    expect([...effects.keys()]).toEqual(history.map(entry => entry.id));
+  } finally { await dispatcher.close(); await storage.close(); cleanup(directory); }
 });
