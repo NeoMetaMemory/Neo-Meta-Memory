@@ -606,9 +606,11 @@ export class LibsqlStorage implements StorageProvider {
       if (!Number.isSafeInteger(leaseMs) || leaseMs <= 0) invalid();
       const db = await this.open(company);
       const first = async () => {
+        // `e.id||''` drops TEXT column affinity so SQLite can match the eventId expression
+        // in processed_checkpoint; comparing to `e.id` directly uses only two index columns.
         const [row] = await db.sql(`SELECT e.* FROM outbox_events e WHERE e.scope=?
           AND NOT EXISTS (SELECT 1 FROM consumer_checkpoints c WHERE c.scope=e.scope
-            AND json_extract(c.body,'$.consumer')=? AND json_extract(c.body,'$.eventId')=e.id
+            AND json_extract(c.body,'$.consumer')=? AND json_extract(c.body,'$.eventId')=(e.id||'')
             AND json_extract(c.body,'$.state')='processed') ORDER BY e.rowid LIMIT 1`, [scope, consumer]);
         return row ? parse(eventSchema, db.decode<Event>('outbox_events', row)) : undefined;
       };

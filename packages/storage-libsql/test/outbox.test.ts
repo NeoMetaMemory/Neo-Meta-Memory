@@ -224,15 +224,26 @@ it('empty durable polls return at most one row and take no write transaction', a
     await storage.initializeCompany(ctx.scope.companyId);
     const original = Database.prototype.sql;
     let rows = 0;
+    let antiJoin: { db: Database; sql: string; args: unknown } | undefined;
     const spy = vi.spyOn(Database.prototype, 'sql').mockImplementation(async function (this: Database, sql, args) {
+      if (sql.includes('NOT EXISTS')) antiJoin = { db: this, sql, args };
       const result = await original.call(this, sql, args);
       rows += result.length;
       return result;
     });
     try {
+      const started = performance.now();
       expect(await storage.createConsumer('worker', ctx.scope).claimCheckpoint(100, 10)).toEqual({ state: 'empty' });
+      const elapsed = performance.now() - started;
       expect(spy.mock.calls.some(([sql]) => sql === 'BEGIN IMMEDIATE')).toBe(false);
       expect(rows).toBeLessThanOrEqual(1);
+      // The checkpoint lookup must use all three index columns (scope, consumer, eventId);
+      // with only two it scans every checkpoint per event, which is quadratic.
+      expect(antiJoin).toBeDefined();
+      const plan = await original.call(antiJoin!.db, 'EXPLAIN QUERY PLAN ' + antiJoin!.sql, antiJoin!.args as never);
+      const lookup = plan.map(row => String((row as { detail?: unknown }).detail)).find(detail => detail.includes('processed_checkpoint'));
+      expect(lookup).toMatch(/scope=\? AND <expr>=\? AND <expr>=\?/);
+      expect(elapsed).toBeLessThan(1000);
     } finally { spy.mockRestore(); }
   } finally { await storage.close(); cleanup(directory); }
 }, 30000);
