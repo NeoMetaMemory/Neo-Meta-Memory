@@ -310,11 +310,14 @@ describe('encrypted libSQL storage', () => {
     const first = await capture();
     const second = secondConnection();
     await second.isAvailable(ctx.scope);
-    const results = await Promise.all([
-      store.createConsumer('worker').claimCheckpoint(ctx.scope, first.event.id),
-      second.createConsumer('worker').claimCheckpoint(ctx.scope, first.event.id.toUpperCase()),
-    ]);
-    expect(results.sort()).toEqual([false, true]);
+    const workers = [store.createConsumer('worker', ctx.scope), second.createConsumer('worker', ctx.scope)];
+    const results = await Promise.all(workers.map(worker => worker.claimCheckpoint(100, 1000)));
+    expect(results.map(result => result.state).sort()).toEqual(['blocked', 'claimed']);
+    expect(await store.hasProcessed(ctx, 'worker', first.event.id)).toBe(false);
+    const winner = results.findIndex(result => result.state === 'claimed');
+    const result = results[winner]!;
+    if (result.state !== 'claimed') throw new Error('Expected claim');
+    expect(await workers[winner]!.markProcessed(result.lease, 101)).toBe(true);
     expect(await store.hasProcessed(ctx, 'worker', first.event.id)).toBe(true);
     expect(await store.readOutbox(ctx, 'worker')).toEqual([]);
     expect(await store.readOutbox(ctx, 'another')).toEqual([first.event]);
@@ -482,8 +485,10 @@ describe('encrypted libSQL storage', () => {
     await expect(store.markProcessed(readOnly, 'worker', first.event.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     await expect(store.claimCheckpoint(ctx, 'worker', first.event.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(await store.hasProcessed(ctx, 'worker', first.event.id)).toBe(false);
-    const worker = store.createConsumer('worker');
-    await worker.markProcessed(ctx.scope, first.event.id);
+    const worker = store.createConsumer('worker', ctx.scope);
+    const result = await worker.claimCheckpoint(100, 1000);
+    if (result.state !== 'claimed') throw new Error('Expected claim');
+    expect(await worker.markProcessed(result.lease, 101)).toBe(true);
     expect(await store.hasProcessed(ctx, 'worker', first.event.id)).toBe(true);
     expect(await store.hasProcessed(ctx, 'different', first.event.id)).toBe(false);
   });
@@ -700,7 +705,7 @@ describe('encrypted libSQL storage', () => {
     const key = companyKey();
     try {
       const client = rawClient(backup);
-      try { await client.execute('PRAGMA user_version = 2'); }
+      try { await client.execute('PRAGMA user_version = 3'); }
       finally { client.close(); }
       const original = readFileSync(backup);
       for (const initialize of [true, false]) {
@@ -715,7 +720,7 @@ describe('encrypted libSQL storage', () => {
       await expect(store.restore(admin(ctx), backup, { ...manifest, schemaVersion: 3 as typeof manifest.schemaVersion }, target)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
       expect(readFileSync(backup)).toEqual(original);
       expect(existsSync(target)).toBe(false);
-      expect(manifest.schemaVersion).toBe(1);
+      expect(manifest.schemaVersion).toBe(2);
     } finally { key.fill(0); }
   });
 
