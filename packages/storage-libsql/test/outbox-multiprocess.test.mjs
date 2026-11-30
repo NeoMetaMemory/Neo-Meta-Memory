@@ -184,7 +184,7 @@ else {
       const b = launch(children, options, 'migrate');
       await Promise.all([a.next('started'), b.next('started')]);
       await new Promise(resolve => setTimeout(resolve, 300));
-      assert.equal(a.messages.length + b.messages.length, 0, 'neither process finished while the file was locked');
+      assert.deepEqual([...a.messages, ...b.messages], [], 'neither process finished while the file was locked');
       await hold.sql('ROLLBACK');
       hold.close();
       hold = undefined;
