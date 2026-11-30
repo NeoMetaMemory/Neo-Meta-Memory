@@ -124,6 +124,7 @@ export interface DurableDispatcherOptions {
   pollMs?: number;
   retryBaseMs?: number;
   retryMaxMs?: number;
+  shutdownMs?: number;
 }
 
 /** Host-owned durable delivery. Each registered subscriber drains its exact
@@ -136,6 +137,9 @@ export class DurableEventDispatcher {
   private readonly pollMs: number;
   private readonly retryBaseMs: number;
   private readonly retryMaxMs: number;
+  private readonly shutdownMs: number;
+  private closing?: Promise<void>;
+  private abandoned = false;
   private readonly removeDisableListener: () => void;
   private started = false;
   private closed = false;
@@ -148,7 +152,8 @@ export class DurableEventDispatcher {
     this.pollMs = options.pollMs ?? 1000;
     this.retryBaseMs = options.retryBaseMs ?? 100;
     this.retryMaxMs = options.retryMaxMs ?? 5000;
-    if ([this.leaseMs, this.pollMs, this.retryBaseMs, this.retryMaxMs].some(value =>
+    this.shutdownMs = options.shutdownMs ?? 5000;
+    if ([this.leaseMs, this.pollMs, this.retryBaseMs, this.retryMaxMs, this.shutdownMs].some(value =>
       !Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) || this.retryBaseMs > this.retryMaxMs) {
       throw new MemoryError('INVALID', 'Invalid dispatcher timing');
     }
@@ -194,11 +199,23 @@ export class DurableEventDispatcher {
       .map(([key, subscription]) => this.kick(key, subscription)));
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
     this.closed = true;
     this.removeDisableListener();
     for (const key of this.subscriptions.keys()) this.remove(key);
-    await Promise.all(this.active);
+    this.closing = (async () => {
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.all(this.active),
+          new Promise<void>(resolve => {
+            deadline = setTimeout(() => { this.abandoned = true; resolve(); }, this.shutdownMs);
+          }),
+        ]);
+      } finally { clearTimeout(deadline); }
+    })();
+    return this.closing;
   }
 
   private current(key: string, subscription: DurableSubscription): boolean {
@@ -213,9 +230,9 @@ export class DurableEventDispatcher {
 
   private kick(key: string, subscription: DurableSubscription): Promise<void> {
     if (!this.current(key, subscription)) return Promise.resolve();
-    if (subscription.timer) clearTimeout(subscription.timer);
     subscription.requested = true;
     if (subscription.running) return subscription.running;
+    if (subscription.timer) clearTimeout(subscription.timer);
     const running = (async () => {
       let delay: number;
       do {
@@ -223,6 +240,7 @@ export class DurableEventDispatcher {
         try { delay = await this.drain(key, subscription); }
         catch { delay = this.backoff(subscription); }
       } while (subscription.requested && this.current(key, subscription));
+      delete subscription.running;
       if (this.current(key, subscription)) {
         subscription.timer = setTimeout(() => { void this.kick(key, subscription); }, delay);
         subscription.timer.unref();
@@ -231,7 +249,6 @@ export class DurableEventDispatcher {
     subscription.running = running;
     this.active.add(running);
     void running.then(() => {
-      delete subscription.running;
       this.active.delete(running);
     });
     return running;
@@ -256,10 +273,11 @@ export class DurableEventDispatcher {
         if (subscriber.eventVersions[event.type]?.includes(event.version)) {
           voidResultSchema.parse(await subscriber.handle(event));
         }
-        if (!await available()) throw new MemoryError('PROVIDER_UNAVAILABLE');
+        if (this.abandoned) return this.pollMs;
         if (!await consumer.markProcessed(lease, this.clock())) return this.backoff(subscription);
         subscription.failures = 0;
       } catch {
+        if (this.abandoned) return this.pollMs;
         const delay = this.backoff(subscription);
         const now = this.clock();
         await consumer.release(lease, now, now + delay);

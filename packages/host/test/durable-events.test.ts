@@ -115,3 +115,82 @@ it('the composed host triggers dispatch after commits and drains earlier commits
     expect(await host.storage.readOutbox(ctx, JSON.stringify([provider, 'test-reader']))).toEqual([]);
   } finally { await host.close(); cleanup(directory); }
 });
+
+function fakeDispatcher(handle: (event: Event) => Promise<void>, hasEvent = true) {
+  const ctx = context();
+  const registry = new ProviderRegistry({ 'test-subscriber': '@nmm/test-subscriber' });
+  register(registry, ctx.scope);
+  const event: Event = { id: randomUUID(), scope: ctx.scope, type: 'source.captured', version: 1,
+    recordRef: { id: randomUUID(), revision: 1 } };
+  const lease = { event, token: randomUUID(), expiresAt: 1000 };
+  let claimed = false;
+  const consumer = {
+    claimCheckpoint: vi.fn(async () => {
+      if (!hasEvent || claimed) return { state: 'empty' } as const;
+      claimed = true;
+      return { state: 'claimed', lease } as const;
+    }),
+    markProcessed: vi.fn(async () => true),
+    release: vi.fn(async () => true),
+    renew: vi.fn(async () => true),
+  };
+  const dispatcher = new DurableEventDispatcher(registry, () => consumer,
+    { pollMs: 100, leaseMs: 300, shutdownMs: 50 });
+  dispatcher.subscribe('test-subscriber', ctx.scope, { id: 'reader', eventVersions: versions, handle });
+  return { dispatcher, consumer };
+}
+
+it('keeps polling when triggers arrive at any microtask around drain completion', async () => {
+  vi.useFakeTimers();
+  try {
+    for (let offset = 0; offset < 40; offset++) {
+      const { dispatcher, consumer } = fakeDispatcher(async () => {}, false);
+      try {
+        const start = dispatcher.start();
+        for (let i = 0; i < offset; i++) await Promise.resolve();
+        await Promise.all([start, dispatcher.trigger()]);
+        const before = consumer.claimCheckpoint.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(101);
+        expect(consumer.claimCheckpoint.mock.calls.length, 'microtask offset ' + offset).toBeGreaterThan(before);
+      } finally { await dispatcher.close(); }
+    }
+  } finally { vi.useRealTimers(); }
+});
+
+it('bounds close when a handler never settles and leaves its lease intact', async () => {
+  vi.useFakeTimers();
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const handle = vi.fn(() => gate);
+  const { dispatcher, consumer } = fakeDispatcher(handle);
+  const start = dispatcher.start();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(handle).toHaveBeenCalledOnce();
+    let closed = false;
+    const closing = dispatcher.close().then(() => { closed = true; });
+    await vi.advanceTimersByTimeAsync(51);
+    expect(closed).toBe(true);
+    expect(consumer.release).not.toHaveBeenCalled();
+    finish();
+    await closing;
+    await start;
+    expect(consumer.markProcessed).not.toHaveBeenCalled();
+    expect(consumer.release).not.toHaveBeenCalled();
+  } finally { finish(); await start; await dispatcher.close(); vi.useRealTimers(); }
+});
+
+it('marks a successful handler processed when it settles during graceful close', async () => {
+  let finish!: () => void;
+  let entered!: () => void;
+  const ready = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const { dispatcher, consumer } = fakeDispatcher(async () => { entered(); await gate; });
+  const start = dispatcher.start();
+  await ready;
+  const closing = dispatcher.close();
+  finish();
+  await Promise.all([closing, start]);
+  expect(consumer.markProcessed).toHaveBeenCalledOnce();
+  expect(consumer.release).not.toHaveBeenCalled();
+});
