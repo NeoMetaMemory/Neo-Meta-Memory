@@ -604,21 +604,27 @@ export class LibsqlStorage implements StorageProvider {
       validateTime(now + leaseMs);
       if (!Number.isSafeInteger(leaseMs) || leaseMs <= 0) invalid();
       const db = await this.open(company);
+      const first = async () => {
+        const [row] = await db.sql(`SELECT e.* FROM outbox_events e WHERE e.scope=?
+          AND NOT EXISTS (SELECT 1 FROM consumer_checkpoints c WHERE c.scope=e.scope
+            AND json_extract(c.body,'$.consumer')=? AND json_extract(c.body,'$.eventId')=e.id
+            AND json_extract(c.body,'$.state')='processed') ORDER BY e.rowid LIMIT 1`, [scope, consumer]);
+        return row ? parse(eventSchema, db.decode<Event>('outbox_events', row)) : undefined;
+      };
+      if (!await db.run(first)) return { state: 'empty' };
       return db.transaction(async () => {
-        const checkpoints = new Map((await db.list<Checkpoint>('consumer_checkpoints', scope))
-          .filter(row => row.consumer === consumer).map(row => [row.eventId, row]));
-        for (const stored of await db.list<Event>('outbox_events', scope)) {
-          const event = parse(eventSchema, stored);
-          const previous = checkpoints.get(event.id);
-          if (previous?.state === 'processed') continue;
-          if (previous && previous.expiresAt > now) return { state: 'blocked', retryAt: previous.expiresAt };
-          const token = randomUUID();
-          const expiresAt = now + leaseMs;
-          const checkpoint: Checkpoint = { consumer, eventId: event.id, state: 'claimed', ownerId, token, expiresAt };
-          await db.put('consumer_checkpoints', scope, checkpointKey(event.id), 1, checkpoint, previous !== undefined);
-          return { state: 'claimed', lease: { event, token, expiresAt } };
+        const event = await first();
+        if (!event) return { state: 'empty' };
+        const key = checkpointKey(event.id);
+        const previous = await db.get<Checkpoint>('consumer_checkpoints', scope, key, 1);
+        if (previous && previous.state !== 'processed' && previous.expiresAt > now) {
+          return { state: 'blocked', retryAt: previous.expiresAt };
         }
-        return { state: 'empty' };
+        const token = randomUUID();
+        const expiresAt = now + leaseMs;
+        const checkpoint: Checkpoint = { consumer, eventId: event.id, state: 'claimed', ownerId, token, expiresAt };
+        await db.put('consumer_checkpoints', scope, key, 1, checkpoint, previous !== undefined);
+        return { state: 'claimed', lease: { event, token, expiresAt } };
       });
     };
     const finish = async (lease: OutboxLease, now: number, retryAt?: number): Promise<boolean> => {

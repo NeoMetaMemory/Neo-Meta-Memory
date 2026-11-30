@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import type { Event, OperationContext, Scope, SourceRevision } from '@nmm/contracts';
 import { Database, canonical, sha256 } from '../src/database.js';
 import { LibsqlStorage } from '../src/storage.js';
@@ -201,3 +201,38 @@ it('keeps physical erasure pending while a migration snapshot exists', async () 
     expect(readdirSync(directory).filter(file => file.endsWith('.backup'))).toHaveLength(0);
   } finally { await storage.close(); cleanup(directory); }
 });
+it('empty durable polls return at most one row and take no write transaction', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'nmm-empty-poll-'));
+  const ctx = context();
+  const keys = new KeyStore(directory);
+  const key = keys.get(ctx.scope.companyId, true);
+  const db = await Database.open(keys.database(ctx.scope.companyId), key);
+  const scope = canonical(ctx.scope);
+  await db.transaction(async () => {
+    for (let i = 0; i < 2000; i++) {
+      const entry = event(ctx.scope);
+      await db.put('outbox_events', scope, entry.id, 1, entry);
+      await db.put('consumer_checkpoints', scope, sha256(canonical(['worker', entry.id])), 1,
+        { consumer: 'worker', eventId: entry.id, state: 'processed' });
+    }
+  });
+  await db.close();
+  keys.close();
+  key.fill(0);
+  const storage = new LibsqlStorage(directory);
+  try {
+    await storage.initializeCompany(ctx.scope.companyId);
+    const original = Database.prototype.sql;
+    let rows = 0;
+    const spy = vi.spyOn(Database.prototype, 'sql').mockImplementation(async function (this: Database, sql, args) {
+      const result = await original.call(this, sql, args);
+      rows += result.length;
+      return result;
+    });
+    try {
+      expect(await storage.createConsumer('worker', ctx.scope).claimCheckpoint(100, 10)).toEqual({ state: 'empty' });
+      expect(spy.mock.calls.some(([sql]) => sql === 'BEGIN IMMEDIATE')).toBe(false);
+      expect(rows).toBeLessThanOrEqual(1);
+    } finally { spy.mockRestore(); }
+  } finally { await storage.close(); cleanup(directory); }
+}, 30000);

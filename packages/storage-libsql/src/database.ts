@@ -39,6 +39,8 @@ const indexes = {
   unique_review_trigger: "CREATE UNIQUE INDEX unique_review_trigger ON review_entries(scope,decision_id,condition_key,json_extract(body,'$.entry.triggeringRevision.id'),rev)",
 };
 
+const outboxIndex = "CREATE INDEX processed_checkpoint ON consumer_checkpoints(scope,json_extract(body,'$.consumer'),json_extract(body,'$.eventId')) WHERE json_extract(body,'$.state')='processed'";
+
 function unavailable(): MemoryError {
   return new MemoryError('PROVIDER_UNAVAILABLE', 'Encrypted database operation failed or integrity check failed');
 }
@@ -91,6 +93,7 @@ export class Database {
           for (const table of audit ? ['audit_events'] as const : tables) await db.sql(tableSql(table));
           if (!audit) {
             for (const sql of Object.values(indexes)) await db.sql(sql);
+            await db.sql(outboxIndex);
           }
           await db.sql('PRAGMA user_version = ' + schemaVersion);
         });
@@ -138,7 +141,10 @@ export class Database {
       }
       // V1 recorded a claim as completion. It cannot distinguish success from
       // a crashed claimant. Replay these events using the idempotency contract.
-      if (!this.audit) await this.sql('DELETE FROM consumer_checkpoints');
+      if (!this.audit) { 
+        await this.sql('DELETE FROM consumer_checkpoints');
+        await this.sql(outboxIndex);
+      }
       await this.sql('PRAGMA user_version = ' + schemaVersion);
     });
   }
@@ -246,7 +252,8 @@ export class Database {
         if (!objects.some(row => row.name === name && row.type === 'index' && row.sql === sql)) throw unavailable();
       }
     }
-    const expectedCount = this.audit ? 1 : tables.length + Object.keys(indexes).length;
+    if (!this.audit && version === 2 && !objects.some(row => row.name === 'processed_checkpoint' && row.type === 'index' && row.sql === outboxIndex)) throw unavailable();
+    const expectedCount = this.audit ? 1 : tables.length + Object.keys(indexes).length + (version === 2 ? 1 : 0);
     if (objects.length !== expectedCount) throw unavailable();
   }
 
