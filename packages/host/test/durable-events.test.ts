@@ -228,3 +228,56 @@ it('renews a running handler beyond its initial lease and stops heartbeats after
     expect(handle).toHaveBeenCalledOnce();
   } finally { finish(); await start; await dispatcher.close(); vi.useRealTimers(); }
 });
+
+it('records every attempt of an always-failing subscriber and reports it as stuck without skipping it', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'nmm-poison-'));
+  const storage = new LibsqlStorage(directory);
+  const ctx = context();
+  const registry = new ProviderRegistry({ 'test-subscriber': '@nmm/test-subscriber' });
+  register(registry, ctx.scope);
+  let now = 100;
+  const dispatcher = new DurableEventDispatcher(registry, (consumer, scope) => storage.createConsumer(consumer, scope),
+    { clock: () => now, leaseMs: 1000, pollMs: 60_000, retryBaseMs: 10, retryMaxMs: 20, stuckAttempts: 3 });
+  try {
+    await storage.initializeCompany(ctx.scope.companyId);
+    const poison = await capture(storage, ctx);
+    const later = await capture(storage, ctx);
+    const attempts: string[] = [];
+    dispatcher.subscribe('test-subscriber', ctx.scope, { id: 'reader', eventVersions: versions,
+      async handle(event) { attempts.push(event.id); throw new Error('contains source text and a secret'); } });
+    await dispatcher.start();
+    expect(await dispatcher.status()).toEqual([]);
+    for (let round = 0; round < 3; round++) { now += 1000; await dispatcher.trigger(ctx.scope); }
+    // Retried at the capped backoff, in order, and never skipped.
+    expect(attempts).toEqual([poison.id, poison.id, poison.id, poison.id]);
+    const status = await dispatcher.status();
+    expect(status).toEqual([{ providerId: 'test-subscriber', subscriberId: 'reader', scope: ctx.scope,
+      eventId: poison.id, attempts: 4, lastError: 'HANDLER_ERROR', state: 'waiting', retryAt: expect.any(Number) }]);
+    expect(status[0]!.retryAt - now).toBeLessThanOrEqual(20);
+    expect(JSON.stringify(status)).not.toMatch(/secret|source text/);
+    expect(await storage.hasProcessed(ctx, identity, later.id)).toBe(false);
+    // Below the configured threshold nothing is reported.
+    const quiet = new DurableEventDispatcher(registry, (consumer, scope) => storage.createConsumer(consumer, scope),
+      { clock: () => now, stuckAttempts: 5 });
+    quiet.subscribe('test-subscriber', ctx.scope, { id: 'reader', eventVersions: versions, async handle() {} });
+    expect(await quiet.status()).toEqual([]);
+    await quiet.close();
+  } finally { await dispatcher.close(); await storage.close(); cleanup(directory); }
+});
+
+it('reports stuck deliveries past ten attempts by default and honors the configured threshold', async () => {
+  const ctx = context();
+  const registry = new ProviderRegistry({ 'test-subscriber': '@nmm/test-subscriber' });
+  register(registry, ctx.scope);
+  const stuck = vi.fn(async () => []);
+  const consumer = { claimCheckpoint: vi.fn(), renew: vi.fn(), markProcessed: vi.fn(), release: vi.fn(), stuck };
+  const make = (stuckAttempts?: number) => {
+    const dispatcher = new DurableEventDispatcher(registry, () => consumer as never, stuckAttempts ? { stuckAttempts } : {});
+    dispatcher.subscribe('test-subscriber', ctx.scope, { id: 'reader' + String(stuckAttempts), eventVersions: versions, async handle() {} });
+    return dispatcher;
+  };
+  await make().status();
+  await make(3).status();
+  expect(stuck.mock.calls).toEqual([[10], [3]]);
+  expect(() => new DurableEventDispatcher(registry, () => consumer as never, { stuckAttempts: 0 })).toThrow();
+});

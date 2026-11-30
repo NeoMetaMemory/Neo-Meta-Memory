@@ -236,3 +236,47 @@ it('empty durable polls return at most one row and take no write transaction', a
     } finally { spy.mockRestore(); }
   } finally { await storage.close(); cleanup(directory); }
 }, 30000);
+it('counts attempts and keeps only an error code on the checkpoint', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'nmm-attempts-'));
+  const ctx = context();
+  const keys = new KeyStore(directory);
+  const key = keys.get(ctx.scope.companyId, true);
+  const storage = new LibsqlStorage(directory);
+  try {
+    await storage.initializeCompany(ctx.scope.companyId);
+    const entry = event(ctx.scope);
+    const payload = { value: 1 };
+    const source: SourceRevision = { ...entry.recordRef, scope: ctx.scope, payload, hash: sha256(JSON.stringify(payload)),
+      sourceKind: 'report', recordedAt: '2026-11-30T00:00:00Z',
+      author: { kind: 'person', subject: ctx.assignment.subject, assignmentId: ctx.assignment.id } };
+    await storage.capture(ctx, source, entry, randomUUID(), []);
+    const consumer = storage.createConsumer('poison', ctx.scope);
+    expect(await consumer.stuck!(1)).toEqual([]);
+    let now = 100;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      const claim = await consumer.claimCheckpoint(now, 10);
+      if (claim.state !== 'claimed') throw new Error('Expected claim');
+      // Message-like text must never be stored. A valid code is.
+      const code = attempt === 2 ? 'secret-token abc: raw source text' : 'HANDLER_ERROR';
+      expect(await consumer.release(claim.lease, now + 1, now + 5, code)).toBe(true);
+      now += 5;
+      expect(await consumer.stuck!(attempt)).toEqual([{ eventId: entry.id, attempts: attempt, state: 'waiting',
+        retryAt: now, lastError: attempt === 2 ? 'UNKNOWN' : 'HANDLER_ERROR' }]);
+      expect(await consumer.stuck!(attempt + 1)).toEqual([]);
+    }
+    // An expired claim also counts as an attempt.
+    const crashed = await consumer.claimCheckpoint(now, 10);
+    if (crashed.state !== 'claimed') throw new Error('Expected claim');
+    expect(await consumer.stuck!(5)).toMatchObject([{ attempts: 5, state: 'claimed', lastError: 'HANDLER_ERROR' }]);
+    expect(await storage.createConsumer('other', ctx.scope).stuck!(1)).toEqual([]);
+    expect(await storage.createConsumer('poison', { ...ctx.scope, projectId: randomUUID() }).stuck!(1)).toEqual([]);
+    const raw = await Database.open(keys.database(ctx.scope.companyId), key, false, false);
+    try {
+      const rows = await raw.sql('SELECT body FROM consumer_checkpoints');
+      expect(rows).toHaveLength(1);
+      expect(String(rows[0]!.body)).not.toMatch(/secret|source text/);
+    } finally { await raw.close(); }
+    expect(await consumer.markProcessed(crashed.lease, now + 1)).toBe(true);
+    expect(await consumer.stuck!(1)).toEqual([]);
+  } finally { await storage.close(); keys.close(); key.fill(0); cleanup(directory); }
+});

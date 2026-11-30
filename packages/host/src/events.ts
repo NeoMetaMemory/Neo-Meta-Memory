@@ -125,6 +125,25 @@ export interface DurableDispatcherOptions {
   retryBaseMs?: number;
   retryMaxMs?: number;
   shutdownMs?: number;
+  /** An unprocessed event claimed at least this many times is reported as stuck. Default 10. */
+  stuckAttempts?: number;
+}
+
+/** A delivery the host should look at. It is retried at the capped backoff and never skipped. */
+export interface StuckDelivery {
+  providerId: string;
+  subscriberId: string;
+  scope: Scope;
+  eventId: string;
+  attempts: number;
+  lastError?: string;
+  state: 'claimed' | 'waiting';
+  retryAt: number;
+}
+
+/** Only a code ever reaches storage. Handler messages may carry source content. */
+function errorCode(error: unknown): string {
+  return error instanceof MemoryError ? error.code : 'HANDLER_ERROR';
 }
 
 /** Host-owned durable delivery. Each registered subscriber drains its exact
@@ -139,6 +158,7 @@ export class DurableEventDispatcher {
   private readonly retryBaseMs: number;
   private readonly retryMaxMs: number;
   private readonly shutdownMs: number;
+  private readonly stuckAttempts: number;
   private closing?: Promise<void>;
   private abandoned = false;
   private readonly removeDisableListener: () => void;
@@ -154,7 +174,8 @@ export class DurableEventDispatcher {
     this.retryBaseMs = options.retryBaseMs ?? 100;
     this.retryMaxMs = options.retryMaxMs ?? 5000;
     this.shutdownMs = options.shutdownMs ?? 5000;
-    if ([this.leaseMs, this.pollMs, this.retryBaseMs, this.retryMaxMs, this.shutdownMs].some(value =>
+    this.stuckAttempts = options.stuckAttempts ?? 10;
+    if ([this.leaseMs, this.pollMs, this.retryBaseMs, this.retryMaxMs, this.shutdownMs, this.stuckAttempts].some(value =>
       !Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) || this.retryBaseMs > this.retryMaxMs) {
       throw new MemoryError('INVALID', 'Invalid dispatcher timing');
     }
@@ -198,6 +219,18 @@ export class DurableEventDispatcher {
     await Promise.all([...this.subscriptions.entries()]
       .filter(([, subscription]) => !scope || scopeKey(subscription.scope) === scopeKey(scope))
       .map(([key, subscription]) => this.kick(key, subscription)));
+  }
+
+  /** Deliveries stuck past `stuckAttempts` for the currently registered subscribers. */
+  async status(): Promise<StuckDelivery[]> {
+    const result: StuckDelivery[] = [];
+    for (const subscription of [...this.subscriptions.values()]) {
+      for (const stuck of await subscription.consumer.stuck?.(this.stuckAttempts) ?? []) {
+        result.push({ providerId: subscription.providerId, subscriberId: subscription.subscriber.id,
+          scope: structuredClone(subscription.scope), ...stuck });
+      }
+    }
+    return result;
   }
 
   close(): Promise<void> {
@@ -306,12 +339,12 @@ export class DurableEventDispatcher {
         if (this.abandoned) return this.pollMs;
         if (!await consumer.markProcessed(lease, this.clock())) return this.backoff(subscription);
         subscription.failures = 0;
-      } catch {
+      } catch (error) {
         stop();
         if (this.abandoned) return this.pollMs;
         const delay = this.backoff(subscription);
         const now = this.clock();
-        await consumer.release(lease, now, now + delay);
+        await consumer.release(lease, now, now + delay, errorCode(error));
         return delay;
       }
     }

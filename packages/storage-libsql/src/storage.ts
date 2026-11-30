@@ -10,7 +10,7 @@ import {
 import type {
   AsOf, AuditEvent, CaptureInput, Claim, ClaimQuery, Condition, Decision, Event, EvidenceRef, OperationContext, RecordRef,
   Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, ValidPeriod, WorkLogEntry,
-  DurableOutboxConsumer, OutboxClaim, OutboxLease,
+  DurableOutboxConsumer, OutboxClaim, OutboxLease, StuckOutboxEvent,
 } from '@nmm/contracts';
 import { Database, canonical, releaseNativeHandles, sha256, schemaVersion } from './database.js';
 import { KeyStore, companyId } from './keys.js';
@@ -54,7 +54,8 @@ interface CaptureReceipt { fingerprint: string; sourceHash: string; resultHash: 
 interface StoredReview { decisionId: string; conditionKey: string; review: Review; supersededReason?: 'redacted' }
 interface RedactionLineage { table: string; id: string; revision: number }
 interface PendingErasure { refs: RecordRef[] }
-type Checkpoint = { consumer: string; eventId: string } & (
+/** `attempts` counts claims. `lastError` is a short code, never message text. */
+type Checkpoint = { consumer: string; eventId: string; attempts?: number; lastError?: string } & (
   | { state: 'processed' }
   | { state: 'claimed'; ownerId: string; token: string; expiresAt: number }
   | { state: 'waiting'; expiresAt: number }
@@ -622,12 +623,17 @@ export class LibsqlStorage implements StorageProvider {
         }
         const token = randomUUID();
         const expiresAt = now + leaseMs;
-        const checkpoint: Checkpoint = { consumer, eventId: event.id, state: 'claimed', ownerId, token, expiresAt };
+        const checkpoint: Checkpoint = { consumer, eventId: event.id, state: 'claimed', ownerId, token, expiresAt,
+          attempts: (previous?.state === 'processed' ? 0 : previous?.attempts ?? 0) + 1,
+          ...(previous?.state !== 'processed' && previous?.lastError ? { lastError: previous.lastError } : {}) };
         await db.put('consumer_checkpoints', scope, key, 1, checkpoint, previous !== undefined);
         return { state: 'claimed', lease: { event, token, expiresAt } };
       });
     };
-    const finish = async (lease: OutboxLease, now: number, retryAt?: number): Promise<boolean> => {
+    // Keep only a short upper-case code. Anything else could carry content.
+    const safeCode = (code?: string) => code === undefined ? undefined
+      : /^[A-Z][A-Z0-9_]{0,47}$/.test(code) ? code : 'UNKNOWN';
+    const finish = async (lease: OutboxLease, now: number, retryAt?: number, errorCode?: string): Promise<boolean> => {
       validateTime(now);
       if (retryAt !== undefined) {
         validateTime(retryAt);
@@ -641,9 +647,11 @@ export class LibsqlStorage implements StorageProvider {
         const previous = await db.get<Checkpoint>('consumer_checkpoints', scope, key, 1);
         if (previous?.state !== 'claimed' || previous.ownerId !== ownerId ||
           previous.token !== lease.token) return false;
+        const lastError = safeCode(errorCode) ?? previous.lastError;
         const next: Checkpoint = retryAt === undefined
           ? { consumer, eventId, state: 'processed' }
-          : { consumer, eventId, state: 'waiting', expiresAt: retryAt };
+          : { consumer, eventId, state: 'waiting', expiresAt: retryAt, attempts: previous.attempts ?? 1,
+            ...(lastError ? { lastError } : {}) };
         await db.put('consumer_checkpoints', scope, key, 1, next, true);
         return true;
       });
@@ -663,11 +671,27 @@ export class LibsqlStorage implements StorageProvider {
         return true;
       });
     };
+    const stuck = async (minAttempts: number): Promise<StuckOutboxEvent[]> => {
+      if (!Number.isSafeInteger(minAttempts) || minAttempts < 1) invalid();
+      const db = await this.open(company);
+      return db.run(async () => {
+        const rows = await db.sql(`SELECT * FROM consumer_checkpoints WHERE scope=?
+          AND json_extract(body,'$.consumer')=? AND json_extract(body,'$.state')!='processed'
+          AND json_extract(body,'$.attempts')>=? ORDER BY rowid`, [scope, consumer, minAttempts]);
+        return rows.map(row => {
+          const checkpoint = db.decode<Checkpoint>('consumer_checkpoints', row);
+          if (checkpoint.state === 'processed') throw new MemoryError('PROVIDER_UNAVAILABLE');
+          return { eventId: checkpoint.eventId, attempts: checkpoint.attempts ?? 0, state: checkpoint.state,
+            retryAt: checkpoint.expiresAt, ...(checkpoint.lastError ? { lastError: checkpoint.lastError } : {}) };
+        });
+      });
+    };
     return Object.freeze({
       claimCheckpoint,
       renew,
+      stuck,
       markProcessed: (lease: OutboxLease, now: number) => finish(lease, now),
-      release: (lease: OutboxLease, now: number, retryAt: number) => finish(lease, now, retryAt),
+      release: (lease: OutboxLease, now: number, retryAt: number, errorCode?: string) => finish(lease, now, retryAt, errorCode),
     });
   }
 
