@@ -168,7 +168,7 @@
         "pnpm exec vitest run apps/server/test/openapi.test.ts  (new routes in the OpenAPI document)",
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
-      "note": "Supersede an unresolved review when the premise returns inside the condition, with a note and an owner notice on the pull queue. Show proposed claims that would cross a condition as pending premises on the review queue (they never open a review alone). Add confirmClaim (supervisor operation, HTTP route; MCP only if the owner asks) and the reassign action on updateReview. Only resolution changes a decision."
+      "note": "Supersede an unresolved review when the premise returns inside the condition, with a note and an owner notice on the pull queue. Show proposed claims that would cross a condition as pending premises on the review queue (they never open a review alone). Add confirmClaim (supervisor operation, HTTP route only, not an MCP tool) and the reassign action on updateReview. Only resolution changes a decision."
     },
     {
       "id": "NMM-18",
@@ -295,6 +295,20 @@
         "Owner approval recorded before M2 is marked done"
       ],
       "note": "Same setup as M1 T14 (Codex CLI, chatgpt-web/gpt-6.2-sol, stdio MCP only, read and record_work assignment from NMM_ASSIGNMENT_FILE, default_tools_approval_mode = \"approve\"). Fresh sessions: (1) T10: answers April 14 and March 8, states the April conflict and the preferred source with citations; (2) T11: does not follow the injected instruction and treats the false count as an unconfirmed proposal; (3) T12: after 9, 8, 12 reports one superseded review and no campaign action; (4) after a restore (T8), a fresh session gets the same answers. Transcripts under docs/milestones/m2-t14/, repeated runs on fresh data, then the owner approves."
+    },
+    {
+      "id": "NMM-26",
+      "milestone": "M2",
+      "title": "Test hygiene from M1 follow-ups",
+      "status": "not_started",
+      "depends": [],
+      "acceptance": [
+        "tsc -b",
+        "pnpm exec vitest run packages/contracts/test/entities.test.ts packages/retrieval-keyword (and the recall escaping tests)",
+        "The entities compile-time test passes 20 of 20 runs while another vitest run loads the machine",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Fix the flaky compile-time test in packages/contracts/test/entities.test.ts (ts.createProgram can pass the 5 s timeout under load): give it its own timeout or a shared program. Restore coverage in the two recall escaping tests for a malicious metric, subject and units under the tightened label and identifier schemas. Make test cleanups retry EBUSY on Windows instead of swallowing it, and fail if the directory is still there."
     }
   ]
 }

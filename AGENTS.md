@@ -12,7 +12,7 @@ Read first: `docs/00-Architecture.md`, `docs/03-Engineering-Handoff.md`, `docs/a
 
 ## Working rules for helpers
 - Work in your own git worktree on a branch named for the ticket (for example `nmm-3-libsql-spike`). Never commit to `main` and never push. The orchestrator reviews, merges and pushes.
-- Run only your ticket's tests plus `pnpm check` (once the workspace exists). No full regressions in parallel.
+- Run only your ticket's targeted tests (and `tsc -b`). The orchestrator runs the full `pnpm check`, one run at a time, because parallel full runs on one machine cause timeout failures.
 - Only change what the ticket asks for. List other problems in your report.
 - Report: branch, commit, commands run with results, known defects, and anything in the docs that disagrees with what you built.
 
