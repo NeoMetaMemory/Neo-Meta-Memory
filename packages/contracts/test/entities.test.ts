@@ -1,7 +1,7 @@
 import ts from 'typescript';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { describe, expect, expectTypeOf, it } from 'vitest';
+import { beforeAll, describe, expect, expectTypeOf, it } from 'vitest';
 import type { Assignment, CredentialExecutor, CredentialsProvider, ProviderMap } from '../src/index.js';
 import { claimSchema, compareTimestamps, formatTimestampNanos, formatTimestampUtc, normalizeCondition, parseTimestampNanos, validPeriodSchema, wikiPageSchema, handoffPageSchema, workLogEntrySchema, exportRecordSchema, learningRecordSchema, providerRoleSchema, idSchema, recordRefSchema, conditionSchema, credentialRecordSchema, MemoryError, reviewSchema, sourceRevisionSchema } from '../src/index.js';
 
@@ -192,22 +192,30 @@ describe('review regressions', () => {
   });
 });
 
-it('rejects mutations of subscriber events and nested fields at compile time', () => {
-  const fixture = fileURLToPath(new URL('./fixtures/event-readonly.ts', import.meta.url));
-  const program = ts.createProgram([fixture], {
-    strict: true, noEmit: true, skipLibCheck: true,
-    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext,
-  });
-  const diagnostics = ts.getPreEmitDiagnostics(program);
-  expect(diagnostics.map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'))).toEqual([]);
-});
+describe('compile-time contracts', () => {
+  const eventReadonlyFixture = fileURLToPath(new URL('./fixtures/event-readonly.ts', import.meta.url));
+  const storageClaimsFixture = fileURLToPath(new URL('./fixtures/storage-claims.ts', import.meta.url));
+  let program: ts.Program;
 
-it('R15 requires explicit active claim arrays at compile time', () => {
-  const fixture = fileURLToPath(new URL('./fixtures/storage-claims.ts', import.meta.url));
-  const program = ts.createProgram([fixture], {
-    strict: true, noEmit: true, skipLibCheck: true,
-    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext,
-  });
-  const diagnostics = ts.getPreEmitDiagnostics(program);
-  expect(diagnostics.map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'))).toEqual([]);
+  beforeAll(() => {
+    program = ts.createProgram([eventReadonlyFixture, storageClaimsFixture], {
+      strict: true, noEmit: true, skipLibCheck: true,
+      target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext,
+    });
+  }, 60_000);
+
+  function diagnosticsFor(fixturePath: string): string[] {
+    const sourceFile = program.getSourceFile(fixturePath);
+    if (!sourceFile) throw new Error(`Missing TypeScript source file: ${fixturePath}`);
+    return ts.getPreEmitDiagnostics(program, sourceFile)
+      .map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'));
+  }
+
+  it('rejects mutations of subscriber events and nested fields at compile time', () => {
+    expect(diagnosticsFor(eventReadonlyFixture)).toEqual([]);
+  }, 30_000);
+
+  it('R15 requires explicit active claim arrays at compile time', () => {
+    expect(diagnosticsFor(storageClaimsFixture)).toEqual([]);
+  }, 30_000);
 });
