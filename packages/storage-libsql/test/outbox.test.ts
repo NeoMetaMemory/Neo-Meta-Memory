@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -280,3 +280,112 @@ it('counts attempts and keeps only an error code on the checkpoint', async () =>
     expect(await consumer.stuck!(1)).toEqual([]);
   } finally { await storage.close(); keys.close(); key.fill(0); cleanup(directory); }
 });
+
+it('migrates a v1 company file with checkpoints together with a non-empty v1 audit store', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'nmm-v1-audit-'));
+  const ctx = context();
+  ctx.assignment.operations.push('admin');
+  const scope = canonical(ctx.scope);
+  const keys = new KeyStore(directory);
+  const companyKey = keys.get(ctx.scope.companyId, true);
+  const auditKey = keys.get('audit', true);
+  const events = [event(ctx.scope), event(ctx.scope)];
+  const auditScope = { level: 'company' as const, companyId: ctx.scope.companyId };
+  const entries = [0, 1].map(index => ({ id: randomUUID(), time: '2026-11-30T00:00:0' + index + 'Z', actor: 'fixture',
+    assignmentId: ctx.assignment.id, operation: 'capture', result: 'completed' }));
+  const old = await openV1(keys.database(ctx.scope.companyId), companyKey);
+  const oldAudit = await openV1(keys.database('audit'), auditKey, { audit: true });
+  try {
+    for (const entry of events) {
+      await old.put('outbox_events', scope, entry.id, 1, entry);
+      await old.put('consumer_checkpoints', scope, sha256(canonical(['worker', entry.id])), 1, { consumer: 'worker', eventId: entry.id });
+    }
+    for (const entry of entries) await oldAudit.put('audit_events', canonical(auditScope), entry.id, 1, entry);
+  } finally { old.close(); oldAudit.close(); keys.close(); companyKey.fill(0); auditKey.fill(0); }
+  const storage = new LibsqlStorage(directory);
+  try {
+    await storage.initializeCompany(ctx.scope.companyId);
+    const admin = { ...ctx, scope: auditScope };
+    expect(await storage.listAudit(admin)).toEqual(entries);
+    const consumer = storage.createConsumer('worker', ctx.scope);
+    for (const entry of events) {
+      const claim = await consumer.claimCheckpoint(100, 10);
+      if (claim.state !== 'claimed') throw new Error('Expected replay of ' + entry.id);
+      expect(claim.lease.event).toEqual(entry);
+      expect(await consumer.markProcessed(claim.lease, 101)).toBe(true);
+    }
+    expect(await consumer.claimCheckpoint(102, 10)).toEqual({ state: 'empty' });
+    // The audit store and the company file each keep their own rollback snapshot.
+    expect(readdirSync(directory).filter(file => file.startsWith('audit.db.v1-') && file.endsWith('.backup'))).toHaveLength(1);
+    expect(readdirSync(directory).filter(file => file.startsWith(ctx.scope.companyId + '.db.v1-') && file.endsWith('.backup'))).toHaveLength(1);
+  } finally { await storage.close(); cleanup(directory); }
+});
+
+function snapshots(directory: string, database: string) {
+  const files = readdirSync(directory).filter(file => file.startsWith(database + '.v1-') && file.endsWith('.backup'));
+  const manifest = join(directory, database + '.v1-manifest.json');
+  const listed: string[] = existsSync(manifest) ? JSON.parse(readFileSync(manifest, 'utf8')).snapshots : [];
+  return { files, listed };
+}
+
+for (const failure of ['snapshot verification', 'version commit'] as const) {
+  it('an interrupted migration (' + failure + ') leaves an openable v1 file and a consistent snapshot manifest', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'nmm-v1-interrupt-'));
+    const ctx = context();
+    const keys = new KeyStore(directory);
+    const key = keys.get(ctx.scope.companyId, true);
+    const path = keys.database(ctx.scope.companyId);
+    const database = ctx.scope.companyId + '.db';
+    const scope = canonical(ctx.scope);
+    const entry = event(ctx.scope);
+    const old = await openV1(path, key);
+    let digest: string;
+    try {
+      await old.put('outbox_events', scope, entry.id, 1, entry);
+      await old.put('consumer_checkpoints', scope, sha256(canonical(['worker', entry.id])), 1, { consumer: 'worker', eventId: entry.id });
+      digest = await old.digest();
+    } finally { old.close(); keys.close(); }
+    const storage = new LibsqlStorage(directory);
+    const check = async () => {
+      const reread = await openV1(path, key, { initialize: false });
+      try { expect(await reread.digest()).toBe(digest); } finally { reread.close(); }
+    };
+    try {
+      let attempted = 0;
+      for (let round = 0; round < 2; round++) {
+        const sql = Database.prototype.sql;
+        const digestOf = Database.prototype.digest;
+        const spies = [
+          failure === 'snapshot verification'
+            ? vi.spyOn(Database.prototype, 'digest').mockImplementation(async function (this: Database, version) {
+              // First call fingerprints the live v1 file. The second reads the snapshot.
+              if (++attempted % 2 === 0) throw new Error('injected');
+              return digestOf.call(this, version);
+            })
+            : vi.spyOn(Database.prototype, 'sql').mockImplementation(async function (this: Database, statement, args) {
+              if (statement === 'PRAGMA user_version = 2') throw new Error('injected');
+              return sql.call(this, statement, args);
+            }),
+        ];
+        try { await expect(storage.initializeCompany(ctx.scope.companyId)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' }); }
+        finally { for (const spy of spies) spy.mockRestore(); }
+        await check();
+        const state = snapshots(directory, database);
+        expect(state.files.length).toBeLessThanOrEqual(1);
+        // Every snapshot on disk is named by the manifest, which names nothing else.
+        expect(state.listed.slice().sort()).toEqual(state.files.slice().sort());
+      }
+      const orphan = snapshots(directory, database).files;
+      await storage.initializeCompany(ctx.scope.companyId);
+      const consumer = storage.createConsumer('worker', ctx.scope);
+      const claim = await consumer.claimCheckpoint(100, 10);
+      expect(claim).toMatchObject({ state: 'claimed', lease: { event: entry } });
+      const done = snapshots(directory, database);
+      expect(done.files).toHaveLength(1);
+      expect(done.files).not.toEqual(orphan);
+      expect(done.listed).toEqual(done.files);
+      const rollback = await openV1(join(directory, done.files[0]!), key, { initialize: false });
+      try { expect(await rollback.digest()).toBe(digest); } finally { rollback.close(); }
+    } finally { key.fill(0); await storage.close(); cleanup(directory); }
+  });
+}

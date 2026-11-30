@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { LibsqlStorage } from '../dist/index.js';
+import { Database, canonical, releaseNativeHandles } from '../dist/database.js';
+import { KeyStore } from '../dist/keys.js';
+import { openV1 } from './fixtures/v1.mjs';
 import { DurableEventDispatcher, ProviderRegistry } from '../../host/dist/index.js';
 
 const identity = JSON.stringify(['test-subscriber', 'reader']);
@@ -62,6 +65,13 @@ function worker() {
           } else process.send({ type: 'handled', id: event.id, created, held: false });
         } });
         process.send({ type: 'ready' });
+      } else if (message.type === 'migrate') {
+        // Open the company, which migrates a v1 file, then read what the new file holds.
+        process.send({ type: 'started' });
+        storage = new LibsqlStorage(message.directory);
+        await storage.initializeCompany(message.ctx.scope.companyId);
+        const events = await storage.readOutbox(message.ctx, 'migrator');
+        process.send({ type: 'opened', events: events.length });
       } else if (message.type === 'drain') {
         await dispatcher.start();
         process.send({ type: 'drained' });
@@ -80,7 +90,7 @@ function worker() {
   });
 }
 
-function launch(children, options) {
+function launch(children, options, type = 'init') {
   const child = fork(fileURLToPath(import.meta.url), ['--worker'], {
     execArgv: ['--expose-gc', '--experimental-wasm-modules'],
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'], windowsHide: true,
@@ -102,7 +112,7 @@ function launch(children, options) {
     resolve({ code, signal });
   }));
   child.on('error', error => { failure = error; wake?.(); });
-  child.send({ type: 'init', ...options });
+  child.send({ ...options, type });
   async function next(type) {
     const deadline = AbortSignal.timeout(20_000);
     while (true) {
@@ -144,6 +154,73 @@ async function fixture(run) {
 
 if (process.argv[2] === '--worker') worker();
 else {
+  test('two processes open the same v1 file at once; the second waits and then sees v2', { timeout: 60_000 }, async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'nmm-multiprocess-migrate-'));
+    const ctx = context();
+    const keys = new KeyStore(directory);
+    const key = keys.get(ctx.scope.companyId, true);
+    const path = keys.database(ctx.scope.companyId);
+    const scope = canonical(ctx.scope);
+    const events = [0, 1, 2].map(() => ({ id: randomUUID(), scope: ctx.scope, type: 'source.captured', version: 1,
+      recordRef: { id: randomUUID(), revision: 1 } }));
+    const old = await openV1(path, key);
+    let digest;
+    try {
+      for (const event of events) {
+        await old.put('outbox_events', scope, event.id, 1, event);
+        await old.put('consumer_checkpoints', scope, createHash('sha256').update(canonical(['migrator', event.id])).digest('hex'), 1,
+          { consumer: 'migrator', eventId: event.id });
+      }
+      digest = await old.digest();
+    } finally { old.close(); keys.close(); }
+    const children = [];
+    let hold;
+    try {
+      // Hold the write lock so both processes are at the migration when it is released.
+      hold = await openV1(path, key, { initialize: false });
+      await hold.sql('BEGIN IMMEDIATE');
+      const options = { directory, ctx };
+      const a = launch(children, options, 'migrate');
+      const b = launch(children, options, 'migrate');
+      await Promise.all([a.next('started'), b.next('started')]);
+      await new Promise(resolve => setTimeout(resolve, 300));
+      assert.equal(a.messages.length + b.messages.length, 0, 'neither process finished while the file was locked');
+      await hold.sql('ROLLBACK');
+      hold.close();
+      hold = undefined;
+      const [openedA, openedB] = await Promise.all([a.next('opened'), b.next('opened')]);
+      assert.equal(openedA.events, 3);
+      assert.equal(openedB.events, 3);
+      for (const child of [a, b]) {
+        child.child.disconnect();
+        assert.deepEqual(await child.exited, { code: 0, signal: null });
+      }
+      const db = await Database.open(path, key, false, false);
+      try {
+        assert.deepEqual(await db.sql('PRAGMA user_version'), [{ user_version: 2 }]);
+        assert.deepEqual(await db.sql('SELECT count(*) AS n FROM consumer_checkpoints'), [{ n: 0 }]);
+        assert.deepEqual(await db.sql('SELECT count(*) AS n FROM outbox_events'), [{ n: 3 }]);
+      } finally { await db.close(); }
+      // Exactly one rollback snapshot, named by the manifest, restoring the original v1 file.
+      const backups = readdirSync(directory).filter(file => file.endsWith('.backup'));
+      assert.equal(backups.length, 1);
+      assert.deepEqual(JSON.parse(readFileSync(path + '.v1-manifest.json', 'utf8')).snapshots, backups);
+      const rollback = await openV1(join(directory, backups[0]), key, { initialize: false });
+      try { assert.equal(await rollback.digest(), digest); } finally { rollback.close(); }
+    } finally {
+      hold?.close();
+      await Promise.all(children.map(async child => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        const exited = once(child, 'exit');
+        child.kill('SIGKILL');
+        await exited;
+      }));
+      key.fill(0);
+      await releaseNativeHandles();
+      rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
   test('two dispatcher processes contend on one company outbox and commit each effect once', { timeout: 60_000 }, async () => {
     await fixture(async ({ storage, ctx, effects, start }) => {
       const events = [];
