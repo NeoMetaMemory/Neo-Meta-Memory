@@ -1,14 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import ts from 'typescript';
 import { expect, it } from 'vitest';
 import type { Event, OperationContext, Scope, SourceRevision } from '@nmm/contracts';
 import { Database, canonical, sha256 } from '../src/database.js';
 import { LibsqlStorage } from '../src/storage.js';
+import { openV1 } from './fixtures/v1.mjs';
 
 function context(): OperationContext {
   const companyId = randomUUID(), teamId = randomUUID(), projectId = randomUUID();
@@ -78,27 +76,18 @@ it('claims in commit order, fences expired owners and persists retry delays per 
 });
 
 it('migrates a v1 database and retains a verified rollback snapshot readable by the v1 implementation', async () => {
-  // The immutable main revision is the actual v1 implementation, including its
-  // old schema validation and HMAC format. Compile it into an isolated module.
-  const oldSource = execFileSync('git', ['show', '233864b844b6fb850c9aa5a495827e63923e5f1e:packages/storage-libsql/src/database.ts'], { encoding: 'utf8' });
-  const moduleDirectory = mkdtempSync(join(import.meta.dirname, '.v1-'));
   const directory = mkdtempSync(join(tmpdir(), 'nmm-v1-'));
   const key = randomBytes(32);
   const path = join(directory, 'company.db');
-  const oldPath = join(moduleDirectory, 'database.mjs');
-  writeFileSync(oldPath, ts.transpileModule(oldSource, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText);
   try {
-    const { Database: V1Database } = await import(pathToFileURL(oldPath).href) as { Database: typeof Database };
-    const old = await V1Database.open(path, key);
+    const old = await openV1(path, key);
     const entry = event(context().scope);
     const scope = canonical(entry.scope);
     const checkpointId = sha256(canonical(['worker', entry.id]));
     let digest: string;
     try {
-      await old.transaction(async () => {
-        await old.put('outbox_events', scope, entry.id, 1, entry);
-        await old.put('consumer_checkpoints', scope, checkpointId, 1, { consumer: 'worker', eventId: entry.id });
-      });
+      await old.put('outbox_events', scope, entry.id, 1, entry);
+      await old.put('consumer_checkpoints', scope, checkpointId, 1, { consumer: 'worker', eventId: entry.id });
       digest = await old.digest();
     } finally { await old.close(); }
     const migrated = await Database.open(path, key);
@@ -109,12 +98,12 @@ it('migrates a v1 database and retains a verified rollback snapshot readable by 
     } finally { await migrated.close(); }
     const backups = readdirSync(directory).filter(file => file.endsWith('.backup'));
     expect(backups).toHaveLength(1);
-    const rollback = await V1Database.open(join(directory, backups[0]!), key, false, false);
+    const rollback = await openV1(join(directory, backups[0]!), key, { initialize: false });
     try {
       expect(await rollback.digest()).toBe(digest);
       expect(await rollback.get('consumer_checkpoints', scope, checkpointId, 1)).toEqual({ consumer: 'worker', eventId: entry.id });
     } finally { await rollback.close(); }
-  } finally { key.fill(0); cleanup(directory); cleanup(moduleDirectory); }
+  } finally { key.fill(0); cleanup(directory); }
 });
 
 it('allows late completion without reclaim and fences stale tokens and owners independently', async () => {
