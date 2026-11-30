@@ -8,6 +8,7 @@ import type {
   RecordRef, Review, Scope, SourceRevision, ValidPeriod, WorkLogEntry, ExportRecord, LearningRecord,
 } from './entities.js';
 import type { ProviderRole } from './manifest.js';
+import { isValidTimestamp } from './timestamps.js';
 
 /** Created by the host after assignment verification and scope derivation. */
 export interface OperationContext {
@@ -134,6 +135,7 @@ export const handoffRequestSchema = z.object({
 }).strict();
 
 export const listReviewsRequestSchema = reviewFilterSchema.extend({
+  includePendingPremises: z.boolean().optional(),
   scope: scopeSchema.optional(),
 }).strict();
 
@@ -142,6 +144,33 @@ export const updateReviewRequestSchema = z.object({
   action: reviewActionSchema,
   scope: scopeSchema.optional(),
 }).strict();
+
+export const claimVerdictSchema = z.enum(['confirm', 'reject']);
+export type ClaimVerdict = z.infer<typeof claimVerdictSchema>;
+
+export const confirmClaimRequestSchema = z.object({
+  claimId: idSchema,
+  verdict: claimVerdictSchema,
+  scope: scopeSchema.optional(),
+}).strict();
+
+export const pendingPremiseSchema = z.object({
+  scope: scopeSchema,
+  decisionId: idSchema,
+  claimRef: recordRefSchema,
+  evidenceRef: recordRefSchema,
+  value: jsonValueSchema,
+  units: identifierSchema,
+  reason: z.literal('proposed_crosses_condition'),
+  recordedAt: z.string().refine(isValidTimestamp, 'Invalid timestamp'),
+}).strict();
+export type PendingPremiseNotice = z.infer<typeof pendingPremiseSchema>;
+
+export const listReviewsResultSchema = z.object({
+  reviews: z.array(reviewSchema),
+  pendingPremises: z.array(pendingPremiseSchema),
+}).strict();
+export type ListReviewsResult = z.infer<typeof listReviewsResultSchema>;
 
 export interface RetrievalQuery {
   task: string;
@@ -174,6 +203,7 @@ export type HandoffReviewSummary = z.infer<typeof handoffReviewSummarySchema>;
 
 export interface HandoffResult {
   openReviews: (Review | HandoffReviewSummary)[];
+  recentChanges?: Review[];
   decisions: Decision[];
   stalePremises: RecordRef[];
   openQuestions: string[];
@@ -190,7 +220,7 @@ export interface StorageProvider extends Provider {
   readClaimLineage(context: OperationContext): Promise<Claim[]>;
   queryClaims(context: OperationContext, query?: ClaimQuery): Promise<ActiveClaim[]>;
   listSources(context: OperationContext): Promise<SourceRevision[]>;
-  readRevisionSequence(context: OperationContext, kind: 'source' | 'decision', ref: RecordRef): Promise<number>;
+  readRevisionSequence(context: OperationContext, kind: 'source' | 'decision' | 'claim', ref: RecordRef): Promise<number>;
   listDecisions(context: OperationContext): Promise<Decision[]>;
   listWorkLog(context: OperationContext): Promise<WorkLogEntry[]>;
   readHandoffReviews(context: OperationContext): Promise<Review[]>;
@@ -203,10 +233,11 @@ export interface StorageProvider extends Provider {
   updateReview(context: OperationContext, review: Review, expectedState: Review['state']): Promise<Review>;
   readDecisionForReview(context: OperationContext, reviewId: string): Promise<Decision>;
   resolveReview(context: OperationContext, review: Review, expectedState: Review['state'], nextDecision: Decision): Promise<Review>;
+  confirmClaim(context: OperationContext, claimId: string, verdict: ClaimVerdict, recordedAt: string): Promise<ActiveClaim>;
 }
 export type MemoryViewStorage = Pick<StorageProvider, 'queryClaims' | 'listSources' | 'cite' | 'readClaimLineage'
   | 'readRevisionSequence' | 'listDecisions' | 'recordDecision' | 'listReviews' | 'updateReview' | 'createReview' | 'readReplayHistory'
-  | 'readDecisionForReview' | 'resolveReview'
+  | 'readDecisionForReview' | 'resolveReview' | 'confirmClaim'
   | 'recordWork' | 'listWorkLog' | 'readHandoffReviews'>;
 
 export interface CaptureProvider extends Provider {
@@ -229,7 +260,9 @@ export interface HandoffProvider extends Provider {
 export interface DecisionReviewProvider extends Provider {
   recordDecision(context: OperationContext, decision: DecisionInput): Promise<Decision>;
   listReviews(context: OperationContext, filter: ReviewFilter): Promise<Review[]>;
+  listPendingPremises(context: OperationContext, filter?: ReviewFilter): Promise<PendingPremiseNotice[]>;
   updateReview(context: OperationContext, reviewId: string, action: ReviewAction): Promise<Review>;
+  confirmClaim(context: OperationContext, claimId: string, verdict: ClaimVerdict): Promise<ActiveClaim>;
 }
 export interface CredentialsProvider extends Provider {
   listRecords(context: OperationContext, task: string): Promise<CredentialRecord[]>;
@@ -298,6 +331,7 @@ export const recallResultSchema = z.object({
 export const handoffResultSchema = z.object({
   decisions: z.array(decisionSchema), stalePremises: z.array(recordRefSchema),
   openReviews: z.array(z.union([handoffReviewSummarySchema, reviewSchema.refine(review => review.state === 'open' || review.state === 'acknowledged')])),
+  recentChanges: z.array(reviewSchema.refine(review => review.state === 'superseded')).optional(),
   openQuestions: z.array(z.string()), openWork: z.array(z.string()),
   workLog: z.array(workLogEntrySchema), pendingUpdate: z.boolean(),
 }).strict();
@@ -316,13 +350,18 @@ export const providerResultSchemas = {
     recordWork: workLogEntrySchema, recordDecision: decisionSchema,
     listReviews: z.array(reviewSchema), updateReview: reviewSchema,
     readDecisionForReview: decisionSchema, resolveReview: reviewSchema,
+    confirmClaim: activeClaimSchema,
   },
   capture: { extract: z.array(claimDraftSchema) },
   secretScanner: { scan: sourceInputSchema },
   retrieval: { retrieve: retrievalMatchesSchema },
   wiki: { recall: recallResultSchema, cite: sourceRevisionSchema },
   handoff: { recordWork: workLogEntrySchema, handoff: handoffResultSchema },
-  decisionReview: { recordDecision: decisionSchema, listReviews: z.array(reviewSchema), updateReview: reviewSchema },
+  decisionReview: {
+    recordDecision: decisionSchema, listReviews: z.array(reviewSchema),
+    listPendingPremises: z.array(pendingPremiseSchema), updateReview: reviewSchema,
+    confirmClaim: activeClaimSchema,
+  },
   credentials: { listRecords: z.array(credentialRecordSchema) },
   notification: { notifyReview: voidResultSchema },
   sharingPolicy: { authorizeExport: z.boolean(), authorizeGroupRead: z.boolean() },

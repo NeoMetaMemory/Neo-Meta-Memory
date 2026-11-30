@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { manifestSchema, MemoryError } from '@nmm/contracts';
-import type { Decision, DecisionReviewProvider, MemoryViewStorage, OperationContext, RecordRef, JsonValue } from '@nmm/contracts';
+import { compareTimestamps, manifestSchema, MemoryError } from '@nmm/contracts';
+import type {
+  ActiveClaim, ClaimVerdict, Decision, DecisionReviewProvider, JsonValue, MemoryViewStorage,
+  OperationContext, PendingPremiseNotice, RecordRef, ReviewFilter,
+} from '@nmm/contracts';
 import { evaluateCondition } from './evaluate.js';
 import { applyReviewAction, reduceReviewLifecycle } from './lifecycle.js';
 
@@ -9,6 +12,21 @@ export const decisionReviewManifest = manifestSchema.parse({
   roles: ['decisionReview'], required: { decisionReview: true }, dependencies: {},
   capabilities: [], eventVersions: { 'source.captured': [1], 'source.corrected': [1] }, stateSchemaVersion: 1, firstParty: true,
 });
+
+function compareLex(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+async function claimSequence(storage: MemoryViewStorage, context: OperationContext, claim: ActiveClaim): Promise<number> {
+  if (claim.revision > 1) {
+    try {
+      return await storage.readRevisionSequence(context, 'claim', { id: claim.id, revision: claim.revision });
+    } catch (error) {
+      if (!(error instanceof MemoryError) || error.code !== 'NOT_FOUND') throw error;
+    }
+  }
+  return storage.readRevisionSequence(context, 'source', { id: claim.evidence.id, revision: claim.evidence.revision });
+}
 
 export function createDecisionReviewProvider(storage: MemoryViewStorage, scan: (value: JsonValue) => void,
   now: () => string = () => new Date().toISOString()): DecisionReviewProvider {
@@ -19,6 +37,40 @@ export function createDecisionReviewProvider(storage: MemoryViewStorage, scan: (
         revision: 1, recordedAt: now(), status: 'approved' });
     },
     async listReviews(context, filter) { return storage.listReviews(context, filter); },
+    async listPendingPremises(context, filter: ReviewFilter = {}): Promise<PendingPremiseNotice[]> {
+      if (filter.state !== undefined && filter.state !== 'open') return [];
+      if (filter.escalationLevel !== undefined && filter.escalationLevel !== 0) return [];
+      const [decisions, lineage] = await Promise.all([
+        storage.listDecisions(context),
+        storage.readClaimLineage(context),
+      ]);
+      const latest = decisions.filter(d => !decisions.some(other => other.id === d.id && other.revision > d.revision));
+      const notices: PendingPremiseNotice[] = [];
+      for (const decision of latest) {
+        if (decision.status === 'cancelled' || !decision.condition) continue;
+        if (filter.owner !== undefined && decision.owner !== filter.owner) continue;
+        const evaluation = evaluateCondition(decision.condition, lineage);
+        for (const premise of evaluation.pendingPremises) {
+          const claim = lineage.find(item => item.id === premise.claimRef.id && item.revision === premise.claimRef.revision);
+          if (!claim || !('recordedAt' in claim)) continue;
+          notices.push({
+            ...premise,
+            scope: claim.scope,
+            decisionId: decision.id,
+            recordedAt: claim.recordedAt,
+          });
+        }
+      }
+      return notices.sort((left, right) => {
+        const timeCmp = compareTimestamps(right.recordedAt, left.recordedAt);
+        if (timeCmp !== 0) return timeCmp;
+        const decisionCmp = compareLex(left.decisionId, right.decisionId);
+        if (decisionCmp !== 0) return decisionCmp;
+        const claimCmp = compareLex(left.claimRef.id, right.claimRef.id);
+        if (claimCmp !== 0) return claimCmp;
+        return right.claimRef.revision - left.claimRef.revision;
+      });
+    },
     async updateReview(context, id, action) {
       scan(JSON.parse(JSON.stringify(action)) as JsonValue);
       const review = (await storage.listReviews(context, {})).find(item => item.id === id);
@@ -31,6 +83,9 @@ export function createDecisionReviewProvider(storage: MemoryViewStorage, scan: (
       return storage.resolveReview(context, updated, review.state, {
         ...decision, revision: decision.revision + 1, recordedAt: now(), status,
       });
+    },
+    async confirmClaim(context, claimId, verdict: ClaimVerdict) {
+      return storage.confirmClaim(context, claimId, verdict, now());
     },
   };
 }
@@ -45,7 +100,7 @@ export async function reviewCapture(storage: MemoryViewStorage, context: Operati
   const lineage = await storage.readClaimLineage(context);
   // M2 will replace unbounded reconciliation reads and quadratic scans.
   const changes = await Promise.all((await storage.queryClaims(context)).map(async claim => ({
-    claim, sequence: await storage.readRevisionSequence(context, 'source', { id: claim.evidence.id, revision: claim.evidence.revision }),
+    claim, sequence: await claimSequence(storage, context, claim),
   })));
   changes.sort((a, b) => a.sequence - b.sequence || a.claim.id.localeCompare(b.claim.id));
   const decisions = await storage.listDecisions(context);

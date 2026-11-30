@@ -56,7 +56,7 @@ function storage(isAvailable = true): StorageProvider {
   return {
     isAvailable: () => isAvailable,
     capture: vi.fn(), findCaptureReceipt: vi.fn(), cite: vi.fn(async () => sourceRevision()), readClaimLineage: vi.fn(async () => []), correct: vi.fn(), recordWork: vi.fn(),
-    recordDecision: vi.fn(), listReviews: vi.fn(), updateReview: vi.fn(), readDecisionForReview: vi.fn(), resolveReview: vi.fn(),
+    recordDecision: vi.fn(), listReviews: vi.fn(), updateReview: vi.fn(), readDecisionForReview: vi.fn(), resolveReview: vi.fn(), confirmClaim: vi.fn(),
     queryClaims: vi.fn(async () => []), listSources: vi.fn(async () => []),
     readRevisionSequence: vi.fn(async () => 1), listDecisions: vi.fn(async () => []), listWorkLog: vi.fn(async () => []),
     readHandoffReviews: vi.fn(async () => []), createReview: vi.fn(), readReplayHistory: vi.fn(async () => []),
@@ -420,7 +420,13 @@ describe('operation grants and scope assertions on the M1 dispatchers', () => {
     registry.register(at, manifest('other', 'decisionReview'), { decisionReview: {
       recordDecision: vi.fn(async () => decision(returned.scope)),
       listReviews: vi.fn(async () => [review(returned.scope)]),
-      updateReview: vi.fn(async () => review(returned.scope)) } });
+      listPendingPremises: vi.fn(async () => [{
+        scope: returned.scope, decisionId: randomUUID(),
+        claimRef: { id: randomUUID(), revision: 1 }, evidenceRef: { id: randomUUID(), revision: 1 },
+        value: 9, units: 'count', reason: 'proposed_crosses_condition' as const, recordedAt: '2026-05-01T00:00:00Z',
+      }]),
+      updateReview: vi.fn(async () => review(returned.scope)),
+      confirmClaim: vi.fn(async () => claim(returned.scope)) } });
     return { registry, returned };
   }
   const calls = (registry: ProviderRegistry, ctx: OperationContext) => ({
@@ -430,7 +436,9 @@ describe('operation grants and scope assertions on the M1 dispatchers', () => {
     handoff: () => registry.handoff(ctx, scope.projectId),
     recordDecision: () => registry.recordDecision(ctx, { owner: 'operator', evidenceRefs: [], alternatives: ['skip'], action: 'repeat' }),
     listReviews: () => registry.listReviews(ctx, {}),
+    listPendingPremises: () => registry.listPendingPremises(ctx, {}),
     updateReview: () => registry.updateReview(ctx, randomUUID(), { type: 'acknowledge' }),
+    confirmClaim: () => registry.confirmClaim(ctx, randomUUID(), 'confirm'),
   });
   const all = as(['read', 'record_work', 'decide', 'review']);
 

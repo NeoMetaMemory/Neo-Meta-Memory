@@ -52,7 +52,8 @@ export function fakeAuthorizer(assignment: Assignment) {
 export function fakeHost(overrides: Partial<Record<keyof MemoryHost, unknown>> = {}) {
   return {
     capture: vi.fn(), cite: vi.fn(), recall: vi.fn(), recordWork: vi.fn(), handoff: vi.fn(),
-    recordDecision: vi.fn(), listReviews: vi.fn(async () => []), updateReview: vi.fn(), ...overrides,
+    recordDecision: vi.fn(), listReviews: vi.fn(async () => []), listPendingPremises: vi.fn(async () => []),
+    updateReview: vi.fn(), confirmClaim: vi.fn(), ...overrides,
   } as unknown as { [K in keyof MemoryHost]: ReturnType<typeof vi.fn> } & MemoryHost;
 }
 

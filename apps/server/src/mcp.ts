@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
   captureRequestSchema, captureResultSchema, citeRequestSchema, correctRequestSchema, decisionSchema,
-  handoffRequestSchema, handoffResultSchema, listReviewsRequestSchema, recallRequestSchema,
+  handoffRequestSchema, handoffResultSchema, listReviewsRequestSchema, pendingPremiseSchema, recallRequestSchema,
   recordDecisionRequestSchema, recordWorkRequestSchema, reviewSchema, MemoryError,
   updateReviewRequestSchema, workLogEntrySchema,
 } from '@nmm/contracts';
@@ -30,6 +30,7 @@ export const MCP_TOOL_NAMES = [
 
 const listReviewsOutputSchema = z.object({
   reviews: z.array(unwrapZodObject(reviewSchema)),
+  pendingPremises: z.array(unwrapZodObject(pendingPremiseSchema)).optional(),
 }).strict();
 
 function unwrapZodObject(schema: z.ZodTypeAny): z.ZodTypeAny {
@@ -179,12 +180,18 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     'memory_list_reviews',
     {
       title: 'List reviews',
-      description: `List permitted decision reviews filtered by state, owner, or escalation level. ${UNTRUSTED_DATA_NOTICE}`,
+      description: `List permitted decision reviews and pending premises filtered by state, owner, or escalation level. ${UNTRUSTED_DATA_NOTICE}`,
       inputSchema: listReviewsRequestSchema,
       outputSchema: listReviewsOutputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
-    async args => runTool(async () => ({ reviews: await service.listReviews(getToken(), args) })),
+    async args => runTool(async () => {
+      const request = args !== null && typeof args === 'object' && !Array.isArray(args)
+        ? { includePendingPremises: true, ...(args as Record<string, unknown>) }
+        : args;
+      const result = await service.listReviews(getToken(), request);
+      return Array.isArray(result) ? { reviews: result } : result;
+    }),
   );
 
   registerTool(

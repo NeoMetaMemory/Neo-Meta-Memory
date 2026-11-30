@@ -26,13 +26,15 @@ export function createHandoffProvider(storage: MemoryViewStorage, scanner: WorkL
         context.scope.companyId === context.assignment.companyId && context.scope.teamId === context.assignment.teamId &&
         context.scope.projectId === context.assignment.projectId;
       const visibleReviews = canReview ? reviews : [];
+      const activeReviews = reviews.filter(review => review.state === 'open' || review.state === 'acknowledged');
+      const visibleActiveReviews = canReview ? activeReviews : [];
       const view = buildHandoff({
         scopeFiltered: true, projectScope: context.scope,
         allowedScopes: [{ level: 'project', companyId: context.assignment.companyId, teamId: context.assignment.teamId, projectId: context.assignment.projectId }, ...(context.assignment.readScopes ?? [])], decisions, reviews: visibleReviews, claims, workLog,
         pendingPremises: pending(decisions, claims).filter(premise => canReview || !reviews.some(review =>
           review.entries.some(entry => entry.triggeringRevision.id === premise.claimRef.id &&
             entry.triggeringRevision.revision === premise.claimRef.revision))),
-        openQuestions: [...visibleReviews.flatMap(review => review.entries.map(entry => ({
+        openQuestions: [...visibleActiveReviews.flatMap(review => review.entries.map(entry => ({
           scope: review.scope, ref: entry.triggeringRevision, text: entry.reason, recordedAt: entry.recordedAt,
         }))), ...current.filter((claim): claim is ActiveClaim & { value: string } => claim.type === 'interpretation'
           && claim.trustStatus !== 'rejected' && typeof claim.value === 'string' && claim.value.trim().endsWith('?')).map(claim => ({
@@ -42,7 +44,7 @@ export function createHandoffProvider(storage: MemoryViewStorage, scanner: WorkL
         })))],
       });
       return { ...toHandoffResult(view),
-        openReviews: canReview ? [...view.openReviews] : reviews.map(({ id, decisionId, state, escalationLevel }) =>
+        openReviews: canReview ? [...view.openReviews] : activeReviews.map(({ id, decisionId, state, escalationLevel }) =>
           handoffReviewSummarySchema.parse({ id, decisionId, state, escalationLevel })),
         openQuestions: view.openQuestions.map(item => wrap(item.text, { ...item.ref!, scope: item.scope,
           sourceKind: 'open_question', ...(item.recordedAt ? { recordedAt: item.recordedAt } : {}) })),

@@ -1,11 +1,11 @@
 import {
-  captureRequestSchema, citeRequestSchema, correctRequestSchema, handoffRequestSchema, idSchema, listReviewsRequestSchema,
+  captureRequestSchema, citeRequestSchema, confirmClaimRequestSchema, correctRequestSchema, handoffRequestSchema, idSchema, listReviewsRequestSchema,
   MemoryError, recallRequestSchema, recordDecisionRequestSchema, recordWorkRequestSchema, scopeSchema,
   updateReviewRequestSchema,
 } from '@nmm/contracts';
 import type {
-  AsOf, Assignment, Condition, CaptureInput, CaptureResult, Decision, DecisionInput, EvidenceRef, HandoffResult,
-  OperationContext, RecallResult, RetrievalQuery, Review, ReviewAction, ReviewFilter, Scope, SourceRevision,
+  ActiveClaim, AsOf, Assignment, ClaimVerdict, Condition, CaptureInput, CaptureResult, Decision, DecisionInput, EvidenceRef, HandoffResult,
+  JsonValue, ListReviewsResult, OperationContext, PendingPremiseNotice, RecallResult, RetrievalQuery, Review, ReviewAction, ReviewFilter, Scope, SourceRevision,
   WorkInput, WorkLogEntry,
 } from '@nmm/contracts';
 import type { CiteOutput, RecallOutput } from './outputs.js';
@@ -20,7 +20,8 @@ export type ServerOperationName =
   | 'recordDecision'
   | 'handoff'
   | 'listReviews'
-  | 'updateReview';
+  | 'updateReview'
+  | 'confirmClaim';
 
 type AuthOperation = Assignment['operations'][number];
 
@@ -35,6 +36,7 @@ export const OPERATION_GRANTS: Readonly<Record<ServerOperationName, readonly Aut
   handoff: ['read'],
   listReviews: ['review'],
   updateReview: ['review'],
+  confirmClaim: ['review'],
 });
 
 export interface MemoryHost {
@@ -45,7 +47,9 @@ export interface MemoryHost {
   handoff(context: OperationContext, projectId: string): Promise<HandoffResult>;
   recordDecision(context: OperationContext, decision: DecisionInput): Promise<Decision>;
   listReviews(context: OperationContext, filter?: ReviewFilter): Promise<Review[]>;
+  listPendingPremises(context: OperationContext, filter?: ReviewFilter): Promise<PendingPremiseNotice[]>;
   updateReview(context: OperationContext, reviewId: string, action: ReviewAction): Promise<Review>;
+  confirmClaim(context: OperationContext, claimId: string, verdict: ClaimVerdict): Promise<ActiveClaim>;
 }
 
 export interface TokenAuthorizer {
@@ -251,6 +255,30 @@ export class MemoryService {
       ...(review.supersededReason !== undefined ? { supersededReason: wrap(review.supersededReason) } : {}) };
   }
 
+  private renderJsonStrings(value: JsonValue, wrap: (text: string) => string): JsonValue {
+    if (typeof value === 'string') return wrap(value);
+    if (Array.isArray(value)) return value.map(item => this.renderJsonStrings(item, wrap));
+    if (value !== null && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, this.renderJsonStrings(v, wrap)]));
+    }
+    return value;
+  }
+
+  private renderPendingPremise(premise: PendingPremiseNotice): PendingPremiseNotice {
+    const wrap = (text: string) => this.formatUntrusted(text, {
+      ...premise.claimRef, scope: premise.scope, sourceKind: 'pending_premise', recordedAt: premise.recordedAt,
+    });
+    return { ...premise, value: this.renderJsonStrings(premise.value, wrap) };
+  }
+
+  private renderClaim(claim: ActiveClaim): ActiveClaim {
+    const wrap = (text: string) => this.formatUntrusted(text, {
+      id: claim.evidence.id, revision: claim.evidence.revision, scope: claim.scope,
+      sourceKind: 'claim', recordedAt: claim.recordedAt,
+    });
+    return { ...claim, value: this.renderJsonStrings(claim.value, wrap) };
+  }
+
   private renderWork(entry: WorkLogEntry): WorkLogEntry {
     const wrap = (text: string) => this.formatUntrusted(text, { id: entry.id, revision: 1, scope: entry.scope,
       sourceKind: 'work_log', recordedAt: entry.recordedAt });
@@ -362,6 +390,7 @@ export class MemoryService {
       }
       return { ...result, decisions: result.decisions.map(decision => this.renderDecision(decision)),
         openReviews: result.openReviews.map(review => 'entries' in review ? this.renderReview(review) : review),
+        ...(result.recentChanges !== undefined ? { recentChanges: result.recentChanges.map(review => this.renderReview(review)) } : {}),
         workLog: result.workLog.map(entry => this.renderWork(entry)) };
     })());
   }
@@ -384,7 +413,9 @@ export class MemoryService {
     })());
   }
 
-  async listReviews(token: string | undefined, rawInput: unknown): Promise<Review[]> {
+  async listReviews(token: string | undefined, rawInput: { includePendingPremises: true; [key: string]: unknown }): Promise<ListReviewsResult>;
+  async listReviews(token: string | undefined, rawInput?: unknown): Promise<Review[]>;
+  async listReviews(token: string | undefined, rawInput: unknown): Promise<Review[] | ListReviewsResult> {
     return this.track((async () => {
       const { assignment, scope } = await this.authorize(token, 'review', rawInput);
       const parsed = listReviewsRequestSchema.safeParse(rawInput);
@@ -396,6 +427,16 @@ export class MemoryService {
         ...(parsed.data.owner !== undefined ? { owner: parsed.data.owner } : {}),
         ...(parsed.data.escalationLevel !== undefined ? { escalationLevel: parsed.data.escalationLevel } : {}),
       };
+      if (parsed.data.includePendingPremises) {
+        const [reviews, pendingPremises] = await Promise.all([
+          this.host.listReviews({ assignment, scope }, filter),
+          this.host.listPendingPremises({ assignment, scope }, filter),
+        ]);
+        return {
+          reviews: reviews.map(review => this.renderReview(review)),
+          pendingPremises: pendingPremises.map(premise => this.renderPendingPremise(premise)),
+        };
+      }
       return (await this.host.listReviews({ assignment, scope }, filter)).map(review => this.renderReview(review));
     })());
   }
@@ -408,6 +449,17 @@ export class MemoryService {
       await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
       return this.renderReview(await this.host.updateReview({ assignment, scope }, parsed.data.reviewId, parsed.data.action));
+    })());
+  }
+
+  async confirmClaim(token: string | undefined, rawInput: unknown): Promise<ActiveClaim> {
+    return this.track((async () => {
+      const { assignment, scope } = await this.authorize(token, 'review', rawInput);
+      const parsed = confirmClaimRequestSchema.safeParse(rawInput);
+      if (!parsed.success) throw new MemoryError('INVALID', 'Invalid confirmClaim request');
+      await this.initializer.ensureCompany(scope.companyId);
+      this.initializer.ensureScope(scope);
+      return this.renderClaim(await this.host.confirmClaim({ assignment, scope }, parsed.data.claimId, parsed.data.verdict));
     })());
   }
 }

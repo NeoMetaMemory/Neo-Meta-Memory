@@ -3,12 +3,12 @@ import { existsSync, renameSync, rmSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import {
-  activeClaimSchema, captureInputSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
+  activeClaimSchema, captureInputSchema, claimVerdictSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
   reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema, normalizeCondition,
   compareTimestamps, isValidTimestamp, validPeriodSchema,
 } from '@nmm/contracts';
 import type {
-  AsOf, AuditEvent, CaptureInput, Claim, ClaimQuery, Condition, Decision, Event, EvidenceRef, OperationContext, RecordRef,
+  AsOf, AuditEvent, CaptureInput, Claim, ClaimQuery, ClaimVerdict, Condition, Decision, Event, EvidenceRef, OperationContext, RecordRef,
   Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, ValidPeriod, WorkLogEntry,
 } from '@nmm/contracts';
 import { Database, canonical, releaseNativeHandles, sha256, schemaVersion } from './database.js';
@@ -289,7 +289,8 @@ export class LibsqlStorage implements StorageProvider {
       await this.assignRevisionSequence(db, scope, 'source', source);
       const prior = key === undefined ? [] : (await db.list<StoredClaim>('claims', scope))
         .filter((claim): claim is ActiveClaim => !isRedacted(claim) &&
-          claim.evidence.id === source.id && claim.evidence.revision === expectedRevision);
+          claim.evidence.id === source.id && claim.evidence.revision === expectedRevision)
+        .sort((a, b) => b.revision - a.revision);
       const persistedClaims: ActiveClaim[] = [];
       for (const claim of claims) {
         const previous = prior.find(candidate => candidate.evidence.locator === claim.evidence.locator &&
@@ -309,16 +310,16 @@ export class LibsqlStorage implements StorageProvider {
   }
 
   // One company database and BEGIN IMMEDIATE serialize allocation across scopes and writers.
-  private async assignRevisionSequence(db: Database, scope: string, kind: 'source' | 'decision', ref: RecordRef): Promise<void> {
+  private async assignRevisionSequence(db: Database, scope: string, kind: 'source' | 'decision' | 'claim', ref: RecordRef): Promise<void> {
     const [row] = await db.sql('SELECT * FROM revision_order ORDER BY rev DESC LIMIT 1');
     const sequence = row ? db.decode<{ sequence: number }>('revision_order', row).sequence + 1 : 1;
     await db.put('revision_order', scope, kind + ':' + ref.id + ':' + ref.revision, sequence, { sequence });
   }
 
-  async readRevisionSequence(context: OperationContext, kind: 'source' | 'decision', input: RecordRef): Promise<number> {
+  async readRevisionSequence(context: OperationContext, kind: 'source' | 'decision' | 'claim', input: RecordRef): Promise<number> {
     const { db, scope } = await this.scoped(context);
     const ref = parse(recordRefSchema, input);
-    if (kind !== 'source' && kind !== 'decision') invalid();
+    if (kind !== 'source' && kind !== 'decision' && kind !== 'claim') invalid();
     return db.run(async () => {
       const rows = await db.list<{ sequence: number }>('revision_order', scope, kind + ':' + ref.id + ':' + ref.revision);
       return required(rows[0]).sequence;
@@ -342,9 +343,24 @@ export class LibsqlStorage implements StorageProvider {
           current.set(source.id, Math.max(current.get(source.id) ?? 0, source.revision));
         }
       }
-      return (await db.list<StoredClaim>('claims', scope))
+      const allClaims = await db.list<StoredClaim>('claims', scope);
+      const maxRevisionById = new Map<string, number>();
+      const supersededKeys = new Set<string>();
+      if (!query.history) {
+        for (const claim of allClaims) {
+          const timestamp = isRedacted(claim) ? claim.redactedAt : claim.recordedAt;
+          if (query.recordedAt !== undefined && compareTimestamps(timestamp, query.recordedAt) > 0) continue;
+          maxRevisionById.set(claim.id, Math.max(maxRevisionById.get(claim.id) ?? 0, claim.revision));
+          if (!isRedacted(claim) && claim.trustStatus !== 'rejected' && claim.supersedes) {
+            supersededKeys.add(refKey(claim.supersedes));
+          }
+        }
+      }
+      return allClaims
         .filter((claim): claim is ActiveClaim => !isRedacted(claim))
-        .filter(claim => (query.history || current.get(claim.evidence.id) === claim.evidence.revision)
+        .filter(claim => (query.history || (current.get(claim.evidence.id) === claim.evidence.revision
+            && claim.revision === maxRevisionById.get(claim.id)
+            && !supersededKeys.has(refKey({ id: claim.id, revision: claim.revision }))))
           && (query.metric === undefined || query.metric === claim.metric)
           && (query.subject === undefined || query.subject === claim.subject)
           && (query.validPeriod === undefined || overlaps(claim.validPeriod, query.validPeriod))
@@ -471,7 +487,7 @@ export class LibsqlStorage implements StorageProvider {
   async readHandoffReviews(context: OperationContext): Promise<Review[]> {
     const { db, scope } = await this.scoped(context);
     return db.run(async () => (await db.list<StoredReview>('reviews', scope)).map(row => row.review)
-      .filter(review => review.state === 'open' || review.state === 'acknowledged'));
+      .filter(review => review.state === 'open' || review.state === 'acknowledged' || review.state === 'superseded'));
   }
 
   /** Return the authoritative replay history (entries and supersession triggers) for a decision and condition. */
@@ -511,6 +527,66 @@ export class LibsqlStorage implements StorageProvider {
 
   async resolveReview(context: OperationContext, input: Review, expectedState: Review['state'], nextDecision: Decision): Promise<Review> {
     return this.persistReview(context, input, expectedState, parse(decisionSchema, nextDecision));
+  }
+
+  async confirmClaim(context: OperationContext, claimId: string, verdict: ClaimVerdict, recordedAt: string): Promise<ActiveClaim> {
+    const { db, scope } = await this.scoped(context, 'review');
+    const normalizedId = parse(idSchema, claimId);
+    const parsedVerdict = parse(claimVerdictSchema, verdict);
+    if (!isValidTimestamp(recordedAt)) invalid();
+    return db.transaction(async () => {
+      const revisions = await db.list<StoredClaim>('claims', scope, normalizedId);
+      if (!revisions.length) throw new MemoryError('NOT_FOUND');
+      const allClaims = await db.list<StoredClaim>('claims', scope);
+      const redactedIds = new Set<string>();
+      const neighbors = new Map<string, Set<string>>();
+      const connect = (from: string, to: string) => {
+        let linked = neighbors.get(from);
+        if (!linked) { linked = new Set(); neighbors.set(from, linked); }
+        linked.add(to);
+      };
+      for (const claim of allClaims) {
+        if (isRedacted(claim)) redactedIds.add(claim.id);
+        if (claim.supersedes) {
+          connect(claim.id, claim.supersedes.id);
+          connect(claim.supersedes.id, claim.id);
+        }
+      }
+      const queue = [...redactedIds];
+      for (let i = 0; i < queue.length; i++) {
+        for (const linked of neighbors.get(queue[i]!) ?? []) {
+          if (redactedIds.has(linked)) continue;
+          redactedIds.add(linked);
+          queue.push(linked);
+        }
+      }
+      if (redactedIds.has(normalizedId)) throw new MemoryError('NOT_FOUND');
+      const active = revisions.filter((claim): claim is ActiveClaim => !isRedacted(claim));
+      if (!active.length) throw new MemoryError('NOT_FOUND');
+      const latest = active.reduce((a, b) => (a.revision > b.revision ? a : b));
+      if (latest.trustStatus !== 'proposed') conflict();
+      const source = await db.get<SourceRevision>('source_revisions', scope, latest.evidence.id, latest.evidence.revision);
+      if (!source || source.tombstone) throw new MemoryError('NOT_FOUND');
+      const next = parse(activeClaimSchema, {
+        ...latest,
+        revision: latest.revision + 1,
+        recordedAt,
+        author: assignmentAuthor(context.assignment),
+        trustStatus: parsedVerdict === 'confirm' ? 'confirmed' : 'rejected',
+        supersedes: { id: latest.id, revision: latest.revision },
+      });
+      const event = parse(eventSchema, {
+        id: randomUUID(),
+        scope: context.scope,
+        type: parsedVerdict === 'confirm' ? 'claim.confirmed' : 'claim.rejected',
+        version: 1,
+        recordRef: { id: next.id, revision: next.revision },
+      });
+      await db.put('claims', scope, next.id, next.revision, next);
+      await this.assignRevisionSequence(db, scope, 'claim', next);
+      await db.put('outbox_events', scope, event.id, 1, event);
+      return next;
+    });
   }
 
   private async persistReview(context: OperationContext, input: Review, expectedState: Review['state'], nextDecision?: Decision): Promise<Review> {

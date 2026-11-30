@@ -34,6 +34,7 @@ export const HTTP_ROUTES: Readonly<Record<ServerOperationName, string>> = Object
   handoff: '/v1/handoff',
   listReviews: '/v1/list-reviews',
   updateReview: '/v1/update-review',
+  confirmClaim: '/v1/confirm-claim',
 });
 
 const ROUTE_TO_OPERATION = new Map<string, ServerOperationName>(
@@ -161,6 +162,7 @@ async function dispatchOperation(
     case 'handoff': return service.handoff(token, body);
     case 'listReviews': return service.listReviews(token, body);
     case 'updateReview': return service.updateReview(token, body);
+    case 'confirmClaim': return service.confirmClaim(token, body);
   }
 }
 

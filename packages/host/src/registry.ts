@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import semver from 'semver';
 import {
-  asOfSchema, assignmentSchema, availabilityResultSchema, captureInputSchema, credentialExecutorResultSchema,
+  asOfSchema, assignmentSchema, availabilityResultSchema, captureInputSchema, claimVerdictSchema, credentialExecutorResultSchema,
   decisionInputSchema, evidenceRefSchema, idSchema, manifestSchema, MemoryError, providerResultSchemas,
   retrievalQuerySchema, reviewActionSchema, reviewFilterSchema, scopeSchema, sourceRevisionSchema, workInputSchema,
 } from '@nmm/contracts';
 import type {
-  ActiveClaim, AsOf, Assignment, CaptureInput, CaptureResult, Claim, CredentialExecutor, Decision, DecisionInput, Event,
-  EvidenceRef, HandoffResult, Manifest, OperationContext, ProviderBindings, ProviderMap, ProviderRole,
+  ActiveClaim, AsOf, Assignment, CaptureInput, CaptureResult, Claim, ClaimVerdict, CredentialExecutor, Decision, DecisionInput, Event,
+  EvidenceRef, HandoffResult, Manifest, OperationContext, PendingPremiseNotice, ProviderBindings, ProviderMap, ProviderRole,
   RecallResult, RetrievalMatch, RetrievalQuery, Review, ReviewAction, ReviewFilter, Scope, SourceRevision, WorkInput, WorkLogEntry,
 } from '@nmm/contracts';
 
@@ -27,7 +27,7 @@ function resultSchemas(role: ProviderRole): Readonly<Record<string, { parse(valu
 }
 
 export type MemoryOperation = 'capture' | 'recall' | 'cite' | 'readClaimLineage' | 'recordWork' | 'correct'
-  | 'recordDecision' | 'handoff' | 'listReviews' | 'updateReview';
+  | 'recordDecision' | 'handoff' | 'listReviews' | 'listPendingPremises' | 'updateReview' | 'confirmClaim';
 
 const requiredRoles: Record<MemoryOperation, readonly ProviderRole[]> = {
   capture: ['storage', 'capture', 'secretScanner'],
@@ -39,7 +39,9 @@ const requiredRoles: Record<MemoryOperation, readonly ProviderRole[]> = {
   recordDecision: ['storage', 'decisionReview'],
   handoff: ['storage', 'handoff'],
   listReviews: ['storage', 'decisionReview'],
+  listPendingPremises: ['storage', 'decisionReview'],
   updateReview: ['storage', 'decisionReview'],
+  confirmClaim: ['storage', 'decisionReview'],
 };
 
 export function scopeKey(scope: Scope): string {
@@ -391,7 +393,7 @@ export class ProviderRegistry {
             }
             return structuredClone(records);
           }
-          if (role === 'storage' && method === 'readDecisionForReview' && scopeKey((result as { scope: Scope }).scope) !== entry.scopeKey) {
+          if (role === 'storage' && (method === 'readDecisionForReview' || method === 'confirmClaim') && scopeKey((result as { scope: Scope }).scope) !== entry.scopeKey) {
             throw unavailable(role, entry.manifest.id);
           }
           return result;
@@ -673,7 +675,11 @@ export class ProviderRegistry {
     if (scope.level === 'project' && parsedProject.data !== scope.projectId) throw new MemoryError('NOT_FOUND');
     return this.runOperation(scope, 'handoff', async () => {
       const result = await this.runRequired(scope, 'handoff', handoff => handoff.handoff(requestContext, parsedProject.data));
-      requireWithinScope(scope, [...result.decisions, ...result.workLog, ...result.openReviews.filter(review => 'scope' in review)]);
+      requireWithinScope(scope, [
+        ...result.decisions, ...result.workLog,
+        ...result.openReviews.filter(review => 'scope' in review),
+        ...(result.recentChanges ?? []),
+      ]);
       return result;
     });
   }
@@ -713,6 +719,22 @@ export class ProviderRegistry {
     });
   }
 
+  async listPendingPremises(context: OperationContext, filter: ReviewFilter = {}): Promise<PendingPremiseNotice[]> {
+    const { scope, requestContext } = authorizeContext(context, 'review', false);
+    const parsed = reviewFilterSchema.safeParse(filter);
+    if (!parsed.success) throw new MemoryError('INVALID', 'Invalid review filter');
+    const cleanFilter: ReviewFilter = {
+      ...(parsed.data.state !== undefined ? { state: parsed.data.state } : {}),
+      ...(parsed.data.owner !== undefined ? { owner: parsed.data.owner } : {}),
+      ...(parsed.data.escalationLevel !== undefined ? { escalationLevel: parsed.data.escalationLevel } : {}),
+    };
+    return this.runOperation(scope, 'listPendingPremises', async () => {
+      const premises = await this.runRequired(scope, 'decisionReview', dr => dr.listPendingPremises(requestContext, snapshot(cleanFilter)));
+      requireWithinScope(scope, premises);
+      return premises;
+    });
+  }
+
   async updateReview(context: OperationContext, reviewId: string, action: ReviewAction): Promise<Review> {
     const { scope, requestContext } = authorizeContext(context, 'review', false);
     const parsedId = idSchema.safeParse(reviewId);
@@ -722,6 +744,18 @@ export class ProviderRegistry {
       const review = await this.runRequired(scope, 'decisionReview', dr => dr.updateReview(requestContext, parsedId.data, snapshot(parsedAction.data)));
       requireWithinScope(scope, [review]);
       return review;
+    });
+  }
+
+  async confirmClaim(context: OperationContext, claimId: string, verdict: ClaimVerdict): Promise<ActiveClaim> {
+    const { scope, requestContext } = authorizeContext(context, 'review', false);
+    const parsedId = idSchema.safeParse(claimId);
+    const parsedVerdict = claimVerdictSchema.safeParse(verdict);
+    if (!parsedId.success || !parsedVerdict.success) throw new MemoryError('INVALID', 'Invalid claim confirmation');
+    return this.runOperation(scope, 'confirmClaim', async () => {
+      const claim = await this.runRequired(scope, 'decisionReview', dr => dr.confirmClaim(requestContext, parsedId.data, parsedVerdict.data));
+      requireWithinScope(scope, [claim]);
+      return claim;
     });
   }
 

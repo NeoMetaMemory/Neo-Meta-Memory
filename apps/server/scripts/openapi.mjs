@@ -3,9 +3,10 @@ import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import {
-  captureRequestSchema, captureResultSchema, citeRequestSchema, correctRequestSchema, decisionSchema,
-  handoffRequestSchema, handoffResultSchema, jsonValueSchema, listReviewsRequestSchema, recallRequestSchema,
-  recordDecisionRequestSchema, recordWorkRequestSchema, reviewSchema, updateReviewRequestSchema, workLogEntrySchema,
+  activeClaimSchema, captureRequestSchema, captureResultSchema, citeRequestSchema, confirmClaimRequestSchema,
+  correctRequestSchema, decisionSchema, handoffRequestSchema, handoffResultSchema, jsonValueSchema,
+  listReviewsRequestSchema, listReviewsResultSchema, recallRequestSchema, recordDecisionRequestSchema,
+  recordWorkRequestSchema, reviewSchema, updateReviewRequestSchema, workLogEntrySchema,
 } from '@nmm/contracts';
 import { HTTP_STATUS_BY_CODE, publicErrorBodySchema } from '../dist/errors.js';
 import { HTTP_METHOD, HTTP_ROUTES } from '../dist/http.js';
@@ -22,8 +23,9 @@ const operations = {
   correct: ['CorrectRequest', correctRequestSchema, 'CaptureResult', captureResultSchema],
   recordDecision: ['RecordDecisionRequest', recordDecisionRequestSchema, 'Decision', decisionSchema],
   handoff: ['HandoffRequest', handoffRequestSchema, 'HandoffResult', handoffResultSchema],
-  listReviews: ['ListReviewsRequest', listReviewsRequestSchema, 'ReviewList', z.array(reviewSchema)],
+  listReviews: ['ListReviewsRequest', listReviewsRequestSchema, 'ReviewList', z.union([z.array(reviewSchema), listReviewsResultSchema])],
   updateReview: ['UpdateReviewRequest', updateReviewRequestSchema, 'Review', reviewSchema],
+  confirmClaim: ['ConfirmClaimRequest', confirmClaimRequestSchema, 'Claim', activeClaimSchema],
 };
 
 const schemaRef = name => ({ $ref: `#/components/schemas/${name}` });
