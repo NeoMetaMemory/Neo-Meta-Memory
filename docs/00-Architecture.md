@@ -76,7 +76,7 @@ Recheck permissions on every source reference a plugin returns. Disable a failed
 - A report about an earlier period that arrives late does not replace the value for a later period.
 - Historical reads can ask "what was true for period P" and "what did memory know at time T".
 
-**Conflicting sources.** When two different sources give different values for the same metric, subject and period, memory keeps both and marks the claim `conflicted`. Each company can set a precedence order of source kinds (for example system of record over manual report over agent note). Recall shows the preferred value and states the conflict. An unresolved conflict on a decision's premise opens a review.
+**Conflicting sources.** When two different sources give different values for the same metric, subject and period, memory keeps both and marks the claim `conflicted`. Each company can set a precedence order of source kinds (for example system of record over manual report over agent note). Recall shows the preferred value and states the conflict. An unresolved conflict on a decision's premise opens a review. Trust comes before precedence: a confirmed claim always outranks a proposed one, then the company's precedence order applies, then the latest recording. Each source counts once, with its current claim. A proposed value never makes a decision's premise conflicted; if it would cross the condition it shows as a pending premise.
 
 ### Decisions, conditions and reviews
 
