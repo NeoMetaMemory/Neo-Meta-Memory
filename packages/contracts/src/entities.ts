@@ -122,7 +122,10 @@ export const activeClaimSchema = z.object({
   value: jsonValueSchema,
   units: identifierSchema,
   validPeriod: validPeriodSchema,
+  /** When memory learned the fact. A confirm or reject revision keeps the original value. */
   recordedAt: timestamp,
+  /** When a person confirmed or rejected the claim. Absent on claims nobody has reviewed. */
+  confirmedAt: timestamp.optional(),
   author: authorSchema,
   trustStatus: trustStatusSchema,
   conflicted: z.boolean(),
@@ -130,6 +133,9 @@ export const activeClaimSchema = z.object({
   supersedes: recordRefSchema.optional(),
 }).strict();
 export type ActiveClaim = z.infer<typeof activeClaimSchema>;
+/** A claim as returned to a caller who holds `review` but not `read`: refs, ids and trust status, no value. */
+export const reviewedClaimViewSchema = activeClaimSchema.omit({ value: true }).extend({ value: jsonValueSchema.optional() });
+export type ReviewedClaimView = z.infer<typeof reviewedClaimViewSchema>;
 export const redactedClaimSchema = tombstoneSchema.extend({
   id: idSchema,
   scope: scopeSchema,
@@ -188,9 +194,12 @@ export type Decision = z.infer<typeof decisionSchema>;
 export const reviewStateSchema = z.enum(['open', 'acknowledged', 'resolved', 'superseded']);
 export const reviewOutcomeSchema = z.enum(['proceed', 'revise', 'cancel']);
 export const reviewEntrySchema = z.object({
+  /** For a reassign entry this is `{ id: reviewId, revision: n }`, the n-th reassignment of the review. */
   triggeringRevision: recordRefSchema,
   reason: text,
   recordedAt: timestamp,
+  /** Present only on a reassign entry: who handed the review to whom. */
+  reassignment: z.object({ from: text, to: text, by: text }).strict().optional(),
 }).strict();
 export const reviewSchema = z.object({
   id: idSchema,

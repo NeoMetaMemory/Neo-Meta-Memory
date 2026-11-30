@@ -5,7 +5,7 @@ import {
 } from '@nmm/contracts';
 import type {
   ActiveClaim, AsOf, Assignment, ClaimVerdict, Condition, CaptureInput, CaptureResult, Decision, DecisionInput, EvidenceRef, HandoffResult,
-  JsonValue, ListReviewsResult, OperationContext, PendingPremiseNotice, RecallResult, RetrievalQuery, Review, ReviewAction, ReviewFilter, Scope, SourceRevision,
+  JsonValue, ListedPendingPremise, ListReviewsResult, OperationContext, PendingPremiseNotice, RecallResult, RetrievalQuery, Review, ReviewAction, ReviewedClaimView, ReviewFilter, Scope, SourceRevision,
   WorkInput, WorkLogEntry,
 } from '@nmm/contracts';
 import type { CiteOutput, RecallOutput } from './outputs.js';
@@ -264,19 +264,34 @@ export class MemoryService {
     return value;
   }
 
-  private renderPendingPremise(premise: PendingPremiseNotice): PendingPremiseNotice {
+  /** Values are source-derived, so they leave only for a caller who also holds `read` for the scope. */
+  private async canReadValues(token: string | undefined, scope: Scope): Promise<boolean> {
+    if (typeof token !== 'string' || !token.trim()) return false;
+    try {
+      await this.authorizer.verify(token.trim(), 'read', scope);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private renderPendingPremise(premise: PendingPremiseNotice, withValue: boolean): ListedPendingPremise {
+    const { value, ...refs } = premise;
+    if (!withValue) return refs;
     const wrap = (text: string) => this.formatUntrusted(text, {
       ...premise.claimRef, scope: premise.scope, sourceKind: 'pending_premise', recordedAt: premise.recordedAt,
     });
-    return { ...premise, value: this.renderJsonStrings(premise.value, wrap) };
+    return { ...refs, value: this.renderJsonStrings(value, wrap) };
   }
 
-  private renderClaim(claim: ActiveClaim): ActiveClaim {
+  private renderClaim(claim: ActiveClaim, withValue: boolean): ReviewedClaimView {
+    const { value, ...refs } = claim;
+    if (!withValue) return refs;
     const wrap = (text: string) => this.formatUntrusted(text, {
       id: claim.evidence.id, revision: claim.evidence.revision, scope: claim.scope,
       sourceKind: 'claim', recordedAt: claim.recordedAt,
     });
-    return { ...claim, value: this.renderJsonStrings(claim.value, wrap) };
+    return { ...refs, value: this.renderJsonStrings(value, wrap) };
   }
 
   private renderWork(entry: WorkLogEntry): WorkLogEntry {
@@ -428,13 +443,14 @@ export class MemoryService {
         ...(parsed.data.escalationLevel !== undefined ? { escalationLevel: parsed.data.escalationLevel } : {}),
       };
       if (parsed.data.includePendingPremises) {
-        const [reviews, pendingPremises] = await Promise.all([
+        const [reviews, pendingPremises, withValue] = await Promise.all([
           this.host.listReviews({ assignment, scope }, filter),
           this.host.listPendingPremises({ assignment, scope }, filter),
+          this.canReadValues(token, scope),
         ]);
         return {
           reviews: reviews.map(review => this.renderReview(review)),
-          pendingPremises: pendingPremises.map(premise => this.renderPendingPremise(premise)),
+          pendingPremises: pendingPremises.map(premise => this.renderPendingPremise(premise, withValue)),
         };
       }
       return (await this.host.listReviews({ assignment, scope }, filter)).map(review => this.renderReview(review));
@@ -452,14 +468,15 @@ export class MemoryService {
     })());
   }
 
-  async confirmClaim(token: string | undefined, rawInput: unknown): Promise<ActiveClaim> {
+  async confirmClaim(token: string | undefined, rawInput: unknown): Promise<ReviewedClaimView> {
     return this.track((async () => {
       const { assignment, scope } = await this.authorize(token, 'review', rawInput);
       const parsed = confirmClaimRequestSchema.safeParse(rawInput);
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid confirmClaim request');
       await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
-      return this.renderClaim(await this.host.confirmClaim({ assignment, scope }, parsed.data.claimId, parsed.data.verdict));
+      const claim = await this.host.confirmClaim({ assignment, scope }, parsed.data.claimId, parsed.data.verdict);
+      return this.renderClaim(claim, await this.canReadValues(token, scope));
     })());
   }
 }

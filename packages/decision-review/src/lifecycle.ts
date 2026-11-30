@@ -223,7 +223,7 @@ export function reduceReviewLifecycle(
 }
 
 /** Apply an owner/supervisor action without changing the decision's business action. */
-export function applyReviewAction(review: Readonly<Review>, action: ReviewAction): Review {
+export function applyReviewAction(review: Readonly<Review>, action: ReviewAction, actor?: ReviewActor): Review {
   if (review.state === 'resolved' || review.state === 'superseded') {
     throw new MemoryError('CONFLICT', `Cannot ${action.type} a ${review.state} review`);
   }
@@ -234,8 +234,23 @@ export function applyReviewAction(review: Readonly<Review>, action: ReviewAction
       return reviewSchema.parse({ ...review, state: 'resolved', outcome: action.outcome });
     case 'reassign': {
       const nextOwner = action.owner.trim();
-      if (!nextOwner) throw new MemoryError('INVALID', 'New owner must be nonempty');
-      return reviewSchema.parse({ ...review, owner: nextOwner });
+      if (!nextOwner || !actor) throw new MemoryError('INVALID', 'New owner must be nonempty');
+      if (nextOwner === review.owner) throw new MemoryError('INVALID', 'Review already belongs to that owner');
+      // A reassignment is recorded as a review entry and hands the review back to its new owner unacknowledged.
+      const sequence = review.entries.filter(entry => entry.reassignment).length + 1;
+      const entry: ReviewEntry = {
+        triggeringRevision: { id: review.id, revision: sequence },
+        reason: `Reassigned from ${review.owner} to ${nextOwner} by ${actor.subject}`,
+        recordedAt: actor.recordedAt,
+        reassignment: { from: review.owner, to: nextOwner, by: actor.subject },
+      };
+      return reviewSchema.parse({ ...review, state: 'open', owner: nextOwner, entries: [...review.entries, entry] });
     }
   }
+}
+
+/** Who performs a review action and when. Reassignment records both. */
+export interface ReviewActor {
+  readonly subject: string;
+  readonly recordedAt: string;
 }

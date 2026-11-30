@@ -131,6 +131,8 @@ export interface UntrustedSourceProvenance {
 export type UntrustedContentWrapper = (text: string, provenance: UntrustedSourceProvenance) => string;
 
 const DEFAULT_RECENT_WORK_LIMIT = 20;
+/** Superseded reviews shown under recentChanges, newest first. */
+export const RECENT_CHANGES_LIMIT = 20;
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const PENDING_UPDATE_KEYS = new Set(['pending', 'staleRecordRefs', 'reason']);
 const PENDING_PREMISE_KEYS = new Set([
@@ -566,6 +568,7 @@ function buildStalePremises(
   const items = new Map<string, HandoffPremiseChange>();
   for (const review of openReviews) {
     for (const entry of review.entries) {
+      if (entry.reassignment) continue;
       const key = `open_review:${review.id}:${entry.triggeringRevision.id}:${entry.triggeringRevision.revision}`;
       const next: HandoffPremiseChange = {
         source: 'open_review',
@@ -861,7 +864,7 @@ export function buildHandoff(
     decisions: currentDecisions,
     currentClaims,
     openReviews,
-    recentChanges: supersededReviews,
+    recentChanges: supersededReviews.slice(0, RECENT_CHANGES_LIMIT),
     stalePremises,
     openQuestions,
     openWork,

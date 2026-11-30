@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createClient } from '@libsql/client';
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
-import { normalizeCondition, redactedClaimSchema } from '@nmm/contracts';
+import { compareClaimRecency, normalizeCondition, redactedClaimSchema } from '@nmm/contracts';
 import type { ActiveClaim, Assignment, Condition, Decision, Event, OperationContext, Review, SourceRevision, StorageProvider, WorkLogEntry } from '@nmm/contracts';
 import { LibsqlStorage } from '../src/index.js';
 import { Database, canonical, schemaVersion, sha256, tables } from '../src/database.js';
@@ -956,27 +956,173 @@ describe('encrypted libSQL storage', () => {
     expect(await store.readHandoffReviews(ctx)).toEqual([r1Superseded, r2]);
   });
 
-  it('confirmClaim writes immutable superseding revision, deduplicates queryClaims, and assigns claim sequence', async () => {
-    const agentCtx: OperationContext = { ...ctx, assignment: { ...ctx.assignment, role: 'worker' } };
-    const draft = record(agentCtx, 9);
-    const author = { kind: 'agent' as const, subject: agentCtx.assignment.subject, assignmentId: agentCtx.assignment.id };
-    const proposed: ActiveClaim = { ...draft.claim, author, trustStatus: 'proposed' };
-    const source: SourceRevision = { ...draft.source, author, sourceKind: 'agent-note' };
-    await store.capture(agentCtx, source, draft.event, 'k-prop', [proposed]);
+  describe('confirmClaim', () => {
+    const confirmedAt = '2026-11-29T09:00:00Z';
+    /** An agent in the same project, with a subject and assignment of its own. */
+    const agentCtx = (): OperationContext => ({ ...ctx, assignment: { ...ctx.assignment, id: randomUUID(), subject: 'agent worker', role: 'worker' } });
+    /** A person who is not the agent: the only kind of caller who may confirm. */
+    const reviewerCtx = (subject = 'reviewing person'): OperationContext => ({ ...ctx, assignment: { ...ctx.assignment, id: randomUUID(), subject, role: 'person', operations: ['read', 'review'] } });
+    async function propose(author: OperationContext, value = 9, previous?: { source: SourceRevision; requestKey: string }) {
+      const draft = record(author, value, previous?.source);
+      const identity = { kind: 'agent' as const, subject: author.assignment.subject, assignmentId: author.assignment.id };
+      const claim: ActiveClaim = { ...draft.claim, author: identity, trustStatus: 'proposed' };
+      const source: SourceRevision = { ...draft.source, author: identity, sourceKind: 'agent-note' };
+      if (previous) await store.correct(author, previous.source.revision, source, draft.event, [claim], previous.requestKey);
+      else await store.capture(author, source, draft.event, 'k-' + claim.id, [claim]);
+      return { claim, source, event: draft.event };
+    }
+    /** What a caller sees when a claim is missing, to compare with every denial. */
+    const denial = async (action: () => Promise<unknown>) => {
+      try { await action(); } catch (error) { return error as { code: string; message: string }; }
+      throw new Error('expected a denial');
+    };
 
-    const confirmed = await store.confirmClaim(ctx, proposed.id, 'confirm', now);
-    expect(confirmed.revision).toBe(2);
-    expect(confirmed.trustStatus).toBe('confirmed');
-    expect(confirmed.supersedes).toEqual({ id: proposed.id, revision: 1 });
+    it('writes an immutable superseding revision that keeps the observation time, and assigns a claim sequence', async () => {
+      const agent = agentCtx();
+      const { claim: proposed } = await propose(agent);
+      const confirmed = await store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', confirmedAt);
+      expect(confirmed.revision).toBe(2);
+      expect(confirmed.trustStatus).toBe('confirmed');
+      expect(confirmed.supersedes).toEqual({ id: proposed.id, revision: 1 });
+      expect(confirmed.author).toMatchObject({ kind: 'person', subject: 'reviewing person' });
+      // Confirming does not change when memory learned the fact, and records when it was confirmed.
+      expect(confirmed.recordedAt).toBe(proposed.recordedAt);
+      expect(confirmed.validPeriod).toEqual(proposed.validPeriod);
+      expect(confirmed.confirmedAt).toBe(confirmedAt);
 
-    // Current queryClaims returns only revision 2, while readClaimLineage keeps both immutable revisions.
-    expect(await store.queryClaims(ctx)).toEqual([confirmed]);
-    expect(await store.readClaimLineage(ctx)).toHaveLength(2);
-    expect(await store.readRevisionSequence(ctx, 'claim', { id: confirmed.id, revision: 2 })).toBeGreaterThan(0);
+      // Current queryClaims returns only revision 2, while readClaimLineage keeps both immutable revisions.
+      expect(await store.queryClaims(ctx)).toEqual([confirmed]);
+      expect(await store.readClaimLineage(ctx)).toHaveLength(2);
+      expect(await store.readRevisionSequence(ctx, 'claim', { id: confirmed.id, revision: 2 })).toBeGreaterThan(0);
+      expect(await store.readOutbox(ctx, 'worker')).toContainEqual(expect.objectContaining({ type: 'claim.confirmed', version: 1, recordRef: { id: confirmed.id, revision: 2 } }));
 
-    // Repeating confirmClaim on an already confirmed claim conflicts.
-    await expect(store.confirmClaim(ctx, proposed.id, 'reject', now)).rejects.toMatchObject({ code: 'CONFLICT' });
-    await expect(store.confirmClaim(ctx, randomUUID(), 'confirm', now)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      // The opposite verdict conflicts; an unknown claim is not found.
+      await expect(store.confirmClaim(reviewerCtx(), proposed.id, 'reject', confirmedAt)).rejects.toMatchObject({ code: 'CONFLICT' });
+      await expect(store.confirmClaim(reviewerCtx(), randomUUID(), 'confirm', confirmedAt)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    });
+
+    it('a rejected claim never appears as current, and its rejection is final', async () => {
+      const { claim: proposed } = await propose(agentCtx());
+      const rejected = await store.confirmClaim(reviewerCtx(), proposed.id, 'reject', confirmedAt);
+      expect(rejected).toMatchObject({ revision: 2, trustStatus: 'rejected', recordedAt: proposed.recordedAt, confirmedAt });
+      expect(await store.queryClaims(ctx)).toEqual([]);
+      expect(await store.queryClaims(ctx, { history: true })).toEqual([proposed, rejected].map(claim => expect.objectContaining({ id: claim.id, revision: claim.revision })));
+      await expect(store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', confirmedAt)).rejects.toMatchObject({ code: 'CONFLICT' });
+    });
+
+    it('repeating the same verdict returns the revision already written', async () => {
+      const { claim: proposed } = await propose(agentCtx());
+      const first = await store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', confirmedAt);
+      const again = await store.confirmClaim(reviewerCtx('another person'), proposed.id, 'confirm', '2026-11-29T10:00:00Z');
+      expect(again).toEqual(first);
+      expect(await store.readClaimLineage(ctx)).toHaveLength(2);
+      expect((await store.readOutbox(ctx, 'worker')).filter(event => event.type === 'claim.confirmed')).toHaveLength(1);
+    });
+
+    it('only a person who did not write the claim may confirm it', async () => {
+      const agent = agentCtx();
+      const { claim: proposed } = await propose(agent);
+      const missing = await denial(() => store.confirmClaim(reviewerCtx(), randomUUID(), 'confirm', confirmedAt));
+      const attempts: [string, OperationContext][] = [
+        // An agent never confirms, even with the review grant and even for another agent's claim.
+        ['the author agent', { ...agent, assignment: { ...agent.assignment, operations: ['read', 'review'] } }],
+        ['another agent', { ...agentCtx(), assignment: { ...agentCtx().assignment, operations: ['read', 'review'] } }],
+        ['a system role', { ...ctx, assignment: { ...ctx.assignment, id: randomUUID(), subject: 'system', role: 'ingestion' } }],
+        // A person who is the author (same subject, or the same assignment) never confirms their own claim.
+        ['a person with the author subject', reviewerCtx('agent worker')],
+        ['a person on the author assignment', { ...reviewerCtx(), assignment: { ...reviewerCtx().assignment, id: agent.assignment.id } }],
+        // Without the review grant there is nothing to try.
+        ['a person without review', { ...reviewerCtx(), assignment: { ...reviewerCtx().assignment, operations: ['read'] } }],
+      ];
+      for (const [name, caller] of attempts) {
+        const result = await denial(() => store.confirmClaim(caller, proposed.id, 'confirm', confirmedAt));
+        expect({ name, code: result.code, message: result.message }).toEqual({ name, code: 'NOT_FOUND', message: missing.message });
+      }
+      expect(await store.readClaimLineage(ctx)).toEqual([proposed]);
+      expect(await store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', confirmedAt)).toMatchObject({ revision: 2, trustStatus: 'confirmed' });
+    });
+
+    it('a person who wrote the claim cannot confirm it on a repeat either', async () => {
+      const base = reviewerCtx('person author');
+      const person: OperationContext = { ...base, assignment: { ...base.assignment, operations: ['read', 'capture', 'review'] } };
+      const draft = record(person, 9);
+      const claim: ActiveClaim = { ...draft.claim, trustStatus: 'proposed' };
+      await store.capture(person, draft.source, draft.event, 'k-person', [claim]);
+      await expect(store.confirmClaim(person, claim.id, 'confirm', confirmedAt)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      await store.confirmClaim(reviewerCtx(), claim.id, 'confirm', confirmedAt);
+      await expect(store.confirmClaim(person, claim.id, 'confirm', confirmedAt)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    });
+
+    it('rejects a confirmation dated before the revision it supersedes', async () => {
+      const { claim: proposed } = await propose(agentCtx());
+      await expect(store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', '2026-11-28T08:00:00Z')).rejects.toMatchObject({ code: 'INVALID' });
+      expect(await store.readClaimLineage(ctx)).toEqual([proposed]);
+    });
+
+    it('is not found for a redacted claim, or one with a redacted ancestor or descendant', async () => {
+      const agent = agentCtx();
+      const missing = await denial(() => store.confirmClaim(reviewerCtx(), randomUUID(), 'confirm', confirmedAt));
+      // The claim itself is redacted.
+      const direct = await propose(agent, 9);
+      await store.redact(ctx, { id: direct.claim.id, revision: 1 }, 'privacy');
+      expect(await denial(() => store.confirmClaim(reviewerCtx(), direct.claim.id, 'confirm', confirmedAt))).toEqual(missing);
+
+      // A proposed revision 2 whose ancestor (revision 1) is redacted, and one whose descendant (revision 2) is redacted.
+      for (const redacted of [1, 2]) {
+        const first = await propose(agent, 7 + redacted);
+        const second = await propose(agent, 20 + redacted, { source: first.source, requestKey: 'fix-' + redacted });
+        const [, latest] = (await store.readClaimLineage(ctx)).filter(claim => claim.id === first.claim.id);
+        expect(latest).toMatchObject({ revision: 2, trustStatus: 'proposed' });
+        await store.redact(ctx, { id: first.claim.id, revision: redacted }, 'privacy');
+        expect(second.source.revision).toBe(2);
+        expect(await denial(() => store.confirmClaim(reviewerCtx(), first.claim.id, 'confirm', confirmedAt))).toEqual(missing);
+      }
+    });
+
+    it('is not found when the claim source is tombstoned, whatever the claim itself still says', async () => {
+      const { claim: proposed, source } = await propose(agentCtx());
+      const missing = await denial(() => store.confirmClaim(reviewerCtx(), randomUUID(), 'confirm', confirmedAt));
+      // Simulate a source erased without its claims being retired, so only the source guard can refuse.
+      const key = companyKey();
+      const db = await Database.open(join(directory, ctx.assignment.companyId + '.db'), key, false, false);
+      try {
+        const { payload, ...metadata } = source;
+        await db.put('source_revisions', canonical(ctx.scope), source.id, 1,
+          { ...metadata, tombstone: { reason: 'privacy', redactedBy: 'admin', redactedAt: now } }, true);
+      } finally { key.fill(0); await db.close(); }
+      expect(await denial(() => store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', confirmedAt))).toEqual(missing);
+      expect(await store.readClaimLineage(ctx)).toEqual([proposed]);
+    });
+
+    it('answers a confirmer from another scope exactly as it answers a missing claim', async () => {
+      const { claim: proposed } = await propose(agentCtx());
+      const foreign = context();
+      await store.initializeCompany(foreign.assignment.companyId);
+      const sameCompany = context(ctx.assignment.companyId);
+      const outsiders = [foreign, sameCompany].map(caller => ({ ...caller, assignment: { ...caller.assignment, role: 'person', subject: 'outside person' } }));
+      const missing = await denial(() => store.confirmClaim(reviewerCtx(), randomUUID(), 'confirm', confirmedAt));
+      for (const outsider of outsiders) {
+        expect(await denial(() => store.confirmClaim(outsider, proposed.id, 'confirm', confirmedAt))).toEqual(missing);
+      }
+      expect(await store.readClaimLineage(ctx)).toEqual([proposed]);
+    });
+
+    it('keeps the original observation time, so a late confirmation does not outrank a newer observation', async () => {
+      // An older proposal from one source is confirmed after a newer confirmed value arrives from another.
+      const { claim: proposed } = await propose(agentCtx(), 9);
+      const newer = record(ctx, 14);
+      const newerClaim: ActiveClaim = { ...newer.claim, recordedAt: '2026-11-29T08:30:00Z' };
+      await store.capture(ctx, { ...newer.source, recordedAt: '2026-11-29T08:30:00Z' }, newer.event, 'k-newer', [newerClaim]);
+      const confirmed = await store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', '2026-11-29T12:00:00Z');
+      const current = (await store.queryClaims(ctx)).filter(claim => claim.type === 'outcome');
+      expect(current).toHaveLength(2);
+      expect(current.every(claim => claim.conflicted && claim.trustStatus === 'confirmed')).toBe(true);
+      // Trust ties, so recency decides, and the confirmation time is not an observation time.
+      expect([...current].sort(compareClaimRecency)[0]).toMatchObject({ id: newerClaim.id });
+      expect(confirmed.recordedAt).toBe(proposed.recordedAt);
+      // An as-of read before the confirmation still sees the claim as proposed.
+      expect(await store.queryClaims(ctx, { recordedAt: '2026-11-29T11:00:00Z' })).toContainEqual(expect.objectContaining({ id: proposed.id, revision: 1, trustStatus: 'proposed' }));
+    });
   });
 
 });

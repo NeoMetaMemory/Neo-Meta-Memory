@@ -19,6 +19,8 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
   const capability = Object.freeze(Object.create(null) as object);
   const storage = new LibsqlStorage(directory, { systemOfRecordKinds, ingestionRoles, systemCaptureCapability: capability });
   const reviewQueues = new Map<string, Promise<unknown>>();
+  /** Scopes whose last confirmation could not reconcile reviews. Content is never recorded. */
+  const reconciliationFailures = new Set<string>();
   async function serializeReview<T>(scope: Scope, operation: () => Promise<T>): Promise<T> {
     const key = scopeKey(scope);
     const previous = reviewQueues.get(key) ?? Promise.resolve();
@@ -79,7 +81,15 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
     confirmClaim: (ctx, claimId, verdict) => serializeReview(ctx.scope, async () => {
       const updated = await reviewProvider.confirmClaim(ctx, claimId, verdict);
       if (updated.trustStatus === 'confirmed') {
-        await reconcile(ctx, updated.evidence);
+        // The confirmation is already committed. Like a capture, a failed reconciliation does not fail the caller:
+        // it is counted and logged without content, and a repeat of the same confirm reconciles again.
+        try {
+          await reconcile(ctx, updated.evidence);
+          reconciliationFailures.delete(scopeKey(ctx.scope));
+        } catch {
+          reconciliationFailures.add(scopeKey(ctx.scope));
+          console.error('Post-confirmation review reconciliation failed; retry pending');
+        }
       }
       return updated;
     }),

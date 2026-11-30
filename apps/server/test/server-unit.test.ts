@@ -288,16 +288,26 @@ describe('F9: operation grants and named projects', () => {
       trustStatus: 'confirmed' as const,
       value: MARK,
     };
+    // `review` plus `read`: the value is returned, inside the untrusted wrapper.
+    const reader = build({
+      assignment: { operations: ['read', 'review'] },
+      host: fakeHost({ confirmClaim: vi.fn(async () => confirmed) }),
+    });
+    await expect(reader.service.confirmClaim('good-token', { claimId: 'bad', verdict: 'bogus' }))
+      .rejects.toMatchObject({ code: 'INVALID' });
+    const result = await reader.service.confirmClaim('good-token', { claimId: confirmed.id, verdict: 'confirm' });
+    expect(result.trustStatus).toBe('confirmed');
+    expectMarkOnlyInsideWrapper(result);
+    expect(MCP_TOOL_NAMES.some(name => name.includes('confirm'))).toBe(false);
+
+    // `review` alone: refs, ids and trust status only. No value, and nothing derived from source text.
     const reviewer = build({
       assignment: { operations: ['review'] },
       host: fakeHost({ confirmClaim: vi.fn(async () => confirmed) }),
     });
-    await expect(reviewer.service.confirmClaim('good-token', { claimId: 'bad', verdict: 'bogus' }))
-      .rejects.toMatchObject({ code: 'INVALID' });
-    const result = await reviewer.service.confirmClaim('good-token', { claimId: confirmed.id, verdict: 'confirm' });
-    expect(result.trustStatus).toBe('confirmed');
-    expectMarkOnlyInsideWrapper(result);
-    expect(MCP_TOOL_NAMES.some(name => name.includes('confirm'))).toBe(false);
+    const withoutValue = await reviewer.service.confirmClaim('good-token', { claimId: confirmed.id, verdict: 'confirm' });
+    expect(withoutValue).not.toHaveProperty('value');
+    expect(withoutValue).toMatchObject({ id: confirmed.id, revision: 2, trustStatus: 'confirmed', evidence: confirmed.evidence });
   });
 
   it('(a3) listReviews surfaces pendingPremises when includePendingPremises is set and in MCP', async () => {
@@ -312,10 +322,20 @@ describe('F9: operation grants and named projects', () => {
       recordedAt: '2026-05-01T00:00:00Z',
     };
     const host = fakeHost({ listPendingPremises: vi.fn(async () => [pending]) });
-    const { service } = build({ host, assignment: { operations: ['review'] } });
+    // `review` alone lists the premise by refs and ids, without its value.
+    const reviewOnly = build({ host, assignment: { operations: ['review'] } });
+    const bare = await reviewOnly.service.listReviews('good-token', { includePendingPremises: true });
+    expect(bare.pendingPremises).toHaveLength(1);
+    expect(bare.pendingPremises[0]).not.toHaveProperty('value');
+    expect(bare.pendingPremises[0]).toMatchObject({ decisionId: pending.decisionId, claimRef: pending.claimRef, reason: pending.reason });
+    expect(JSON.stringify(bare)).not.toContain(MARK);
+
+    // `review` plus `read` also gets the value, wrapped as untrusted.
+    const { service } = build({ host, assignment: { operations: ['read', 'review'] } });
     const queue = await service.listReviews('good-token', { includePendingPremises: true });
     expect(queue.reviews).toEqual([]);
     expect(queue.pendingPremises).toHaveLength(1);
+    expect(queue.pendingPremises[0]).toHaveProperty('value');
     expectMarkOnlyInsideWrapper(queue.pendingPremises[0]);
 
     const mcp = createMcpServer(service, () => 'good-token');

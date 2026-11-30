@@ -92,7 +92,8 @@ class InMemoryReviewStorage implements MemoryViewStorage {
     return this.claims.filter((c): c is ActiveClaim =>
       'type' in c
       && latestSourceRev.get(c.evidence.id) === c.evidence.revision
-      && c.revision === maxClaimRev.get(c.id));
+      && c.revision === maxClaimRev.get(c.id)
+      && c.trustStatus !== 'rejected');
   }
 
   async cite(_ctx: OperationContext): Promise<SourceRevision> {
@@ -183,7 +184,7 @@ class InMemoryReviewStorage implements MemoryViewStorage {
     const next = activeClaimSchema.parse({
       ...latest,
       revision: latest.revision + 1,
-      recordedAt,
+      confirmedAt: recordedAt,
       author: { kind: 'person', subject: ctx.assignment.subject, assignmentId: ctx.assignment.id },
       trustStatus: verdict === 'confirm' ? 'confirmed' : 'rejected',
       supersedes: { id: latest.id, revision: latest.revision },
@@ -288,6 +289,19 @@ describe('NMM-17 review lifecycle completion (M2)', () => {
     expect(superseded[0]?.supersededReason).toBe('Premise returned within condition');
     expect(storage.decisions.at(-1)?.status).toBe('approved');
     expect(storage.decisions).toHaveLength(1);
+
+    // A new crossing after the supersede opens a new review. The superseded one is not reopened.
+    const supersededId = superseded[0]!.id;
+    const c7 = makeClaim(claimId, 5, sourceId, 5, 7, '2026-05-05T09:00:00Z', 'confirmed', { id: claimId, revision: 4 });
+    storage.addSource(makeSource(sourceId, 5, 7, '2026-05-05T09:00:00Z'), [c7]);
+    await reviewCapture(storage, ctx, { id: sourceId, revision: 5 });
+    const open = await provider.listReviews(ctx, { state: 'open' });
+    expect(open).toHaveLength(1);
+    expect(open[0]?.id).not.toBe(supersededId);
+    expect(open[0]?.entries.map(e => e.triggeringRevision)).toEqual([{ id: claimId, revision: 5 }]);
+    const stillSuperseded = (await provider.listReviews(ctx, { state: 'superseded' }))[0];
+    expect(stillSuperseded).toMatchObject({ id: supersededId, state: 'superseded' });
+    expect(stillSuperseded?.entries).toHaveLength(2);
   });
 
   it('lists pending premises without creating reviews, confirms to open one review, and rejects without ever opening one', async () => {
@@ -369,6 +383,37 @@ describe('NMM-17 review lifecycle completion (M2)', () => {
     expect(reviews[0]?.entries.map(e => e.triggeringRevision)).toEqual([{ id: propClaimB, revision: 2 }]);
   });
 
+  it('a rejected claim never appears as current, and a source whose current claim is reviewed contributes no pending premise', async () => {
+    const storage = new InMemoryReviewStorage();
+    const provider = createDecisionReviewProvider(storage, () => undefined, () => '2026-05-12T10:00:00Z');
+    const ctx = makeContext('owner-alice');
+    const sysSource = randomUUID();
+    const sysClaim = randomUUID();
+    storage.addSource(makeSource(sysSource, 1, 12, '2026-05-01T09:00:00Z'),
+      [makeClaim(sysClaim, 1, sysSource, 1, 12, '2026-05-01T09:00:00Z', 'confirmed')]);
+    const propSource = randomUUID();
+    const propClaim = randomUUID();
+    storage.addSource(makeSource(propSource, 1, 8, '2026-05-02T09:00:00Z', 'agent'),
+      [makeClaim(propClaim, 1, propSource, 1, 8, '2026-05-02T09:00:00Z', 'proposed')]);
+    const pendingOf = () => evaluateCondition(baseCondition, storage.claims).pendingPremises;
+    expect(pendingOf().map(p => p.claimRef)).toEqual([{ id: propClaim, revision: 1 }]);
+
+    const rejected = await provider.confirmClaim(ctx, propClaim, 'reject');
+    expect(rejected.trustStatus).toBe('rejected');
+    expect((await storage.queryClaims(ctx)).some(c => c.id === propClaim)).toBe(false);
+    expect(pendingOf()).toEqual([]);
+    expect(evaluateCondition(baseCondition, storage.claims)).toMatchObject({ status: 'satisfied', currentValue: 12 });
+
+    const otherSource = randomUUID();
+    const otherClaim = randomUUID();
+    storage.addSource(makeSource(otherSource, 1, 9, '2026-05-03T09:00:00Z', 'agent'),
+      [makeClaim(otherClaim, 1, otherSource, 1, 9, '2026-05-03T09:00:00Z', 'proposed')]);
+    expect(pendingOf().map(p => p.claimRef)).toEqual([{ id: otherClaim, revision: 1 }]);
+    await provider.confirmClaim(ctx, otherClaim, 'confirm');
+    expect(pendingOf()).toEqual([]);
+    expect((await storage.queryClaims(ctx)).find(c => c.id === otherClaim)).toMatchObject({ revision: 2, trustStatus: 'confirmed' });
+  });
+
   it('reassigns a review without changing decision status, and only resolution changes decision status', async () => {
     const storage = new InMemoryReviewStorage();
     const provider = createDecisionReviewProvider(storage, () => undefined, () => '2026-05-05T10:00:00Z');
@@ -401,14 +446,26 @@ describe('NMM-17 review lifecycle completion (M2)', () => {
     expect(storage.decisions).toHaveLength(1);
     expect(storage.decisions[0]?.status).toBe('approved');
 
-    // A different holder of `review` can reassign without changing decision status
-    const reassigned = await provider.updateReview(bobCtx, created.id, { type: 'reassign', owner: 'supervisor-bob' });
+    // A holder of `review` who is not the owner cannot take the review, and cannot reach resolve through it.
+    await expect(provider.updateReview(bobCtx, created.id, { type: 'reassign', owner: 'supervisor-bob' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(provider.updateReview(bobCtx, created.id, { type: 'resolve', outcome: 'cancel' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(storage.reviews.get(created.id)).toMatchObject({ owner: 'owner-alice', state: 'acknowledged' });
+    expect(storage.decisions).toHaveLength(1);
+
+    // The owner reassigns: the review is open again, the handover is recorded, and the decision is untouched.
+    const reassigned = await provider.updateReview(aliceCtx, created.id, { type: 'reassign', owner: 'supervisor-bob' });
     expect(reassigned.owner).toBe('supervisor-bob');
-    expect(reassigned.state).toBe('acknowledged');
+    expect(reassigned.state).toBe('open');
+    expect(reassigned.entries.at(-1)).toMatchObject({
+      reassignment: { from: 'owner-alice', to: 'supervisor-bob', by: 'owner-alice' },
+      recordedAt: '2026-05-05T10:00:00Z',
+      triggeringRevision: { id: created.id, revision: 1 },
+    });
     expect(storage.decisions).toHaveLength(1);
     expect(storage.decisions[0]?.status).toBe('approved');
 
-    // Old owner can no longer resolve; new owner can resolve
+    // Old owner can no longer resolve or reassign; new owner can resolve
+    await expect(provider.updateReview(aliceCtx, created.id, { type: 'reassign', owner: 'owner-alice' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
     await expect(provider.updateReview(aliceCtx, created.id, { type: 'resolve', outcome: 'revise' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
     const resolved = await provider.updateReview(bobCtx, created.id, { type: 'resolve', outcome: 'revise' });
     expect(resolved.state).toBe('resolved');

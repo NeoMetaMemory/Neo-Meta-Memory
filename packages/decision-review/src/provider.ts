@@ -10,7 +10,10 @@ import { applyReviewAction, reduceReviewLifecycle } from './lifecycle.js';
 export const decisionReviewManifest = manifestSchema.parse({
   id: 'decision-review', version: '0.1.0', hostApi: '^0.2.0',
   roles: ['decisionReview'], required: { decisionReview: true }, dependencies: {},
-  capabilities: [], eventVersions: { 'source.captured': [1], 'source.corrected': [1] }, stateSchemaVersion: 1, firstParty: true,
+  capabilities: [], eventVersions: {
+    'source.captured': [1], 'source.corrected': [1],
+    'claim.confirmed': [1], 'claim.rejected': [1], 'review.reassigned': [1],
+  }, stateSchemaVersion: 1, firstParty: true,
 });
 
 function compareLex(left: string, right: string): number {
@@ -75,8 +78,9 @@ export function createDecisionReviewProvider(storage: MemoryViewStorage, scan: (
       scan(JSON.parse(JSON.stringify(action)) as JsonValue);
       const review = (await storage.listReviews(context, {})).find(item => item.id === id);
       if (!review) throw new MemoryError('NOT_FOUND');
-      if (action.type === 'resolve' && review.owner !== context.assignment.subject) throw new MemoryError('NOT_FOUND');
-      const updated = applyReviewAction(review, action);
+      // Only the current owner resolves or reassigns. Anyone else gets the answer for a missing review.
+      if ((action.type === 'resolve' || action.type === 'reassign') && review.owner !== context.assignment.subject) throw new MemoryError('NOT_FOUND');
+      const updated = applyReviewAction(review, action, { subject: context.assignment.subject, recordedAt: now() });
       if (action.type !== 'resolve') return storage.updateReview(context, updated, review.state);
       const decision = await storage.readDecisionForReview(context, review.id);
       const status: Decision['status'] = ({ proceed: 'approved', revise: 'revision_required', cancel: 'cancelled' } as const)[action.outcome];

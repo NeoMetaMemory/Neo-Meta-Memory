@@ -347,7 +347,8 @@ export class LibsqlStorage implements StorageProvider {
       const known = (await db.list<StoredClaim>('claims', scope))
         .filter((claim): claim is ActiveClaim => !isRedacted(claim))
         .filter(claim => knownRefs.has(refKey(claim.evidence)) &&
-          (query.recordedAt === undefined || compareTimestamps(claim.recordedAt, query.recordedAt) <= 0));
+          // A confirmation is known only from when it was made, though the observation keeps its original time.
+          (query.recordedAt === undefined || compareTimestamps(claim.confirmedAt ?? claim.recordedAt, query.recordedAt) <= 0));
       const superseded = new Set(known.flatMap(claim => claim.supersedes ? [refKey(claim.supersedes)] : []));
       const active = known.filter(claim => current.get(claim.evidence.id) === claim.evidence.revision &&
         claim.trustStatus !== 'rejected' && !superseded.has(refKey(claim)));
@@ -429,7 +430,9 @@ export class LibsqlStorage implements StorageProvider {
       const ref = entry.triggeringRevision;
       const key = reviewId + ':' + ref.id;
       if (!await db.get('review_entries', scope, key, ref.revision)) {
-        await this.assertTriggerExists(db, scope, ref);
+        // A reassign entry points at its own review, not at a claim or source.
+        if (entry.reassignment ? ref.id !== reviewId : false) invalid();
+        if (!entry.reassignment) await this.assertTriggerExists(db, scope, ref);
         await db.put('review_entries', scope, key, ref.revision, { reviewId, decisionId, conditionKey, entry });
       }
     }
@@ -501,13 +504,13 @@ export class LibsqlStorage implements StorageProvider {
       const seen = new Map<string, RecordRef>();
       const add = (ref: RecordRef) => { seen.set(refKey(ref), ref); };
       for (const row of await db.list<StoredEntry>('review_entries', scope)) {
-        if (row.decisionId === normalizedDecisionId && row.conditionKey === key) {
+        if (row.decisionId === normalizedDecisionId && row.conditionKey === key && !row.entry.reassignment) {
           add(row.entry.triggeringRevision);
         }
       }
       for (const row of await db.list<StoredReview>('reviews', scope)) {
         if (row.decisionId !== normalizedDecisionId || row.conditionKey !== key) continue;
-        for (const entry of row.review.entries) add(entry.triggeringRevision);
+        for (const entry of row.review.entries) if (!entry.reassignment) add(entry.triggeringRevision);
         if (row.review.supersededBy) add(row.review.supersededBy);
       }
       return [...seen.values()];
@@ -536,6 +539,10 @@ export class LibsqlStorage implements StorageProvider {
     const normalizedId = parse(idSchema, claimId);
     const parsedVerdict = parse(claimVerdictSchema, verdict);
     if (!isValidTimestamp(recordedAt)) invalid();
+    // Only a person confirms or rejects. Agents and system roles get the same answer as a missing claim.
+    const reviewer = assignmentAuthor(context.assignment);
+    if (reviewer.kind !== 'person') throw new MemoryError('NOT_FOUND');
+    const trustStatus = parsedVerdict === 'confirm' ? 'confirmed' : 'rejected';
     return db.transaction(async () => {
       const revisions = await db.list<StoredClaim>('claims', scope, normalizedId);
       if (!revisions.length) throw new MemoryError('NOT_FOUND');
@@ -566,15 +573,26 @@ export class LibsqlStorage implements StorageProvider {
       const active = revisions.filter((claim): claim is ActiveClaim => !isRedacted(claim));
       if (!active.length) throw new MemoryError('NOT_FOUND');
       const latest = active.reduce((a, b) => (a.revision > b.revision ? a : b));
-      if (latest.trustStatus !== 'proposed') conflict();
       const source = await db.get<SourceRevision>('source_revisions', scope, latest.evidence.id, latest.evidence.revision);
       if (!source || source.tombstone) throw new MemoryError('NOT_FOUND');
+      // The claim's own author (not the author of a later confirmation) cannot review it.
+      if (active.some(claim => claim.confirmedAt === undefined && (claim.author.assignmentId === context.assignment.id
+        || claim.author.subject === context.assignment.subject))) {
+        throw new MemoryError('NOT_FOUND');
+      }
+      if (latest.trustStatus !== 'proposed') {
+        // A retry of the same verdict returns the revision already written; anything else is a conflict.
+        if (latest.trustStatus === trustStatus && latest.confirmedAt !== undefined) return latest;
+        conflict();
+      }
+      if (compareTimestamps(recordedAt, latest.confirmedAt ?? latest.recordedAt) < 0) invalid();
+      // Confirming does not change when memory learned the fact: recordedAt and validPeriod carry over.
       const next = parse(activeClaimSchema, {
         ...latest,
         revision: latest.revision + 1,
-        recordedAt,
-        author: assignmentAuthor(context.assignment),
-        trustStatus: parsedVerdict === 'confirm' ? 'confirmed' : 'rejected',
+        confirmedAt: recordedAt,
+        author: reviewer,
+        trustStatus,
         supersedes: { id: latest.id, revision: latest.revision },
       });
       const event = parse(eventSchema, {
@@ -601,7 +619,16 @@ export class LibsqlStorage implements StorageProvider {
       if (existing.review.state !== expectedState) conflict();
       if (existing.decisionId !== review.decisionId || conditionIdentity(existing.review.condition) !== conditionIdentity(review.condition)) invalid();
       if (['resolved','superseded'].includes(expectedState)) conflict();
-      if (expectedState === 'acknowledged' && review.state === 'open') conflict();
+      // Only a reassignment may reset an acknowledged review, and only the current owner may reassign.
+      const reassigned = review.owner !== existing.review.owner;
+      if (reassigned) {
+        if (existing.review.owner !== context.assignment.subject) throw new MemoryError('NOT_FOUND');
+        const previous = new Set(existing.review.entries.map(entry => refKey(entry.triggeringRevision)));
+        const added = review.entries.filter(entry => !previous.has(refKey(entry.triggeringRevision)));
+        const [entry, ...extra] = added;
+        if (review.state !== 'open' || !entry || extra.length || entry.reassignment?.from !== existing.review.owner
+          || entry.reassignment.to !== review.owner || entry.reassignment.by !== context.assignment.subject) invalid();
+      } else if (expectedState === 'acknowledged' && review.state === 'open') conflict();
       const entries = await this.appendEntries(db, scope, review.id, existing.decisionId, existing.conditionKey, review.entries);
       if (review.state === 'superseded' && review.supersededBy) {
         const ref = review.supersededBy;
@@ -620,6 +647,11 @@ export class LibsqlStorage implements StorageProvider {
       }
       const updated = { ...review, entries };
       await db.put('reviews', scope, review.id, 1, { ...existing, review: updated }, true);
+      if (reassigned) {
+        const ref = review.entries.filter(entry => entry.reassignment).at(-1)!.triggeringRevision;
+        const event = parse(eventSchema, { id: randomUUID(), scope: context.scope, type: 'review.reassigned', version: 1, recordRef: ref });
+        await db.put('outbox_events', scope, event.id, 1, event);
+      }
       if (nextDecision) {
         sameScope(context.scope, nextDecision.scope);
         const revisions = await db.list<Decision>('decisions', scope, updated.decisionId);
@@ -744,7 +776,8 @@ export class LibsqlStorage implements StorageProvider {
           && !(review.supersededBy && depends(review.supersededBy))) continue;
         markAffected({ id: review.id, revision: 1 });
         const { condition, ...rest } = review;
-        const entries = review.entries.map(entry => ({ ...entry, reason: notice }));
+        const entries = review.entries.map(entry => ({ ...entry, reason: notice,
+          ...(entry.reassignment ? { reassignment: { from: notice, to: notice, by: notice } } : {}) }));
         // Redaction strips the condition from every affected review, whether the decision or only the
         // triggering evidence was redacted. A review without its condition can't be acted on, so retire it.
         const supersede = ['open', 'acknowledged'].includes(review.state);

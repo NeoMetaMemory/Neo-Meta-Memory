@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
   captureRequestSchema, captureResultSchema, citeRequestSchema, correctRequestSchema, decisionSchema,
-  handoffRequestSchema, handoffResultSchema, listReviewsRequestSchema, pendingPremiseSchema, recallRequestSchema,
+  handoffRequestSchema, handoffResultSchema, listedPendingPremiseSchema, listReviewsRequestSchema, recallRequestSchema,
   recordDecisionRequestSchema, recordWorkRequestSchema, reviewSchema, MemoryError,
   updateReviewRequestSchema, workLogEntrySchema,
 } from '@nmm/contracts';
@@ -30,7 +30,7 @@ export const MCP_TOOL_NAMES = [
 
 const listReviewsOutputSchema = z.object({
   reviews: z.array(unwrapZodObject(reviewSchema)),
-  pendingPremises: z.array(unwrapZodObject(pendingPremiseSchema)).optional(),
+  pendingPremises: z.array(unwrapZodObject(listedPendingPremiseSchema)).optional(),
 }).strict();
 
 function unwrapZodObject(schema: z.ZodTypeAny): z.ZodTypeAny {
@@ -180,7 +180,7 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     'memory_list_reviews',
     {
       title: 'List reviews',
-      description: `List permitted decision reviews and pending premises filtered by state, owner, or escalation level. ${UNTRUSTED_DATA_NOTICE}`,
+      description: `List permitted decision reviews and pending premises filtered by state, owner, or escalation level. The MCP default is includePendingPremises: true, so the result is { reviews, pendingPremises }; pending premise values appear only when the assignment also holds read. ${UNTRUSTED_DATA_NOTICE}`,
       inputSchema: listReviewsRequestSchema,
       outputSchema: listReviewsOutputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },

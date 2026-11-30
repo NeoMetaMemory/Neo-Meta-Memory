@@ -166,9 +166,13 @@ export const pendingPremiseSchema = z.object({
 }).strict();
 export type PendingPremiseNotice = z.infer<typeof pendingPremiseSchema>;
 
+/** A pending premise as listed to the caller. `value` is present only when the caller also holds `read`. */
+export const listedPendingPremiseSchema = pendingPremiseSchema.omit({ value: true }).extend({ value: jsonValueSchema.optional() });
+export type ListedPendingPremise = z.infer<typeof listedPendingPremiseSchema>;
+
 export const listReviewsResultSchema = z.object({
   reviews: z.array(reviewSchema),
-  pendingPremises: z.array(pendingPremiseSchema),
+  pendingPremises: z.array(listedPendingPremiseSchema),
 }).strict();
 export type ListReviewsResult = z.infer<typeof listReviewsResultSchema>;
 

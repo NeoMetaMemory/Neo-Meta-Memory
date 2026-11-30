@@ -34,7 +34,7 @@ export function createHandoffProvider(storage: MemoryViewStorage, scanner: WorkL
         pendingPremises: pending(decisions, current).filter(premise => canReview || !reviews.some(review =>
           review.entries.some(entry => entry.triggeringRevision.id === premise.claimRef.id &&
             entry.triggeringRevision.revision === premise.claimRef.revision))),
-        openQuestions: [...visibleActiveReviews.flatMap(review => review.entries.map(entry => ({
+        openQuestions: [...visibleActiveReviews.flatMap(review => review.entries.filter(entry => !entry.reassignment).map(entry => ({
           scope: review.scope, ref: entry.triggeringRevision, text: entry.reason, recordedAt: entry.recordedAt,
         }))), ...current.filter((claim): claim is ActiveClaim & { value: string } => claim.type === 'interpretation'
           && claim.trustStatus !== 'rejected' && typeof claim.value === 'string' && claim.value.trim().endsWith('?')).map(claim => ({
