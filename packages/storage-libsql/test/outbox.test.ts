@@ -144,6 +144,12 @@ it('allows late completion without reclaim and fences stale tokens and owners in
     // Same token presented by the wrong owner must independently fail.
     expect(await b.markProcessed(current.lease, 131)).toBe(false);
     expect(await b.release(current.lease, 131, 140)).toBe(false);
+    const wrongScope = { ...current.lease, event: { ...current.lease.event,
+      scope: { ...ctx.scope, level: 'project' as const, teamId: randomUUID(), projectId: randomUUID() } } };
+    // Keep the correct owner and token, but change the scope carried by the lease.
+    await expect(a.markProcessed(wrongScope, 131)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(a.release(wrongScope, 131, 140)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(a.renew(wrongScope, 131, 10)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(await a.markProcessed(current.lease, 141)).toBe(true);
     expect(await a.markProcessed(current.lease, 142)).toBe(false);
   } finally { await storage.close(); cleanup(directory); }
