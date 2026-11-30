@@ -19,6 +19,11 @@ export function claimMeasurementKey(claim: ActiveClaim): string {
   return JSON.stringify([claim.units, canonicalValue(claim.value)]);
 }
 
+/** Confirmed measurements outrank proposed measurements. */
+export function compareClaimTrust(left: ActiveClaim, right: ActiveClaim): number {
+  return Number(right.trustStatus === 'confirmed') - Number(left.trustStatus === 'confirmed');
+}
+
 /** Newest first, with stable tie-breaking for simultaneous reports. */
 export function compareClaimRecency(left: ActiveClaim, right: ActiveClaim): number {
   return compareTimestamps(right.recordedAt, left.recordedAt) ||

@@ -44,7 +44,8 @@ export async function reviewCapture(storage: MemoryViewStorage, context: Operati
     || ('projectId' in trigger.scope ? trigger.scope.projectId : undefined) !== ('projectId' in context.scope ? context.scope.projectId : undefined)) throw new MemoryError('NOT_FOUND');
   const lineage = await storage.readClaimLineage(context);
   // M2 will replace unbounded reconciliation reads and quadratic scans.
-  const changes = await Promise.all((await storage.queryClaims(context)).map(async claim => ({
+  const current = await storage.queryClaims(context);
+  const changes = await Promise.all(current.map(async claim => ({
     claim, sequence: await storage.readRevisionSequence(context, 'source', { id: claim.evidence.id, revision: claim.evidence.revision }),
   })));
   changes.sort((a, b) => a.sequence - b.sequence || a.claim.id.localeCompare(b.claim.id));
@@ -56,7 +57,7 @@ export async function reviewCapture(storage: MemoryViewStorage, context: Operati
     let existing = reviews.find(r => r.decisionId === decision.id && (r.state === 'open' || r.state === 'acknowledged')) ?? null;
     const history = await storage.readReplayHistory(context, decision.id, decision.condition);
     const condition = decision.condition;
-    const evaluation = condition ? evaluateCondition(condition, lineage, {
+    const evaluation = condition ? evaluateCondition(condition, current, {
       sourcePrecedence, sourceKindOf: claim => sources.find(source => source.id === claim.evidence.id && source.revision === claim.evidence.revision)?.sourceKind,
     }) : undefined;
     const decisionSequence = await storage.readRevisionSequence(context, 'decision', { id: decision.id, revision: decision.revision });

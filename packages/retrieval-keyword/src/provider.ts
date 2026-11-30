@@ -1,4 +1,4 @@
-﻿import { manifestSchema, claimCellKey, compareClaimRecency } from '@nmm/contracts';
+import { manifestSchema, claimCellKey, compareClaimRecency, compareClaimTrust } from '@nmm/contracts';
 import type { MemoryViewStorage, OperationContext, RetrievalProvider, WikiProvider, Scope } from '@nmm/contracts';
 import { getEncoding } from 'js-tiktoken';
 import { evidenceKey, rankKeywords, ScopeFilteredRankedMatches } from './ranking.js';
@@ -61,7 +61,7 @@ async function candidates(storage: MemoryViewStorage, context: OperationContext,
       result.push(...cell.map(({ claim, evidence }) => ({ kind: 'claim' as const, claim, evidence: [evidence] })));
       continue;
     }
-    cell.sort((a, b) => rank(a.evidence.source.sourceKind) - rank(b.evidence.source.sourceKind) ||
+    cell.sort((a, b) => compareClaimTrust(a.claim, b.claim) || rank(a.evidence.source.sourceKind) - rank(b.evidence.source.sourceKind) ||
       compareClaimRecency(a.claim, b.claim));
     const preferred = cell[0]!;
     result.push({ kind: 'claim', claim: preferred.claim, evidence: cell.map(item => item.evidence),

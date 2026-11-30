@@ -82,3 +82,42 @@ test('T10 late reports and competing April measurements preserve history, preced
     await runtime?.close();
   }
 });
+
+test('T10 corrected source period removes stale decision premises', async t => {
+  const april = fixture('april-14');
+  const march = fixture('late-march-8');
+  const competing = fixture('conflicting-april-13');
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-m2-period-correction-'));
+  t.after(() => cleanupDir(dir));
+  runCli(dir, ['issuer', 'init']);
+  runCli(dir, ['issuer', 'register', '--company', april.scope.companyId]);
+  const keys = JSON.parse(readFileSync(join(dir, 'owner', 'issuer.json'), 'utf8'));
+  const assignment = { id: randomUUID(), issuerId: keys.id, subject: owner, companyId: april.scope.companyId,
+    teamId: april.scope.teamId, projectId: april.scope.projectId, role: 'ingestion',
+    operations: ['read', 'capture', 'correct', 'decide', 'review'], tokenBudget: 4000,
+    expiresAt: new Date(Date.now() + 3600000).toISOString() };
+  const token = issueAssignment(assignment, keys);
+  writeFileSync(join(dir, 'companies.json'), JSON.stringify({ [april.scope.companyId]: {
+    sourceKinds: ['campaign-system', 'manual-report'], ingestionRoles: ['ingestion'],
+    sourcePrecedence: ['campaign-system', 'manual-report'],
+  } }));
+  const runtime = await createMemoryRuntime({ dataDir: dir });
+  try {
+    const { service } = runtime;
+    const first = await service.capture(token, reportInput(april, 'april'));
+    const premise = outcomeRef(await service.recall(token, { task }), 14, first.ref);
+    await service.recordDecision(token, { owner, action: 'repeat campaign', alternatives: ['pause'], evidenceRefs: [premise], condition });
+    await service.correct(token, reportInput(march, 'correct-period', first.ref));
+    const second = await service.capture(token, reportInput(competing, 'remaining-april'));
+    const current = await runtime.host.storage.queryClaims({ assignment, scope: april.scope }, { validPeriod: april.payload.validPeriod });
+    assert.deepEqual(current.filter(c => c.type === 'outcome').map(c => [c.value, c.conflicted]), [[13, false]]);
+    const recalled = await service.recall(token, { task });
+    assertWrappedOnly(recalled.text, '"value":13');
+    assert.ok(!recalled.text.includes('"value":14'));
+    assert.ok(!recalled.text.includes('Conflicting sources'));
+    assert.ok(recalled.cards.some(c => c.evidenceRefs.some(ref => ref.id === second.ref.id)));
+    assert.deepEqual(await service.listReviews(token, {}), []);
+  } finally {
+    await runtime.close();
+  }
+});

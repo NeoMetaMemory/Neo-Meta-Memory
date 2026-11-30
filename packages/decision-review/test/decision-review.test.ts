@@ -76,6 +76,13 @@ function makeClaim(overrides: Partial<Extract<Claim, { type: string }>> & { sour
 }
 
 describe('decision-review core scenarios', () => {
+  it('a proposed alternative does not turn confirmed evidence into a decision conflict', () => {
+    const confirmed = makeClaim({ value: 14, conflicted: true, sourceKind: 'system' });
+    const proposed = makeClaim({ value: 99, trustStatus: 'proposed', conflicted: true, sourceKind: 'system',
+      recordedAt: '2026-05-03T09:00:00Z', evidence: { id: randomUUID(), revision: 1, locator: '$.value' } });
+    const evaluation = evaluateCondition(baseCondition, [confirmed, proposed], { sourcePrecedence: ['system'] });
+    expect(evaluation).toMatchObject({ currentValue: 14, status: 'satisfied', conflicted: false, conflictingClaims: [] });
+  });
   it('T2: 12 -> 11 with minimum 10 keeps decision satisfied with no review', () => {
     const decision = makeDecision(baseCondition);
     const claimId = randomUUID();

@@ -62,7 +62,9 @@ describe('valid and recording time axes', () => {
       const first = fixture(14, '2026-05-02T09:00:00Z');
       const late = fixture(8, '2026-05-05T09:00:00Z', march);
       const competitor = fixture(13, '2026-05-06T09:00:00Z');
-      await capture(first);
+      const older = { ...first.claim, id: randomUUID(), value: 15, recordedAt: '2026-05-02T08:00:00Z', evidence: { ...first.claim.evidence, locator: '$.notes[0]' } };
+      const oldest = { ...older, id: randomUUID(), value: 16, recordedAt: '2026-05-02T07:00:00Z', evidence: { ...first.claim.evidence, locator: '$.notes[1]' } };
+      await store.capture(ctx, first.source, first.event, randomUUID(), [oldest, older, first.claim]);
       await capture(late);
       expect(await store.queryClaims(ctx, { validPeriod: april })).toEqual([first.claim]);
       expect(await store.queryClaims(ctx, { validPeriod: march })).toEqual([late.claim]);
@@ -70,6 +72,7 @@ describe('valid and recording time axes', () => {
       await capture(competitor);
       const disputed = await store.queryClaims(ctx, { validPeriod: april });
       expect(disputed).toHaveLength(2);
+      expect((await store.queryClaims(ctx, { validPeriod: april, history: true })).map(c => c.value).sort()).toEqual([13, 14, 15, 16]);
       expect(disputed).toEqual(expect.arrayContaining([{ ...first.claim, conflicted: true }, { ...competitor.claim, conflicted: true }]));
       expect(await store.queryClaims(ctx, { validPeriod: april, recordedAt: late.source.recordedAt })).toEqual([first.claim]);
       expect(await store.queryClaims(ctx, { validPeriod: march })).toEqual([late.claim]);

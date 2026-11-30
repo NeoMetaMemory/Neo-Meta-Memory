@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import {
   activeClaimSchema, captureInputSchema, redactedClaimSchema, auditEventSchema, recordRefSchema, decisionSchema, eventSchema, idSchema, MemoryError,
   reviewSchema, scopeSchema, sourceRevisionSchema, workLogEntrySchema, normalizeCondition,
-  compareTimestamps, isValidTimestamp, validPeriodSchema, claimCellKey, claimMeasurementKey, compareClaimRecency,
+  compareTimestamps, isValidTimestamp, validPeriodSchema, claimCellKey, claimMeasurementKey, compareClaimRecency, compareClaimTrust,
 } from '@nmm/contracts';
 import type {
   AsOf, AuditEvent, CaptureInput, Claim, ClaimQuery, Condition, Decision, Event, EvidenceRef, OperationContext, RecordRef,
@@ -355,13 +355,13 @@ export class LibsqlStorage implements StorageProvider {
         const key = claimCellKey(claim);
         const sources = cells.get(key) ?? new Map<string, ActiveClaim>();
         const previous = sources.get(claim.evidence.id);
-        if (!previous || compareClaimRecency(claim, previous) < 0) sources.set(claim.evidence.id, claim);
+        if (!previous || (compareClaimTrust(claim, previous) || compareClaimRecency(claim, previous)) < 0) sources.set(claim.evidence.id, claim);
         cells.set(key, sources);
       }
       const conflicts = new Set([...cells].filter(([, sources]) =>
         new Set([...sources.values()].map(claimMeasurementKey)).size > 1).map(([key]) => key));
-      const activeRefs = new Set(active.map(refKey));
-      return (query.history ? known : active)
+      const activeRefs = new Set([...cells.values()].flatMap(sources => [...sources.values()].map(refKey)));
+      return (query.history ? known : active.filter(claim => activeRefs.has(refKey(claim))))
         .filter(claim => (query.metric === undefined || query.metric === claim.metric)
           && (query.subject === undefined || query.subject === claim.subject)
           && (query.validPeriod === undefined || overlaps(claim.validPeriod, query.validPeriod)))

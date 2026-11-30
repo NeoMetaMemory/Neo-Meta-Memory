@@ -1,4 +1,4 @@
-﻿import { randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import type { ActiveClaim, MemoryViewStorage, OperationContext, SourceRevision } from '@nmm/contracts';
 import { createKeywordProvider, createWikiProvider } from '../src/provider.js';
@@ -31,6 +31,13 @@ it('renders competing measurements atomically in company precedence order', asyn
     expect(result.context).not.toContain(foreign.source.id);
     expect(result.cards.flatMap(card => card.evidenceRefs)).toEqual(expect.arrayContaining([first.claim.evidence, second.claim.evidence]));
   }
+  const proposed = measurement(99, 'system', '2026-05-08T09:00:00Z');
+  proposed.claim.trustStatus = 'proposed';
+  proposed.source.author = proposed.claim.author = { kind: 'agent', subject: 'worker', assignmentId: randomUUID() };
+  items.push(proposed);
+  const trusted = await recall(['system', 'manual']);
+  expect(trusted.context).toContain('"value":14,"preferred":true');
+  expect(trusted.context).toContain('"value":99,"units":"count","trustStatus":"proposed","preferred":false');
   const short = await recall(['system'], 1);
   expect(short.context).toBe('');
   expect(short.omittedRefs).toEqual(expect.arrayContaining([first.claim.evidence, second.claim.evidence]));
