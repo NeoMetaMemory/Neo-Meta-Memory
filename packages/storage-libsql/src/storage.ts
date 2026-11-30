@@ -68,6 +68,8 @@ export interface StorageOptions {
   /** Identity is injected by the trusted host at composition time. */
   systemCaptureCapability?: object;
   restoreVerificationTimeoutMs?: number;
+  /** Trusted composition hook; notification failure never changes a committed write. */
+  onOutboxCommit?: (scope: Scope) => void;
 }
 export interface RedactionResult { record: SourceRevision | ClaimTombstone; physicalErasureStatus: PhysicalErasureStatus }
 export type PhysicalErasureStatus = 'completed' | 'pending physical erasure';
@@ -227,7 +229,7 @@ export class LibsqlStorage implements StorageProvider {
     if (!requestKey || source.revision !== 1 || source.predecessor) invalid();
     const key = this.captureKey(context, requestKey);
     const fingerprint = this.writeFingerprint(source, requestKey, originalRequest);
-    return db.transaction(async () => {
+    const saved = await db.transaction(async () => {
       const receipt = await db.get<CaptureReceipt>('capture_idempotency', scope, key, 1);
       if (receipt) {
         this.checkReceipt(receipt, fingerprint, source);
@@ -241,6 +243,8 @@ export class LibsqlStorage implements StorageProvider {
       await db.put('capture_idempotency', scope, key, 1, this.captureReceipt(fingerprint, source, claims));
       return source;
     });
+    this.notifyOutbox(event.scope);
+    return saved;
   }
 
   async getRevision(context: OperationContext, ref: RecordRef): Promise<SourceRevision> {
@@ -279,7 +283,7 @@ export class LibsqlStorage implements StorageProvider {
     if (requestKey !== undefined && !requestKey) invalid();
     const key = requestKey === undefined ? undefined : this.captureKey(context, requestKey);
     const fingerprint = this.writeFingerprint(source, requestKey, originalRequest);
-    return db.transaction(async () => {
+    const saved = await db.transaction(async () => {
       if (key !== undefined) {
         const receipt = await db.get<CaptureReceipt>('capture_idempotency', scope, key, 1);
         if (receipt) {
@@ -311,6 +315,13 @@ export class LibsqlStorage implements StorageProvider {
         this.captureReceipt(fingerprint, source, persistedClaims));
       return source;
     });
+    this.notifyOutbox(event.scope);
+    return saved;
+  }
+
+  private notifyOutbox(scope: Scope): void {
+    try { this.options.onOutboxCommit?.(structuredClone(scope)); }
+    catch { /* Durable polling recovers missed notifications. */ }
   }
 
   // One company database and BEGIN IMMEDIATE serialize allocation across scopes and writers.
@@ -768,6 +779,7 @@ export class LibsqlStorage implements StorageProvider {
       await db.put('erasure_pending', scope, event.id, 1, { refs: [...affected.values()] } satisfies PendingErasure);
       return replacement;
     });
+    this.notifyOutbox(context.scope);
     const status = await this.redactionStatus(context, ref);
     await this.audit(context, 'redact', status, ref);
     return { record: redacted, physicalErasureStatus: status };

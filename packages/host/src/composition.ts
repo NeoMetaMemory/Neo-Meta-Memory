@@ -6,6 +6,7 @@ import { createKeywordProvider, createWikiProvider, retrievalManifest, wikiManif
 import { createDecisionReviewProvider, decisionReviewManifest, reviewCapture, evaluateCondition } from '@nmm/decision-review';
 import { createHandoffProvider, handoffManifest } from '@nmm/handoff';
 import { ProviderRegistry, scopeKey } from './registry.js';
+import { DurableEventDispatcher } from './events.js';
 
 /** First-party composition root. Only the capture pipeline receives the attestation identity. */
 export function createCaptureHost(directory: string, companySystemOfRecord: Readonly<Record<string, { readonly sourceKinds: readonly string[]; readonly ingestionRoles: readonly string[] }>>, now?: () => string) {
@@ -15,7 +16,8 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
   const systemOfRecordKinds = (companyId: string): readonly string[] => policies.get(companyId)?.sourceKinds ?? [];
   const ingestionRoles = (companyId: string): readonly string[] => policies.get(companyId)?.ingestionRoles ?? [];
   const capability = Object.freeze(Object.create(null) as object);
-  const storage = new LibsqlStorage(directory, { systemOfRecordKinds, ingestionRoles, systemCaptureCapability: capability });
+  const storage = new LibsqlStorage(directory, { systemOfRecordKinds, ingestionRoles, systemCaptureCapability: capability,
+    onOutboxCommit: scope => { void dispatcher.trigger(scope); } });
   const reviewQueues = new Map<string, Promise<unknown>>();
   async function serializeReview<T>(scope: Scope, operation: () => Promise<T>): Promise<T> {
     const key = scopeKey(scope);
@@ -42,6 +44,8 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
     [decisionReviewManifest.id]: '@nmm/decision-review',
     [handoffManifest.id]: '@nmm/handoff',
   }, undefined, undefined, { capability, deterministicProvider: deterministicCapture, storage, systemOfRecordKinds, ingestionRoles, afterCapture, now });
+  const dispatcher = new DurableEventDispatcher(registry, (consumer, scope) => storage.createConsumer(consumer, scope));
+  void dispatcher.start();
   const viewStorage: MemoryViewStorage = {
     queryClaims: (ctx, query) => registry.runRequired(ctx.scope, 'storage', p => p.queryClaims(ctx, query)),
     readRevisionSequence: (ctx, kind, ref) => registry.runRequired(ctx.scope, 'storage', p => p.readRevisionSequence(ctx, kind, ref)),
@@ -84,5 +88,9 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
     registry.register(scope, decisionReviewManifest, { decisionReview }, '@nmm/decision-review');
     registry.register(scope, handoffManifest, { handoff }, '@nmm/handoff');
   };
-  return { registry, storage, registerScope };
+  const close = async () => {
+    await dispatcher.close();
+    await storage.close();
+  };
+  return { registry, storage, registerScope, dispatcher, close };
 }

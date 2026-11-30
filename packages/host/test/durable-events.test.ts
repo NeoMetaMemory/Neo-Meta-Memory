@@ -1,0 +1,117 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, it, vi } from 'vitest';
+import type { Event, OperationContext, Scope, SourceRevision } from '@nmm/contracts';
+import { LibsqlStorage } from '@nmm/storage-libsql';
+import { createCaptureHost, DurableEventDispatcher, ProviderRegistry } from '../src/index.js';
+
+const versions = { 'source.captured': [1] };
+const identity = JSON.stringify(['test-subscriber', 'reader']);
+
+function context(): OperationContext {
+  const companyId = randomUUID(), teamId = randomUUID(), projectId = randomUUID();
+  return { scope: { level: 'project', companyId, teamId, projectId },
+    assignment: { id: randomUUID(), issuerId: randomUUID(), subject: 'fixture', role: 'person',
+      companyId, teamId, projectId, operations: ['read', 'capture'], tokenBudget: 1000, expiresAt: '2030-01-01T00:00:00Z' } };
+}
+
+function register(registry: ProviderRegistry, scope: Scope) {
+  registry.register(scope, {
+    id: 'test-subscriber', version: '0.1.0', hostApi: '^0.2.0', roles: ['notification'],
+    required: { notification: false }, dependencies: {}, capabilities: [], eventVersions: versions,
+    stateSchemaVersion: 1, firstParty: true,
+  }, { notification: { notifyReview: async () => {} } }, '@nmm/test-subscriber');
+}
+
+async function capture(storage: LibsqlStorage, ctx: OperationContext): Promise<Event> {
+  const payload = { value: 1 };
+  const source: SourceRevision = { id: randomUUID(), revision: 1, scope: ctx.scope, payload,
+    hash: createHash('sha256').update(JSON.stringify(payload)).digest('hex'), sourceKind: 'report',
+    recordedAt: '2026-11-30T00:00:00Z', author: { kind: 'person', subject: ctx.assignment.subject, assignmentId: ctx.assignment.id } };
+  const event: Event = { id: randomUUID(), scope: ctx.scope, type: 'source.captured', version: 1,
+    recordRef: { id: source.id, revision: 1 } };
+  await storage.capture(ctx, source, event, randomUUID(), []);
+  return event;
+}
+
+function cleanup(directory: string) {
+  try { rmSync(directory, { recursive: true, force: true }); }
+  catch (error) {
+    if (!['EBUSY', 'EPERM', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+  }
+}
+
+it('drains committed work on startup, retries in order with bounded backoff and survives subscriber failure', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'nmm-dispatch-'));
+  const storage = new LibsqlStorage(directory);
+  const ctx = context();
+  const registry = new ProviderRegistry({ 'test-subscriber': '@nmm/test-subscriber' });
+  register(registry, ctx.scope);
+  let now = 100;
+  const dispatcher = new DurableEventDispatcher(registry, (consumer, scope) => storage.createConsumer(consumer, scope),
+    { clock: () => now, leaseMs: 1000, pollMs: 60_000, retryBaseMs: 10, retryMaxMs: 20 });
+  try {
+    await storage.initializeCompany(ctx.scope.companyId);
+    const first = await capture(storage, ctx);
+    const second = await capture(storage, ctx);
+    const attempts: string[] = [];
+    let failures = 3;
+    const handle = vi.fn(async (event: Event) => {
+      expect(Object.isFrozen(event.scope)).toBe(true);
+      attempts.push(event.id);
+      if (failures-- > 0) throw new Error('subscriber failure');
+    });
+    dispatcher.subscribe('test-subscriber', ctx.scope, { id: 'reader', eventVersions: versions, handle });
+    await dispatcher.start();
+    expect(attempts).toEqual([first.id]);
+    expect(await storage.hasProcessed(ctx, identity, first.id)).toBe(false);
+    now = 109;
+    await dispatcher.trigger(ctx.scope);
+    expect(attempts).toHaveLength(1);
+    now = 110;
+    await dispatcher.trigger(ctx.scope);
+    now = 130;
+    await dispatcher.trigger(ctx.scope);
+    now = 149;
+    await dispatcher.trigger(ctx.scope);
+    expect(attempts).toEqual([first.id, first.id, first.id]);
+    now = 150;
+    await dispatcher.trigger(ctx.scope);
+    expect(attempts).toEqual([first.id, first.id, first.id, first.id, second.id]);
+    expect(await storage.readOutbox(ctx, identity)).toEqual([]);
+    await dispatcher.trigger();
+    expect(handle).toHaveBeenCalledTimes(5);
+    registry.disable(ctx.scope, 'test-subscriber');
+    await capture(storage, ctx);
+    await dispatcher.trigger();
+    expect(handle).toHaveBeenCalledTimes(5);
+  } finally { await dispatcher.close(); await storage.close(); cleanup(directory); }
+});
+
+it('the composed host triggers dispatch after commits and drains earlier commits when a subscriber registers', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'nmm-dispatch-host-'));
+  const ctx = context();
+  const host = createCaptureHost(directory, {});
+  const seen: string[] = [];
+  // Register a first-party subscriber using the existing allowlisted manifest.
+  const provider = 'decision-review';
+  try {
+    await host.storage.initializeCompany(ctx.scope.companyId);
+    host.registerScope(ctx.scope);
+    const manifest = host.registry.subscriptionManifest(ctx.scope, provider);
+    expect(manifest?.eventVersions['source.captured']).toContain(1);
+    const first = await capture(host.storage, ctx);
+    host.dispatcher.subscribe(provider, ctx.scope, { id: 'test-reader', eventVersions: versions,
+      async handle(event) { seen.push(event.id); } });
+    await host.dispatcher.trigger(ctx.scope);
+    expect(seen).toEqual([first.id]);
+    const trigger = vi.spyOn(host.dispatcher, 'trigger');
+    const second = await capture(host.storage, ctx);
+    expect(trigger).toHaveBeenCalledWith(ctx.scope);
+    await vi.waitFor(() => expect(seen).toEqual([first.id, second.id]));
+    await host.dispatcher.trigger(ctx.scope);
+    expect(await host.storage.readOutbox(ctx, JSON.stringify([provider, 'test-reader']))).toEqual([]);
+  } finally { await host.close(); cleanup(directory); }
+});

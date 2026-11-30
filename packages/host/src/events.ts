@@ -1,5 +1,5 @@
 import { eventSchema, idSchema, MemoryError, scopeSchema, voidResultSchema } from '@nmm/contracts';
-import type { Event, EventSubscriber, Scope, SubscriberCheckpoint } from '@nmm/contracts';
+import type { DurableOutboxConsumer, Event, EventSubscriber, Scope, SubscriberCheckpoint } from '@nmm/contracts';
 import { ProviderRegistry, scopeKey } from './registry.js';
 
 function checkpointKey(subscriberId: string, eventId: string, scope: Scope): string {
@@ -36,6 +36,19 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+function validateSubscription(registry: ProviderRegistry, providerId: string, scope: Scope, subscriber: EventSubscriber): Subscription {
+  const validated = scopeSchema.parse(scope);
+  const manifest = registry.subscriptionManifest(validated, providerId);
+  if (!manifest) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Provider is unavailable in this scope');
+  for (const [type, versions] of Object.entries(subscriber.eventVersions)) {
+    if (!versions.every(version => manifest.eventVersions[type]?.includes(version))) {
+      throw new MemoryError('INVALID', 'Undeclared event version');
+    }
+  }
+  return { providerId, scope: validated,
+    subscriber: { id: subscriber.id, eventVersions: structuredClone(subscriber.eventVersions), handle: subscriber.handle.bind(subscriber) } };
+}
+
 export class EventDispatcher {
   private readonly subscribers = new Map<string, Subscription>();
   private readonly queues = new Map<string, Promise<void>>();
@@ -51,20 +64,10 @@ export class EventDispatcher {
   }
 
   subscribe(providerId: string, scope: Scope, subscriber: EventSubscriber): void {
-    const validated = scopeSchema.parse(scope);
-    const manifest = this.registry.subscriptionManifest(validated, providerId);
-    if (!manifest) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Provider is unavailable in this scope');
-    for (const [type, versions] of Object.entries(subscriber.eventVersions)) {
-      if (!versions.every(version => manifest.eventVersions[type]?.includes(version))) {
-        throw new MemoryError('INVALID', 'Undeclared event version');
-      }
-    }
-    const key = JSON.stringify([scopeKey(validated), subscriberKey(providerId, subscriber.id)]);
+    const subscription = validateSubscription(this.registry, providerId, scope, subscriber);
+    const key = JSON.stringify([scopeKey(subscription.scope), subscriberKey(providerId, subscriber.id)]);
     if (this.subscribers.has(key)) throw new MemoryError('CONFLICT', 'Subscriber already registered');
-    this.subscribers.set(key, {
-      providerId, scope: validated,
-      subscriber: { id: subscriber.id, eventVersions: structuredClone(subscriber.eventVersions), handle: subscriber.handle.bind(subscriber) },
-    });
+    this.subscribers.set(key, subscription);
   }
 
   unsubscribe(providerId: string, scope: Scope, id: string): void {
@@ -104,5 +107,165 @@ export class EventDispatcher {
     if (failures.length > 0) {
       throw new AggregateError(failures.map(result => result.reason), 'Event delivery failed');
     }
+  }
+}
+
+interface DurableSubscription extends Subscription {
+  consumer: DurableOutboxConsumer;
+  failures: number;
+  requested: boolean;
+  running?: Promise<void>;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+export interface DurableDispatcherOptions {
+  clock?: () => number;
+  leaseMs?: number;
+  pollMs?: number;
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+}
+
+/** Host-owned durable delivery. Each registered subscriber drains its exact
+ * scope in commit order. Polling also observes commits from other processes. */
+export class DurableEventDispatcher {
+  private readonly subscriptions = new Map<string, DurableSubscription>();
+  private readonly active = new Set<Promise<void>>();
+  private readonly clock: () => number;
+  private readonly leaseMs: number;
+  private readonly pollMs: number;
+  private readonly retryBaseMs: number;
+  private readonly retryMaxMs: number;
+  private readonly removeDisableListener: () => void;
+  private started = false;
+  private closed = false;
+
+  constructor(private readonly registry: ProviderRegistry,
+    private readonly createConsumer: (consumer: string, scope: Scope) => DurableOutboxConsumer,
+    options: DurableDispatcherOptions = {}) {
+    this.clock = options.clock ?? Date.now;
+    this.leaseMs = options.leaseMs ?? 30_000;
+    this.pollMs = options.pollMs ?? 1000;
+    this.retryBaseMs = options.retryBaseMs ?? 100;
+    this.retryMaxMs = options.retryMaxMs ?? 5000;
+    if ([this.leaseMs, this.pollMs, this.retryBaseMs, this.retryMaxMs].some(value =>
+      !Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) || this.retryBaseMs > this.retryMaxMs) {
+      throw new MemoryError('INVALID', 'Invalid dispatcher timing');
+    }
+    this.removeDisableListener = registry.onDisable((scope, id) => {
+      for (const [key, subscription] of this.subscriptions) {
+        if (subscription.providerId === id && scopeKey(subscription.scope) === scopeKey(scope)) this.remove(key);
+      }
+    });
+  }
+
+  subscribe(providerId: string, scope: Scope, subscriber: EventSubscriber): void {
+    if (this.closed) throw new MemoryError('PROVIDER_UNAVAILABLE');
+    const subscription = validateSubscription(this.registry, providerId, scope, subscriber);
+    const identity = subscriberKey(providerId, subscriber.id);
+    const key = JSON.stringify([scopeKey(subscription.scope), identity]);
+    if (this.subscriptions.has(key)) throw new MemoryError('CONFLICT', 'Subscriber already registered');
+    const durable: DurableSubscription = { ...subscription, consumer: this.createConsumer(identity, subscription.scope), failures: 0, requested: false };
+    this.subscriptions.set(key, durable);
+    if (this.started) void this.kick(key, durable);
+  }
+
+  unsubscribe(providerId: string, scope: Scope, id: string): void {
+    this.remove(JSON.stringify([scopeKey(scope), subscriberKey(providerId, id)]));
+  }
+
+  private remove(key: string): void {
+    const subscription = this.subscriptions.get(key);
+    if (subscription?.timer) clearTimeout(subscription.timer);
+    this.subscriptions.delete(key);
+  }
+
+  start(): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    this.started = true;
+    return this.trigger();
+  }
+
+  /** Call after commit to avoid waiting for the next polling interval. */
+  async trigger(scope?: Scope): Promise<void> {
+    if (!this.started || this.closed) return;
+    await Promise.all([...this.subscriptions.entries()]
+      .filter(([, subscription]) => !scope || scopeKey(subscription.scope) === scopeKey(scope))
+      .map(([key, subscription]) => this.kick(key, subscription)));
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.removeDisableListener();
+    for (const key of this.subscriptions.keys()) this.remove(key);
+    await Promise.all(this.active);
+  }
+
+  private current(key: string, subscription: DurableSubscription): boolean {
+    return !this.closed && this.subscriptions.get(key) === subscription;
+  }
+
+  private backoff(subscription: DurableSubscription): number {
+    const delay = Math.min(this.retryMaxMs, this.retryBaseMs * 2 ** Math.min(subscription.failures, 31));
+    subscription.failures++;
+    return delay;
+  }
+
+  private kick(key: string, subscription: DurableSubscription): Promise<void> {
+    if (!this.current(key, subscription)) return Promise.resolve();
+    if (subscription.timer) clearTimeout(subscription.timer);
+    subscription.requested = true;
+    if (subscription.running) return subscription.running;
+    const running = (async () => {
+      let delay: number;
+      do {
+        subscription.requested = false;
+        try { delay = await this.drain(key, subscription); }
+        catch { delay = this.backoff(subscription); }
+      } while (subscription.requested && this.current(key, subscription));
+      if (this.current(key, subscription)) {
+        subscription.timer = setTimeout(() => { void this.kick(key, subscription); }, delay);
+        subscription.timer.unref();
+      }
+    })();
+    subscription.running = running;
+    this.active.add(running);
+    void running.then(() => {
+      delete subscription.running;
+      this.active.delete(running);
+    });
+    return running;
+  }
+
+  private async drain(key: string, subscription: DurableSubscription): Promise<number> {
+    const { consumer, subscriber, scope, providerId } = subscription;
+    const available = async () => this.current(key, subscription) &&
+      await this.registry.subscriptionAvailable(scope, providerId) && this.current(key, subscription);
+    while (await available()) {
+      const claim = await consumer.claimCheckpoint(this.clock(), this.leaseMs);
+      if (claim.state === 'empty') {
+        subscription.failures = 0;
+        return this.pollMs;
+      }
+      if (claim.state === 'blocked') return Math.max(1, Math.min(this.pollMs, claim.retryAt - this.clock()));
+      const { lease } = claim;
+      try {
+        if (!await available()) throw new MemoryError('PROVIDER_UNAVAILABLE');
+        const event = deepFreeze(eventSchema.parse(lease.event));
+        if (scopeKey(event.scope) !== scopeKey(scope)) throw new MemoryError('NOT_FOUND');
+        if (subscriber.eventVersions[event.type]?.includes(event.version)) {
+          voidResultSchema.parse(await subscriber.handle(event));
+        }
+        if (!await available()) throw new MemoryError('PROVIDER_UNAVAILABLE');
+        if (!await consumer.markProcessed(lease, this.clock())) return this.backoff(subscription);
+        subscription.failures = 0;
+      } catch {
+        const delay = this.backoff(subscription);
+        const now = this.clock();
+        await consumer.release(lease, now, now + delay);
+        return delay;
+      }
+    }
+    return this.pollMs;
   }
 }
