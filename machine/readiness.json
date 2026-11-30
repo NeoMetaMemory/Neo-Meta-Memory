@@ -1,5 +1,5 @@
 {
-  "updated": "2026-11-30",
+  "updated": "2026-12-01",
   "milestones": {
     "M0": "done",
     "M1": "done",
@@ -143,7 +143,7 @@
       "id": "NMM-16",
       "milestone": "M2",
       "title": "Two time axes and source conflicts (T10), with per-company source precedence",
-      "status": "not_started",
+      "status": "done",
       "depends": [],
       "acceptance": [
         "tsc -b",
@@ -151,7 +151,7 @@
         "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-acceptance.test.mjs --test-name-pattern \"T10\"",
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
-      "note": "Current value per valid period = latest recorded, non-superseded, non-rejected revision for that period; a late report for an earlier period never replaces a later period. Historical reads: \"true for period P\" and \"known at time T\" through cite and recall. Two different sources giving different values for the same metric, subject and period are kept and marked conflicted (computed in storage, not only in evaluation). Company configuration (admin only, not an MCP tool) holds the source-kind precedence order; recall shows the preferred value and states the conflict; an unresolved conflict on a decision premise opens a review. Aggregation stays single-value: sources for the same cell are competing measurements, not additive contributions."
+      "note": "Current value per valid period = latest recorded, non-superseded, non-rejected revision for that period; a late report for an earlier period never replaces a later period. Historical reads: \"true for period P\" and \"known at time T\" through cite and recall. Two different sources giving different values for the same metric, subject and period are kept and marked conflicted (computed in storage, not only in evaluation). Company configuration (admin only, not an MCP tool) holds the source-kind precedence order; recall shows the preferred value and states the conflict; an unresolved conflict on a decision premise opens a review. Aggregation stays single-value: sources for the same cell are competing measurements, not additive contributions. DONE 2026-12-01: selection order is trust first (confirmed beats proposed), then company sourcePrecedence, then latest recording, with a stable tie-break; storage, recall and decision evaluation share one per-source \"current claims\" selection (one claim per source per cell). A proposed value never makes a premise conflicted; it shows as a pending premise. sourcePrecedence entries are validated (trimmed, non-blank, unique). Recall ordering is deterministic on equal scores. Review: 5 findings fixed with regression tests, re-check approved; PM fixed the 2 re-check nits (decision collapse ranks confirmed first; storage test for confirmed over newer proposed), each test fails without its fix. The M1 multi-outcome host capture test now expects one current premise per source per cell. Architecture doc states trust before precedence."
     },
     {
       "id": "NMM-17",
