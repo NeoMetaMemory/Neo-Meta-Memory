@@ -31,7 +31,7 @@ export function createHandoffProvider(storage: MemoryViewStorage, scanner: WorkL
       const view = buildHandoff({
         scopeFiltered: true, projectScope: context.scope,
         allowedScopes: [{ level: 'project', companyId: context.assignment.companyId, teamId: context.assignment.teamId, projectId: context.assignment.projectId }, ...(context.assignment.readScopes ?? [])], decisions, reviews: visibleReviews, claims, workLog,
-        pendingPremises: pending(decisions, claims).filter(premise => canReview || !reviews.some(review =>
+        pendingPremises: pending(decisions, current).filter(premise => canReview || !reviews.some(review =>
           review.entries.some(entry => entry.triggeringRevision.id === premise.claimRef.id &&
             entry.triggeringRevision.revision === premise.claimRef.revision))),
         openQuestions: [...visibleActiveReviews.flatMap(review => review.entries.map(entry => ({

@@ -218,6 +218,7 @@ export interface StorageProvider extends Provider {
   findCaptureReceipt(context: OperationContext, request: CaptureInput, source: SourceRevision): Promise<RecordRef | undefined>;
   cite(context: OperationContext, evidenceRef: EvidenceRef, asOf?: AsOf): Promise<SourceRevision>;
   readClaimLineage(context: OperationContext): Promise<Claim[]>;
+  /** Current claims select one measurement per source and cell; history retains all readable revisions. */
   queryClaims(context: OperationContext, query?: ClaimQuery): Promise<ActiveClaim[]>;
   listSources(context: OperationContext): Promise<SourceRevision[]>;
   readRevisionSequence(context: OperationContext, kind: 'source' | 'decision' | 'claim', ref: RecordRef): Promise<number>;

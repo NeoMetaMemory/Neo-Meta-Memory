@@ -230,10 +230,21 @@ export function renderRecall(
       const claimBody = JSON.stringify({
         reasonToOpen: reason, metric: claim.metric, subject: claim.subject,
         units: claim.units, value: claim.value,
+        ...(candidate.alternatives?.length ? { preferred: true } : {}),
       });
       const heading = ['Claim ' + [...new Set(labels)].join(' '), '@nmm-meta ' + claimMeta].join('\n');
       block = options.wrapMetadata ? wrap(heading + '\n' + claimBody, primary.source)
         : heading + '\n' + wrap(claimBody, primary.source);
+      if (candidate.alternatives?.length) {
+        block += '\n' + wrap('Conflicting sources (preferred value ' + labels[0] + '):', primary.source);
+        for (const alternative of candidate.alternatives) {
+          const index = ordered.findIndex(item => evidenceKey(item.ref) === evidenceKey(alternative.evidence));
+          if (index < 0) continue;
+          const body = JSON.stringify({ value: alternative.value, units: alternative.units,
+            trustStatus: alternative.trustStatus, preferred: false });
+          block += '\n' + wrap(labels[index] + ' ' + body, ordered[index]!.source);
+        }
+      }
     }
 
     for (const key of new Set(ordered.map(ev => evidenceKey(ev.ref)))) {
