@@ -294,6 +294,7 @@ export class DurableEventDispatcher {
 
   private heartbeat(consumer: DurableOutboxConsumer, lease: OutboxLease): () => void {
     let stopped = false;
+    let errors = 0;
     let timer: ReturnType<typeof setTimeout>;
     const stop = () => {
       stopped = true;
@@ -304,7 +305,11 @@ export class DurableEventDispatcher {
       timer = setTimeout(async () => {
         try {
           if (!await consumer.renew(lease, this.clock(), this.leaseMs)) stop();
-        } catch { stop(); }
+          else errors = 0;
+        } catch {
+          // A transient busy or locked error should not end renewal; two in a row do.
+          if (++errors > 1) stop();
+        }
         if (!stopped) schedule();
       }, Math.max(1, Math.floor(this.leaseMs / 3)));
       timer.unref();
@@ -328,6 +333,7 @@ export class DurableEventDispatcher {
       const { lease } = claim;
       if (this.abandoned) return this.pollMs;
       const stop = this.heartbeat(consumer, lease);
+      let handled = false;
       try {
         if (!await available()) throw new MemoryError('PROVIDER_UNAVAILABLE');
         const event = deepFreeze(eventSchema.parse(lease.event));
@@ -335,6 +341,7 @@ export class DurableEventDispatcher {
         if (subscriber.eventVersions[event.type]?.includes(event.version)) {
           voidResultSchema.parse(await subscriber.handle(event));
         }
+        handled = true;
         stop();
         if (this.abandoned) return this.pollMs;
         if (!await consumer.markProcessed(lease, this.clock())) return this.backoff(subscription);
@@ -344,7 +351,9 @@ export class DurableEventDispatcher {
         if (this.abandoned) return this.pollMs;
         const delay = this.backoff(subscription);
         const now = this.clock();
-        await consumer.release(lease, now, now + delay, errorCode(error));
+        // After a successful handler, a failure can only come from recording completion.
+        await consumer.release(lease, now, now + delay,
+          handled && !(error instanceof MemoryError) ? 'STORAGE_ERROR' : errorCode(error));
         return delay;
       }
     }

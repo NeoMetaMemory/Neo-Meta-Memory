@@ -162,6 +162,8 @@ it('renews only the current owner and token and extends the claim', async () => 
     const first = await a.claimCheckpoint(100, 10);
     if (first.state !== 'claimed') throw new Error('Expected claim');
     expect(await a.renew(first.lease, 105, 10)).toBe(true);
+    // A shorter renewal never pulls the expiry earlier.
+    expect(await a.renew(first.lease, 106, 1)).toBe(true);
     expect(await b.claimCheckpoint(110, 10)).toEqual({ state: 'blocked', retryAt: 115 });
     expect(await b.renew(first.lease, 110, 10)).toBe(false);
     const next = await a.claimCheckpoint(115, 10);

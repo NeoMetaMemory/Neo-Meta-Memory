@@ -234,6 +234,28 @@ it('renews a running handler beyond its initial lease and stops heartbeats after
   } finally { finish(); await start; await dispatcher.close(); vi.useRealTimers(); }
 });
 
+it('keeps renewing after one transient renew error', async () => {
+  vi.useFakeTimers();
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const { dispatcher, consumer } = fakeDispatcher(vi.fn(() => gate));
+  consumer.renew.mockRejectedValueOnce(new Error('database is locked'));
+  const start = dispatcher.start();
+  try {
+    await vi.advanceTimersByTimeAsync(401);
+    expect(consumer.renew.mock.calls.length).toBeGreaterThanOrEqual(3);
+  } finally { finish(); await start; await dispatcher.close(); vi.useRealTimers(); }
+});
+
+it('labels a completion-recording failure after a successful handler as a storage error', async () => {
+  const { dispatcher, consumer } = fakeDispatcher(vi.fn(async () => undefined));
+  consumer.markProcessed.mockRejectedValueOnce(new Error('disk I/O error'));
+  try {
+    await dispatcher.start();
+    expect(consumer.release).toHaveBeenCalledWith(expect.anything(), expect.any(Number), expect.any(Number), 'STORAGE_ERROR');
+  } finally { await dispatcher.close(); }
+});
+
 it('records every attempt of an always-failing subscriber and reports it as stuck without skipping it', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'nmm-poison-'));
   const storage = new LibsqlStorage(directory);
