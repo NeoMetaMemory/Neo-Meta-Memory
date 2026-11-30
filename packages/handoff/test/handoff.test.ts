@@ -101,6 +101,7 @@ function makeReview(decisionId: string, overrides: Partial<Review> = {}): Review
     ...(overrides.outcome !== undefined ? { outcome: overrides.outcome } : {}),
     ...(overrides.supersededBy !== undefined ? { supersededBy: overrides.supersededBy } : {}),
     ...(overrides.supersededReason !== undefined ? { supersededReason: overrides.supersededReason } : {}),
+    ...(overrides.supersededAt !== undefined ? { supersededAt: overrides.supersededAt } : {}),
     entries: overrides.entries ?? [{
       triggeringRevision: { id: sourceA, revision: 3 },
       reason: 'Condition violated (qualified_inquiries >= 10)',
@@ -1334,6 +1335,29 @@ describe('handoff re-check follow-ups (N1-N3)', () => {
     expect(view.recentChanges).toHaveLength(20);
     expect(view.recentChanges.map(review => review.id)).toEqual(reviews.slice(5).reverse().map(review => review.id));
     expect(handoffResultSchema.parse(toHandoffResult(view)).recentChanges).toHaveLength(20);
+  });
+
+  it('orders recentChanges by when each review was superseded, so the latest supersession is kept whatever its trigger date', () => {
+    const decisionId = id(960);
+    const supersededAt = (index: number) => `2026-06-${String(index + 1).padStart(2, '0')}T09:00:00Z`;
+    // Review 3 was triggered long ago and superseded last; the others were triggered later but superseded earlier.
+    const reviews = Array.from({ length: 25 }, (_, index) => makeReview(decisionId, {
+      id: id(2000 + index),
+      state: 'superseded',
+      supersededBy: { id: sourceA, revision: 4 },
+      supersededReason: 'Premise returned within condition',
+      supersededAt: index === 3 ? '2026-06-30T09:00:00Z' : supersededAt(index),
+      entries: [{ triggeringRevision: { id: sourceA, revision: 3 }, reason: 'Condition violated',
+        recordedAt: index === 3 ? '2026-04-01T09:00:00Z' : `2026-05-${String(index + 1).padStart(2, '0')}T09:00:00Z` }],
+    }));
+    const view = buildHandoff({
+      scopeFiltered: true, projectScope, decisions: [makeDecision({ id: decisionId })], reviews: [...reviews].reverse(),
+    });
+    expect(view.recentChanges).toHaveLength(RECENT_CHANGES_LIMIT);
+    expect(view.recentChanges[0]!.id).toBe(reviews[3]!.id);
+    const expected = [reviews[3]!, ...reviews.filter((_, index) => index !== 3).reverse()].slice(0, RECENT_CHANGES_LIMIT).map(review => review.id);
+    expect(view.recentChanges.map(review => review.id)).toEqual(expected);
+    expect(handoffResultSchema.parse(toHandoffResult(view)).recentChanges![0]!.id).toBe(reviews[3]!.id);
   });
 
   it('does not treat a reassignment entry as a changed premise', () => {

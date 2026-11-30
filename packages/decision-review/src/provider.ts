@@ -78,8 +78,8 @@ export function createDecisionReviewProvider(storage: MemoryViewStorage, scan: (
       scan(JSON.parse(JSON.stringify(action)) as JsonValue);
       const review = (await storage.listReviews(context, {})).find(item => item.id === id);
       if (!review) throw new MemoryError('NOT_FOUND');
-      // Only the current owner resolves or reassigns. Anyone else gets the answer for a missing review.
-      if ((action.type === 'resolve' || action.type === 'reassign') && review.owner !== context.assignment.subject) throw new MemoryError('NOT_FOUND');
+      // Only the current owner acknowledges, resolves or reassigns. Anyone else gets the answer for a missing review.
+      if (review.owner !== context.assignment.subject) throw new MemoryError('NOT_FOUND');
       const updated = applyReviewAction(review, action, { subject: context.assignment.subject, recordedAt: now() });
       if (action.type !== 'resolve') return storage.updateReview(context, updated, review.state);
       const decision = await storage.readDecisionForReview(context, review.id);
@@ -104,7 +104,15 @@ export async function reviewCapture(storage: MemoryViewStorage, context: Operati
   const lineage = await storage.readClaimLineage(context);
   // M2 will replace unbounded reconciliation reads and quadratic scans.
   const current = await storage.queryClaims(context);
-  const changes = await Promise.all(current.map(async claim => ({
+  // A rejected claim is never current, but rejecting a premise a decision cited is itself a change the owner must see.
+  const latestRevision = new Map<string, ActiveClaim>();
+  for (const claim of lineage) {
+    if (!('type' in claim)) continue;
+    const seen = latestRevision.get(claim.id);
+    if (!seen || claim.revision > seen.revision) latestRevision.set(claim.id, claim);
+  }
+  const rejected = [...latestRevision.values()].filter(claim => claim.trustStatus === 'rejected');
+  const changes = await Promise.all([...current, ...rejected].map(async claim => ({
     claim, sequence: await claimSequence(storage, context, claim),
   })));
   changes.sort((a, b) => a.sequence - b.sequence || a.claim.id.localeCompare(b.claim.id));
@@ -123,8 +131,12 @@ export async function reviewCapture(storage: MemoryViewStorage, context: Operati
     for (const { claim, sequence } of changes) {
       if (sequence <= decisionSequence) continue;
       const dependency = decision.evidenceRefs.some(premise => {
-        if (premise.id === claim.id && premise.revision < claim.revision) return true;
         const original = lineage.find(item => item.id === premise.id && item.revision === premise.revision);
+        if (premise.id === claim.id && premise.revision < claim.revision) {
+          // Confirming a cited proposal changes only who vouches for it, not what it says. A rejection or any other change is material.
+          return !(original && 'type' in original && original.trustStatus === 'proposed' && claim.trustStatus === 'confirmed'
+            && claimCellKey(original) === claimCellKey(claim) && claimMeasurementKey(original) === claimMeasurementKey(claim));
+        }
         return original && 'type' in original && original.trustStatus === 'confirmed' &&
           claim.trustStatus === 'confirmed' && claim.conflicted && original.evidence.id !== claim.evidence.id &&
           claimCellKey(original) === claimCellKey(claim) && claimMeasurementKey(original) !== claimMeasurementKey(claim);
@@ -132,7 +144,8 @@ export async function reviewCapture(storage: MemoryViewStorage, context: Operati
       if (evaluation ? !evaluation.premiseClaims.some(premise => premise.id === claim.id && premise.revision === claim.revision) : !dependency) continue;
       const triggeringRevision = { id: claim.id, revision: claim.revision };
       const transition = reduceReviewLifecycle(decision, existing, {
-        triggeringRevision, recordedAt: claim.recordedAt, trustStatus: claim.trustStatus,
+        // The review clock starts when a person vouched for or rejected the claim, not when it was first proposed.
+        triggeringRevision, recordedAt: claim.confirmedAt ?? claim.recordedAt, trustStatus: claim.trustStatus,
         ...(evaluation ? { evaluation } : { materialChange: dependency }),
       }, history);
       if (!transition.review || transition.action === 'no-op') continue;

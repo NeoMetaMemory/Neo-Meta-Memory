@@ -210,12 +210,14 @@ export const reviewSchema = z.object({
   outcome: reviewOutcomeSchema.optional(),
   supersededBy: recordRefSchema.optional(),
   supersededReason: text.optional(),
+  /** When the superseding revision took effect; handoff orders recent changes by it. Absent on reviews superseded before it was recorded. */
+  supersededAt: timestamp.optional(),
   entries: z.array(reviewEntrySchema),
   owner: identifierSchema,
   escalationLevel: z.number().int().nonnegative(),
   deadline: timestamp,
 }).strict().refine(review => (review.state === 'resolved') === (review.outcome !== undefined), 'Only resolved reviews have an outcome')
-  .refine(review => review.state === 'superseded' || (review.supersededBy === undefined && review.supersededReason === undefined), 'Only superseded reviews carry supersession metadata')
+  .refine(review => review.state === 'superseded' || (review.supersededBy === undefined && review.supersededReason === undefined && review.supersededAt === undefined), 'Only superseded reviews carry supersession metadata')
   .refine(review => new Set(review.entries.map(entry => JSON.stringify([
     entry.triggeringRevision.id, entry.triggeringRevision.revision,
   ]))).size === review.entries.length, 'Duplicate triggering revision');

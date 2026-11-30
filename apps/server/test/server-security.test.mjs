@@ -131,6 +131,12 @@ test('F4: with a verifying token a malformed body is a 400, without one it is th
         assert.equal(lacking.status, 404, `${reviewPath}: ${name}`);
         assert.equal(lacking.text, unauthenticated.text);
         const reviewAuthed = await post(tokenA, body, { path: reviewPath });
+        if (reviewPath === '/v1/confirm-claim') {
+          // tokenA is an agent role. Only a person may confirm, so an agent is not told its body is malformed.
+          assert.equal(reviewAuthed.status, 404, `${reviewPath}: ${name}`);
+          assert.equal(reviewAuthed.text, unauthenticated.text);
+          continue;
+        }
         assert.equal(reviewAuthed.status, 400, `${reviewPath}: ${name}`);
         assert.equal(JSON.parse(reviewAuthed.text).error.code, 'INVALID');
       }

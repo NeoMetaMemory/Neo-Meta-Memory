@@ -797,7 +797,7 @@
     "/v1/update-review": {
       "post": {
         "operationId": "updateReview",
-        "description": "Acknowledges, resolves or reassigns a review. Only the current owner may resolve or reassign it; any other caller gets NOT_FOUND. A reassignment resets the review to open and records who reassigned it, to whom and when. It never changes the decision status.",
+        "description": "Acknowledges, resolves or reassigns a review. Only the current owner may acknowledge, resolve or reassign it; any other caller gets NOT_FOUND, exactly as for a missing review. A reassignment resets the review to open and records who reassigned it, to whom and when. It never changes the decision status.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2164,6 +2164,9 @@
           },
           "supersededReason": {
             "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+          },
+          "supersededAt": {
+            "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
           },
           "entries": {
             "type": "array",

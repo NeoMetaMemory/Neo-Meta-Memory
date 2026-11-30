@@ -477,4 +477,104 @@ describe('NMM-17 review lifecycle completion (M2)', () => {
     await expect(provider.updateReview(bobCtx, created.id, { type: 'reassign', owner: 'owner-alice' })).rejects.toMatchObject({ code: 'CONFLICT' });
     expect(() => applyReviewAction(resolved, { type: 'reassign', owner: 'owner-alice' })).toThrow();
   });
+
+  it('only the owner acknowledges: anyone else gets the answer for a missing review and the state stays open', async () => {
+    const storage = new InMemoryReviewStorage();
+    const provider = createDecisionReviewProvider(storage, () => undefined, () => '2026-05-05T10:00:00Z');
+    const aliceCtx = makeContext('owner-alice');
+    const bobCtx = makeContext('supervisor-bob', ['review']);
+    const sourceId = randomUUID();
+    const claimId = randomUUID();
+    storage.addSource(makeSource(sourceId, 1, 9, '2026-05-02T09:00:00Z'), [makeClaim(claimId, 1, sourceId, 1, 9, '2026-05-02T09:00:00Z', 'confirmed')]);
+    const decision = await provider.recordDecision(aliceCtx, { owner: 'owner-alice', evidenceRefs: [{ id: claimId, revision: 1 }],
+      condition: baseCondition, alternatives: ['Pause'], action: 'Repeat' });
+    const created = await storage.createReview(aliceCtx, reduceReviewLifecycle(decision, null, { triggeringRevision: { id: claimId, revision: 1 },
+      recordedAt: '2026-05-03T09:00:00Z', trustStatus: 'confirmed', evaluation: evaluateCondition(baseCondition, storage.claims) }, []).review!);
+
+    const missing = await provider.updateReview(bobCtx, randomUUID(), { type: 'acknowledge' }).catch(error => error);
+    const denied = await provider.updateReview(bobCtx, created.id, { type: 'acknowledge' }).catch(error => error);
+    expect(missing).toMatchObject({ code: 'NOT_FOUND' });
+    expect(denied).toMatchObject({ code: 'NOT_FOUND', message: missing.message });
+    expect(storage.reviews.get(created.id)).toMatchObject({ owner: 'owner-alice', state: 'open' });
+    expect(await provider.updateReview(aliceCtx, created.id, { type: 'acknowledge' })).toMatchObject({ state: 'acknowledged' });
+  });
+
+  it('starts the review clock at the confirmation, not at the proposal', async () => {
+    const storage = new InMemoryReviewStorage();
+    let clock = '2026-05-02T09:30:00Z';
+    const provider = createDecisionReviewProvider(storage, () => undefined, () => clock);
+    const ctx = makeContext('owner-alice');
+    const sysSource = randomUUID();
+    const sysClaim = randomUUID();
+    storage.addSource(makeSource(sysSource, 1, 12, '2026-05-01T09:00:00Z'), [makeClaim(sysClaim, 1, sysSource, 1, 12, '2026-05-01T09:00:00Z', 'confirmed')]);
+    await provider.recordDecision(ctx, { owner: 'owner-alice', evidenceRefs: [{ id: sysClaim, revision: 1 }], condition: baseCondition,
+      alternatives: ['Pause'], action: 'Repeat campaign' });
+    const propSource = randomUUID();
+    const propClaim = randomUUID();
+    storage.addSource(makeSource(propSource, 1, 8, '2026-05-02T09:00:00Z', 'agent'),
+      [makeClaim(propClaim, 1, propSource, 1, 8, '2026-05-02T09:00:00Z', 'proposed')]);
+
+    // A person confirms the proposal 18 days after it was made.
+    clock = '2026-05-20T10:00:00Z';
+    const confirmed = await provider.confirmClaim(ctx, propClaim, 'confirm');
+    expect(confirmed).toMatchObject({ recordedAt: '2026-05-02T09:00:00Z', confirmedAt: '2026-05-20T10:00:00Z' });
+    clock = '2026-05-20T10:05:00Z';
+    await reviewCapture(storage, ctx, { id: propSource, revision: 1 });
+    const [review] = await provider.listReviews(ctx, { state: 'open' });
+    expect(review!.deadline).toBe('2026-05-21T10:00:00Z');
+    expect(review!.entries).toHaveLength(1);
+    expect(review!.entries[0]).toMatchObject({ triggeringRevision: { id: propClaim, revision: 2 }, recordedAt: '2026-05-20T10:00:00Z' });
+  });
+
+  describe('a cited claim that is confirmed or rejected', () => {
+    async function citing(proposed: number) {
+      const storage = new InMemoryReviewStorage();
+      let clock = '2026-05-03T09:00:00Z';
+      const provider = createDecisionReviewProvider(storage, () => undefined, () => clock);
+      const ctx = makeContext('owner-alice');
+      const source = randomUUID();
+      const claim = randomUUID();
+      storage.addSource(makeSource(source, 1, proposed, '2026-05-02T09:00:00Z', 'agent'),
+        [makeClaim(claim, 1, source, 1, proposed, '2026-05-02T09:00:00Z', 'proposed')]);
+      // No condition: the decision depends on the cited claim itself.
+      const decision = await provider.recordDecision(ctx, { owner: 'owner-alice', evidenceRefs: [{ id: claim, revision: 1 }],
+        alternatives: ['Pause'], action: 'Repeat campaign' });
+      clock = '2026-05-04T09:00:00Z';
+      return { storage, provider, ctx, source, claim, decision };
+    }
+
+    it('opens no review when it is confirmed with its value unchanged', async () => {
+      const { storage, provider, ctx, source, claim } = await citing(8);
+      expect(await provider.confirmClaim(ctx, claim, 'confirm')).toMatchObject({ revision: 2, trustStatus: 'confirmed', value: 8 });
+      await reviewCapture(storage, ctx, { id: source, revision: 1 });
+      expect(await provider.listReviews(ctx, {})).toEqual([]);
+    });
+
+    it('opens a review when it is rejected', async () => {
+      const { storage, provider, ctx, source, claim, decision } = await citing(8);
+      expect(await provider.confirmClaim(ctx, claim, 'reject')).toMatchObject({ revision: 2, trustStatus: 'rejected' });
+      await reviewCapture(storage, ctx, { id: source, revision: 1 });
+      await reviewCapture(storage, ctx, { id: source, revision: 1 });
+      const reviews = await provider.listReviews(ctx, {});
+      expect(reviews).toHaveLength(1);
+      expect(reviews[0]).toMatchObject({ decisionId: decision.id, state: 'open', owner: 'owner-alice', deadline: '2026-05-05T09:00:00Z' });
+      expect(reviews[0]!.entries).toEqual([expect.objectContaining({ triggeringRevision: { id: claim, revision: 2 }, recordedAt: '2026-05-04T09:00:00Z' })]);
+      // Only the owner's resolution changes the decision. A review never runs the business action.
+      expect(storage.decisions).toHaveLength(1);
+      expect(storage.decisions[0]!.status).toBe('approved');
+    });
+
+    it('still opens a review when a later revision of the cited claim changes its value', async () => {
+      const { storage, provider, ctx, source, claim, decision } = await citing(8);
+      await provider.confirmClaim(ctx, claim, 'confirm');
+      storage.addSource(makeSource(source, 2, 9, '2026-05-06T09:00:00Z', 'agent'),
+        [makeClaim(claim, 3, source, 2, 9, '2026-05-06T09:00:00Z', 'confirmed', { id: claim, revision: 2 })]);
+      storage.sequences.set(`claim:${claim}:3`, 99);
+      await reviewCapture(storage, ctx, { id: source, revision: 2 });
+      const reviews = await provider.listReviews(ctx, {});
+      expect(reviews).toHaveLength(1);
+      expect(reviews[0]).toMatchObject({ decisionId: decision.id });
+      expect(reviews[0]!.entries.map(entry => entry.triggeringRevision)).toEqual([{ id: claim, revision: 3 }]);
+    });
+  });
 });

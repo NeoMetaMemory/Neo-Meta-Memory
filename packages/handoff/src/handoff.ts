@@ -489,9 +489,14 @@ function parseAndSelectReviews(rawReviews: readonly unknown[]): {
   const openReviews = sortReviewsDeterministically(
     allReviews.filter(review => review.state === 'open' || review.state === 'acknowledged'),
   );
-  const supersededReviews = sortReviewsDeterministically(
-    allReviews.filter(review => review.state === 'superseded'),
-  );
+  // Recent changes are ordered by when each review was superseded, not by when it was last triggered.
+  const supersededReviews = [...allReviews.filter(review => review.state === 'superseded')].sort((left, right) => {
+    const timeCmp = compareTimestamps(
+      right.supersededAt ?? right.entries.at(-1)?.recordedAt ?? right.deadline,
+      left.supersededAt ?? left.entries.at(-1)?.recordedAt ?? left.deadline,
+    );
+    return timeCmp !== 0 ? timeCmp : compareStringsLex(left.id, right.id);
+  });
 
   return { allReviews, openReviews, supersededReviews };
 }

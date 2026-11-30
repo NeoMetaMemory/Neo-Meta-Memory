@@ -198,7 +198,7 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     'memory_update_review',
     {
       title: 'Update review',
-      description: `Acknowledge, resolve, or reassign a decision review. ${UNTRUSTED_DATA_NOTICE}`,
+      description: `Acknowledge, resolve, or reassign a decision review. Only the review's current owner may do any of these; anyone else gets NOT_FOUND. ${UNTRUSTED_DATA_NOTICE}`,
       inputSchema: updateReviewRequestSchema,
       outputSchema: unwrapZodObject(reviewSchema),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },

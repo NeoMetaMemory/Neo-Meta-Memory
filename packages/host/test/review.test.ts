@@ -92,6 +92,45 @@ describe('host claim confirmation', () => {
     } finally { log.mockRestore(); fail.mockRestore(); }
   });
 
+  it('R8 a different person repeating a confirmation gets CONFLICT and nothing re-triggers', async () => {
+    await host.registry.capture(reporter, report());
+    await decide();
+    clock = '2026-05-02T09:00:00Z';
+    await host.registry.capture(worker, proposal(8));
+    const proposed = (await host.storage.queryClaims(reporter)).find(claim => claim.trustStatus === 'proposed')!;
+    clock = '2026-05-03T09:00:00Z';
+    const confirmed = await host.registry.confirmClaim(person(), proposed.id, 'confirm');
+    const reviews = await host.storage.listReviews(reporter);
+    const lineage = await host.storage.readClaimLineage(reporter);
+    const other = context(scope, 'colleague', 'human', ['read', 'review']);
+    await expect(host.registry.confirmClaim(other, proposed.id, 'confirm')).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(await host.storage.readClaimLineage(reporter)).toEqual(lineage);
+    expect(await host.storage.listReviews(reporter)).toEqual(reviews);
+    // The person who confirmed may still repeat it.
+    expect(await host.registry.confirmClaim(person(), proposed.id, 'confirm')).toEqual(confirmed);
+  });
+
+  it('R9 confirming a cited proposal opens no review, and rejecting one opens exactly one, on the confirmation clock', async () => {
+    const draft = async (value: number) => {
+      await host.registry.capture(worker, proposal(value));
+      const claim = (await host.storage.queryClaims(reporter)).filter(item => item.trustStatus === 'proposed' && item.value === value)[0]!;
+      await host.registry.recordDecision(reporter, { owner: reporter.assignment.subject, action: 'Repeat campaign',
+        alternatives: ['Pause'], evidenceRefs: [{ id: claim.id, revision: claim.revision }] });
+      return claim;
+    };
+    clock = '2026-05-02T09:00:00Z';
+    const confirmedOne = await draft(8);
+    const rejectedOne = await draft(7);
+    clock = '2026-05-20T10:00:00Z';
+    await host.registry.confirmClaim(person(), confirmedOne.id, 'confirm');
+    expect(await host.storage.listReviews(reporter)).toEqual([]);
+    await host.registry.confirmClaim(person(), rejectedOne.id, 'reject');
+    const reviews = await host.storage.listReviews(reporter);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]).toMatchObject({ state: 'open', deadline: '2026-05-21T10:00:00Z' });
+    expect(reviews[0]!.entries).toEqual([expect.objectContaining({ triggeringRevision: { id: rejectedOne.id, revision: 2 }, recordedAt: '2026-05-20T10:00:00Z' })]);
+  });
+
   it('R6 a late confirmation of an older proposal does not outrank a newer system-of-record value', async () => {
     clock = '2026-05-01T09:00:00Z';
     await host.registry.capture(worker, proposal(8));

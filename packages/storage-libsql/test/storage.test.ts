@@ -652,7 +652,7 @@ describe('encrypted libSQL storage', () => {
     const first = await capture();
     const { review } = await decisionAndReview(first);
     const { review: openReview } = await decisionAndReview(first, 'another condition');
-    await store.updateReview(ctx, { ...review, state: 'acknowledged' }, 'open');
+    await store.updateReview({ ...ctx, assignment: { ...ctx.assignment, subject: 'owner' } }, { ...review, state: 'acknowledged' }, 'open');
     const client = rawClient();
     try {
       const before = (await client.execute("SELECT id,json_extract(body,'$.conditionKey') AS key FROM reviews ORDER BY id")).rows;
@@ -694,7 +694,7 @@ describe('encrypted libSQL storage', () => {
       entries: [{ triggeringRevision: next.event.recordRef, reason: 'new trigger', recordedAt: now }] });
     expect(fresh.id).not.toBe(merged.id);
     expect(fresh.condition).toEqual(decision.condition);
-    const acknowledged = await store.updateReview(ctx, { ...fresh, state: 'acknowledged' }, 'open');
+    const acknowledged = await store.updateReview({ ...ctx, assignment: { ...ctx.assignment, subject: 'owner' } }, { ...fresh, state: 'acknowledged' }, 'open');
     expect(acknowledged.state).toBe('acknowledged');
   });
 
@@ -962,7 +962,7 @@ describe('encrypted libSQL storage', () => {
   });
 
   describe('review reassignment', () => {
-    async function acknowledgedReview() {
+    async function openReview() {
       const first = await capture(9);
       const condition: Condition = { metric: 'inquiries', subject: 'campaign', operator: '>=', value: 10, units: 'count', period, aggregation: 'latest' };
       const decision: Decision = { id: randomUUID(), revision: 1, scope: ctx.scope, recordedAt: now, owner: 'owner', status: 'approved',
@@ -970,7 +970,11 @@ describe('encrypted libSQL storage', () => {
       await store.recordDecision(ctx, decision);
       const review = await store.createReview(ctx, { id: randomUUID(), scope: ctx.scope, decisionId: decision.id, condition, state: 'open',
         entries: [{ triggeringRevision: first.event.recordRef, reason: 'violated (9)', recordedAt: now }], owner: 'owner', escalationLevel: 0, deadline: now });
-      const acknowledged = await store.updateReview(ctx, { ...review, state: 'acknowledged' }, 'open');
+      return { first, condition, decision, review };
+    }
+    async function acknowledgedReview() {
+      const { first, condition, decision, review } = await openReview();
+      const acknowledged = await store.updateReview(asOwner('owner'), { ...review, state: 'acknowledged' }, 'open');
       const reassignment = { from: 'owner', to: 'bob', by: 'owner' };
       const handover = { ...acknowledged, state: 'open' as const, owner: 'bob', entries: [...acknowledged.entries, {
         triggeringRevision: { id: review.id, revision: 1 }, reason: 'Reassigned from owner to bob by owner', recordedAt: now, reassignment }] };
@@ -997,6 +1001,36 @@ describe('encrypted libSQL storage', () => {
       await expect(store.updateReview(asOwner('owner'), { ...reassigned, owner: 'owner', entries: [...reassigned.entries, { ...handover.entries.at(-1)!,
         triggeringRevision: { id: acknowledged.id, revision: 2 }, reassignment: { from: 'bob', to: 'owner', by: 'owner' } }] }, 'open'))
         .rejects.toMatchObject({ code: 'NOT_FOUND' });
+    });
+
+    it('lets only the owner acknowledge, answers anyone else as for a missing review, and still lets reconciliation append as a non-owner', async () => {
+      const { review } = await openReview();
+      const missing = await store.updateReview(asOwner('owner'), { ...review, id: randomUUID(), state: 'acknowledged' }, 'open').catch(error => error);
+      expect(missing).toMatchObject({ code: 'NOT_FOUND' });
+      for (const subject of ['mallory', 'test actor']) {
+        const denied = await store.updateReview(asOwner(subject), { ...review, state: 'acknowledged' }, 'open').catch(error => error);
+        expect(denied).toMatchObject({ code: 'NOT_FOUND', message: missing.message });
+      }
+      expect(await store.listReviews(ctx)).toEqual([review]);
+
+      // The reconcile path updates an open review as a non-owner. It appends and never acknowledges.
+      const second = await capture(8);
+      const appended = await store.updateReview(asOwner('mallory'), { ...review, entries: [...review.entries,
+        { triggeringRevision: second.event.recordRef, reason: 'violated (8)', recordedAt: now }] }, 'open');
+      expect(appended).toMatchObject({ state: 'open' });
+      expect(appended.entries).toHaveLength(2);
+      expect(await store.updateReview(asOwner('owner'), { ...appended, state: 'acknowledged' }, 'open')).toMatchObject({ state: 'acknowledged' });
+    });
+
+    it('tells the outbox consumers when a reassignment commits', async () => {
+      const { handover } = await acknowledgedReview();
+      const notified: unknown[] = [];
+      const watched = new LibsqlStorage(directory, { onOutboxCommit: scope => notified.push(scope) });
+      connections.push(watched);
+      await expect(watched.updateReview(asOwner('mallory'), handover, 'acknowledged')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(notified).toEqual([]);
+      await watched.updateReview(asOwner('owner'), handover, 'acknowledged');
+      expect(notified).toEqual([ctx.scope]);
     });
 
     it('refuses an owner change that is not a recorded handover by the caller', async () => {
@@ -1067,13 +1101,55 @@ describe('encrypted libSQL storage', () => {
       await expect(store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', confirmedAt)).rejects.toMatchObject({ code: 'CONFLICT' });
     });
 
-    it('repeating the same verdict returns the revision already written', async () => {
+    it('repeating the same verdict as the same person returns the revision already written', async () => {
       const { claim: proposed } = await propose(agentCtx());
       const first = await store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', confirmedAt);
-      const again = await store.confirmClaim(reviewerCtx('another person'), proposed.id, 'confirm', '2026-11-29T10:00:00Z');
-      expect(again).toEqual(first);
+      // A retry arrives on a fresh assignment for the same subject, and on the same assignment.
+      expect(await store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', '2026-11-29T10:00:00Z')).toEqual(first);
+      const sameAssignment = { ...reviewerCtx('renamed person'), assignment: { ...reviewerCtx('renamed person').assignment, id: first.author.assignmentId } };
+      expect(await store.confirmClaim(sameAssignment, proposed.id, 'confirm', '2026-11-29T10:00:00Z')).toEqual(first);
       expect(await store.readClaimLineage(ctx)).toHaveLength(2);
       expect((await store.readOutbox(ctx, 'worker')).filter(event => event.type === 'claim.confirmed')).toHaveLength(1);
+    });
+
+    it('a different person repeating a verdict gets CONFLICT, and nothing is written or announced', async () => {
+      const { claim: proposed } = await propose(agentCtx());
+      await store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', confirmedAt);
+      const notified: unknown[] = [];
+      const watched = new LibsqlStorage(directory, { onOutboxCommit: scope => notified.push(scope) });
+      connections.push(watched);
+      await expect(watched.confirmClaim(reviewerCtx('another person'), proposed.id, 'confirm', '2026-11-29T10:00:00Z')).rejects.toMatchObject({ code: 'CONFLICT' });
+      expect(await store.readClaimLineage(ctx)).toHaveLength(2);
+      expect((await store.readOutbox(ctx, 'worker')).filter(event => event.type === 'claim.confirmed')).toHaveLength(1);
+      expect(notified).toEqual([]);
+    });
+
+    it('tells the outbox consumers when a confirmation commits, and not when it is only repeated', async () => {
+      const { claim: proposed } = await propose(agentCtx());
+      const notified: unknown[] = [];
+      const watched = new LibsqlStorage(directory, { onOutboxCommit: scope => notified.push(scope) });
+      connections.push(watched);
+      await watched.confirmClaim(reviewerCtx(), proposed.id, 'confirm', confirmedAt);
+      expect(notified).toEqual([ctx.scope]);
+      await watched.confirmClaim(reviewerCtx(), proposed.id, 'confirm', confirmedAt);
+      expect(notified).toEqual([ctx.scope]);
+    });
+
+    it('starts the clock of a superseding trigger at the confirmation, not at the proposal', async () => {
+      const first = await capture(9);
+      const condition: Condition = { metric: 'inquiries', subject: 'campaign', operator: '>=', value: 10, units: 'count', period, aggregation: 'latest' };
+      const decision: Decision = { id: randomUUID(), revision: 1, scope: ctx.scope, recordedAt: now, owner: 'owner', status: 'approved',
+        action: 'repeat', alternatives: [], evidenceRefs: [{ id: first.claim.id, revision: 1 }], condition };
+      await store.recordDecision(ctx, decision);
+      const review = await store.createReview(ctx, { id: randomUUID(), scope: ctx.scope, decisionId: decision.id, condition, state: 'open',
+        entries: [{ triggeringRevision: first.event.recordRef, reason: 'violated (9)', recordedAt: now }], owner: 'owner', escalationLevel: 0, deadline: now });
+      const { claim: proposed } = await propose(agentCtx(), 12);
+      const lateConfirmation = '2026-12-17T08:00:00Z';
+      const confirmed = await store.confirmClaim(reviewerCtx(), proposed.id, 'confirm', lateConfirmation);
+      const superseded = await store.updateReview({ ...ctx, assignment: { ...ctx.assignment, subject: 'owner' } },
+        { ...review, state: 'superseded', supersededBy: { id: confirmed.id, revision: confirmed.revision }, supersededReason: 'Premise returned within condition' }, 'open');
+      expect(superseded.supersededAt).toBe(lateConfirmation);
+      expect((await store.listReviews(ctx, { state: 'superseded' }))[0]!.supersededAt).toBe(lateConfirmation);
     });
 
     it('only a person who did not write the claim may confirm it', async () => {

@@ -214,7 +214,11 @@ test('T9 uniform rejection across MCP and HTTP and valid narrowed grant', async 
         assert.deepEqual(await httpConfirm(badToken, payload), missingClaim);
       }
     }
-    const invalidConfirm = await httpConfirm(a.token, { claimId: 'not-a-uuid', verdict: 'bogus' });
+    // An agent holding `review` is not a person: a malformed body gets the very answer a valid one does.
+    assert.deepEqual(await httpConfirm(a.token, { claimId: 'not-a-uuid', verdict: 'bogus' }), missingClaim);
+    assert.deepEqual(await httpConfirm(a.token, { claimId: 'not-a-uuid', verdict: 'bogus', scope }), missingClaim);
+    const person = f.issue(scope, 'maria', ['read', 'review'], { role: 'human' });
+    const invalidConfirm = await httpConfirm(person, { claimId: 'not-a-uuid', verdict: 'bogus' });
     assert.equal(invalidConfirm.status, 400);
     assert.equal(JSON.parse(invalidConfirm.text).error.code, 'INVALID');
   } finally {

@@ -7,7 +7,7 @@ import { describe, test } from 'node:test';
 import { issueAssignment } from '@nmm/auth';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createMcpServer, createMemoryRuntime, startServer } from '../dist/index.js';
+import { createMcpServer, createMemoryRuntime, isWrappedUntrustedContent, startServer } from '../dist/index.js';
 import { reportA, reportB, reportInput, task, owner, condition, outcomeRef } from '../../cli/dist/fixture.js';
 import { assertWrappedOnly, cleanupDir, runCli } from './helpers.mjs';
 
@@ -233,12 +233,13 @@ describe('T12 supersede and review lifecycle completion', () => {
       assert.equal(rejected.json.trustStatus, 'rejected');
       assert.equal(rejected.json.value, 9);
 
-      // A review-only person sees refs and trust status, not the value. Repeating the verdict is idempotent.
-      const repeat = await post('/v1/confirm-claim', reviewOnlyToken, { claimId: pending1.claimRef.id, verdict: 'reject' });
+      // The person who gave the verdict may repeat it; it is idempotent. A different person repeating it is a conflict.
+      const repeat = await post('/v1/confirm-claim', supervisorToken, { claimId: pending1.claimRef.id, verdict: 'reject' });
       assert.equal(repeat.status, 200);
       assert.equal(repeat.json.revision, 2);
       assert.equal(repeat.json.trustStatus, 'rejected');
-      assert.ok(!('value' in repeat.json));
+      assert.deepEqual(repeat.json, rejected.json);
+      assert.equal((await post('/v1/confirm-claim', reviewOnlyToken, { claimId: pending1.claimRef.id, verdict: 'reject' })).status, 409);
       assert.equal((await post('/v1/confirm-claim', supervisorToken, { claimId: pending1.claimRef.id, verdict: 'confirm' })).status, 409);
 
       const queueAfterReject = await post('/v1/list-reviews', supervisorToken, { includePendingPremises: true });
@@ -257,13 +258,18 @@ describe('T12 supersede and review lifecycle completion', () => {
       assert.equal(queue2.json.pendingPremises.length, 1);
       const pending2 = queue2.json.pendingPremises[0];
 
-      const confirmed = await post('/v1/confirm-claim', supervisorToken, {
+      // A review-only person sees refs and trust status, not the value, and the source text that is shown stays wrapped.
+      const confirmed = await post('/v1/confirm-claim', reviewOnlyToken, {
         claimId: pending2.claimRef.id,
         verdict: 'confirm',
       });
       assert.equal(confirmed.status, 200);
       assert.equal(confirmed.json.revision, 2);
       assert.equal(confirmed.json.trustStatus, 'confirmed');
+      assert.ok(!('value' in confirmed.json));
+      for (const text of [confirmed.json.metric, confirmed.json.subject, confirmed.json.evidence.locator]) {
+        assert.ok(isWrappedUntrustedContent(text), 'source text must stay wrapped: ' + text);
+      }
 
       const queueAfterConfirm = await post('/v1/list-reviews', supervisorToken, { includePendingPremises: true });
       assert.equal(queueAfterConfirm.json.pendingPremises.length, 0);
@@ -276,7 +282,7 @@ describe('T12 supersede and review lifecycle completion', () => {
       const mine = { reviewId: review.id, action: { type: 'reassign', owner: 'supervisor-bob' } };
       const unknown = await post('/v1/update-review', supervisorToken, { ...mine, reviewId: randomUUID() });
       assert.equal(unknown.status, 404);
-      for (const action of [mine.action, { type: 'resolve', outcome: 'cancel' }]) {
+      for (const action of [mine.action, { type: 'resolve', outcome: 'cancel' }, { type: 'acknowledge' }]) {
         const taken = await post('/v1/update-review', supervisorToken, { reviewId: review.id, action });
         assert.equal(taken.status, 404);
         assert.deepEqual(taken.json, unknown.json);

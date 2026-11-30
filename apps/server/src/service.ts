@@ -70,6 +70,10 @@ export type UntrustedFormatter = (text: string, source: UntrustedSource) => stri
 /** True if the text is empty or consists solely of blocks produced by the untrusted formatter. */
 export type WrappedContextCheck = (text: string) => boolean;
 
+/** Roles that confer a person's authorship; the same set storage uses to decide who may confirm a claim. */
+const PERSON_ROLES: readonly string[] = ['human', 'person'];
+const PERSON_ONLY_OPERATIONS: ReadonlySet<ServerOperationName> = new Set(['confirmClaim']);
+
 function rawScopeOf(input: unknown): unknown {
   if (input && typeof input === 'object' && !Array.isArray(input) && 'scope' in input) {
     return (input as { scope?: unknown }).scope;
@@ -121,7 +125,8 @@ export class MemoryService {
     if (this.closed || typeof token !== 'string' || !token.trim()) return false;
     for (const grant of OPERATION_GRANTS[operation]) {
       try {
-        await this.authorizer.verifyOwnScope(token.trim(), grant);
+        const { assignment } = await this.authorizer.verifyOwnScope(token.trim(), grant);
+        if (PERSON_ONLY_OPERATIONS.has(operation) && !PERSON_ROLES.includes(assignment.role)) continue;
         return true;
       } catch {
         // Try the next grant; every failure is the same answer.
@@ -171,6 +176,14 @@ export class MemoryService {
     if (!target) throw new MemoryError('NOT_FOUND');
     const assignment = await this.authorizer.verify(bearer, operation, target);
     return { assignment, scope: target };
+  }
+
+  /** Grant and person check, before anything in the request body is read. Every failure is the same answer. */
+  private async requirePerson(token: string | undefined): Promise<void> {
+    if (this.closed) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Server is shutting down');
+    if (typeof token !== 'string' || !token.trim()) throw new MemoryError('NOT_FOUND');
+    const { assignment } = await this.authorizer.verifyOwnScope(token.trim(), 'review');
+    if (!PERSON_ROLES.includes(assignment.role)) throw new MemoryError('NOT_FOUND');
   }
 
   private parseProjectId(value: unknown): string {
@@ -248,9 +261,13 @@ export class MemoryService {
 
   private renderReview(review: Review): Review {
     const wrap = (text: string) => this.formatUntrusted(text, { id: review.id, scope: review.scope, sourceKind: 'review' });
-    return { ...review, entries: review.entries.map(entry => ({ ...entry,
-      reason: this.formatUntrusted(entry.reason, { ...entry.triggeringRevision, scope: review.scope,
-        sourceKind: 'review_trigger', recordedAt: entry.recordedAt }) })),
+    // A reassignment points at its own review, not at a source, so it carries no source provenance of its own.
+    return { ...review, entries: review.entries.map(entry => entry.reassignment
+      ? { ...entry, reason: wrap(entry.reason),
+        reassignment: { from: wrap(entry.reassignment.from), to: wrap(entry.reassignment.to), by: wrap(entry.reassignment.by) } }
+      : { ...entry,
+        reason: this.formatUntrusted(entry.reason, { ...entry.triggeringRevision, scope: review.scope,
+          sourceKind: 'review_trigger', recordedAt: entry.recordedAt }) }),
       ...(review.condition ? { condition: this.renderCondition(review.condition, wrap) } : {}),
       ...(review.supersededReason !== undefined ? { supersededReason: wrap(review.supersededReason) } : {}) };
   }
@@ -285,12 +302,15 @@ export class MemoryService {
   }
 
   private renderClaim(claim: ActiveClaim, withValue: boolean): ReviewedClaimView {
-    const { value, ...refs } = claim;
-    if (!withValue) return refs;
+    const { value, ...rest } = claim;
     const wrap = (text: string) => this.formatUntrusted(text, {
       id: claim.evidence.id, revision: claim.evidence.revision, scope: claim.scope,
       sourceKind: 'claim', recordedAt: claim.recordedAt,
     });
+    // The metric, subject and locator come from the source, so they are wrapped whether or not the value is shown.
+    const refs = { ...rest, metric: wrap(claim.metric), subject: wrap(claim.subject),
+      evidence: { ...claim.evidence, locator: wrap(claim.evidence.locator) } };
+    if (!withValue) return refs;
     return { ...refs, value: this.renderJsonStrings(value, wrap) };
   }
 
@@ -470,6 +490,8 @@ export class MemoryService {
 
   async confirmClaim(token: string | undefined, rawInput: unknown): Promise<ReviewedClaimView> {
     return this.track((async () => {
+      // Only a person may confirm, so a caller who is not one learns nothing about the body, valid or not.
+      await this.requirePerson(token);
       const { assignment, scope } = await this.authorize(token, 'review', rawInput);
       const parsed = confirmClaimRequestSchema.safeParse(rawInput);
       if (!parsed.success) throw new MemoryError('INVALID', 'Invalid confirmClaim request');

@@ -439,7 +439,8 @@ export class LibsqlStorage implements StorageProvider {
     const claim = await db.get<StoredClaim>('claims', scope, ref.id, ref.revision);
     const source = await db.get<SourceRevision>('source_revisions', scope, ref.id, ref.revision);
     if ((!claim || isRedacted(claim)) && (!source || source.tombstone)) throw new MemoryError('NOT_FOUND');
-    return { recordedAt: claim && !isRedacted(claim) ? claim.recordedAt : (source as SourceRevision).recordedAt };
+    // A confirmed or rejected claim is a trigger from the moment a person decided, not from when it was proposed.
+    return { recordedAt: claim && !isRedacted(claim) ? claim.confirmedAt ?? claim.recordedAt : (source as SourceRevision).recordedAt };
   }
 
   private async appendEntries(db: Database, scope: string, reviewId: string, decisionId: string, conditionKey: string, entries: readonly ReviewEntry[]): Promise<ReviewEntry[]> {
@@ -560,7 +561,8 @@ export class LibsqlStorage implements StorageProvider {
     const reviewer = assignmentAuthor(context.assignment);
     if (reviewer.kind !== 'person') throw new MemoryError('NOT_FOUND');
     const trustStatus = parsedVerdict === 'confirm' ? 'confirmed' : 'rejected';
-    return db.transaction(async () => {
+    let written: Event | undefined;
+    const confirmed = await db.transaction(async () => {
       const revisions = await db.list<StoredClaim>('claims', scope, normalizedId);
       if (!revisions.length) throw new MemoryError('NOT_FOUND');
       const allClaims = await db.list<StoredClaim>('claims', scope);
@@ -598,8 +600,10 @@ export class LibsqlStorage implements StorageProvider {
         throw new MemoryError('NOT_FOUND');
       }
       if (latest.trustStatus !== 'proposed') {
-        // A retry of the same verdict returns the revision already written; anything else is a conflict.
-        if (latest.trustStatus === trustStatus && latest.confirmedAt !== undefined) return latest;
+        // A retry of the same verdict by the person who gave it returns the revision already written.
+        // Another person repeating it, or any other verdict, is a conflict and triggers nothing.
+        if (latest.trustStatus === trustStatus && latest.confirmedAt !== undefined
+          && (latest.author.subject === context.assignment.subject || latest.author.assignmentId === context.assignment.id)) return latest;
         conflict();
       }
       if (compareTimestamps(recordedAt, latest.confirmedAt ?? latest.recordedAt) < 0) invalid();
@@ -622,8 +626,11 @@ export class LibsqlStorage implements StorageProvider {
       await db.put('claims', scope, next.id, next.revision, next);
       await this.assignRevisionSequence(db, scope, 'claim', next);
       await db.put('outbox_events', scope, event.id, 1, event);
+      written = event;
       return next;
     });
+    if (written) this.notifyOutbox(written.scope);
+    return confirmed;
   }
 
   private async persistReview(context: OperationContext, input: Review, expectedState: Review['state'], nextDecision?: Decision): Promise<Review> {
@@ -631,9 +638,14 @@ export class LibsqlStorage implements StorageProvider {
     if ((review.state === 'resolved') !== (nextDecision !== undefined)) invalid();
     sameScope(context.scope, review.scope);
     const { db, scope } = await this.scoped(context, 'review');
-    return db.transaction(async () => {
+    let written: Event | undefined;
+    const persisted = await db.transaction(async () => {
       const existing = required(await db.get<StoredReview>('reviews', scope, review.id, 1));
       if (existing.review.state !== expectedState) conflict();
+      // Only the owner acknowledges. The reconcile path updates open reviews as a non-owner, but never moves them to acknowledged.
+      if (expectedState === 'open' && review.state === 'acknowledged' && existing.review.owner !== context.assignment.subject) {
+        throw new MemoryError('NOT_FOUND');
+      }
       if (existing.decisionId !== review.decisionId || conditionIdentity(existing.review.condition) !== conditionIdentity(review.condition)) invalid();
       if (['resolved','superseded'].includes(expectedState)) conflict();
       // Only a reassignment may reset an acknowledged review, and only the current owner may reassign.
@@ -647,9 +659,11 @@ export class LibsqlStorage implements StorageProvider {
           || entry.reassignment.to !== review.owner || entry.reassignment.by !== context.assignment.subject) invalid();
       } else if (expectedState === 'acknowledged' && review.state === 'open') conflict();
       const entries = await this.appendEntries(db, scope, review.id, existing.decisionId, existing.conditionKey, review.entries);
+      let supersededAt: string | undefined;
       if (review.state === 'superseded' && review.supersededBy) {
         const ref = review.supersededBy;
         const { recordedAt } = await this.assertTriggerExists(db, scope, ref);
+        supersededAt = recordedAt;
         const key = review.id + ':superseded:' + ref.id;
         if (!await db.get('review_entries', scope, key, ref.revision)) {
           const entry: ReviewEntry = {
@@ -662,12 +676,13 @@ export class LibsqlStorage implements StorageProvider {
           });
         }
       }
-      const updated = { ...review, entries };
+      const updated = { ...review, entries, ...(supersededAt !== undefined ? { supersededAt } : {}) };
       await db.put('reviews', scope, review.id, 1, { ...existing, review: updated }, true);
       if (reassigned) {
         const ref = review.entries.filter(entry => entry.reassignment).at(-1)!.triggeringRevision;
         const event = parse(eventSchema, { id: randomUUID(), scope: context.scope, type: 'review.reassigned', version: 1, recordRef: ref });
         await db.put('outbox_events', scope, event.id, 1, event);
+        written = event;
       }
       if (nextDecision) {
         sameScope(context.scope, nextDecision.scope);
@@ -682,6 +697,8 @@ export class LibsqlStorage implements StorageProvider {
       }
       return updated;
     });
+    if (written) this.notifyOutbox(written.scope);
+    return persisted;
   }
 
   async readOutbox(context: OperationContext, consumer: string, limit = 100): Promise<Event[]> {

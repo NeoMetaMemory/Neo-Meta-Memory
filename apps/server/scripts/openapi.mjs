@@ -30,7 +30,7 @@ const operations = {
 
 const descriptions = {
   listReviews: 'Lists decision reviews. The default response is a Review[] array. With includePendingPremises: true the response is an object { reviews, pendingPremises } instead. Pending premise values are returned only when the assignment also holds read for the scope; with review alone only refs, ids and units are returned.',
-  updateReview: 'Acknowledges, resolves or reassigns a review. Only the current owner may resolve or reassign it; any other caller gets NOT_FOUND. A reassignment resets the review to open and records who reassigned it, to whom and when. It never changes the decision status.',
+  updateReview: 'Acknowledges, resolves or reassigns a review. Only the current owner may acknowledge, resolve or reassign it; any other caller gets NOT_FOUND, exactly as for a missing review. A reassignment resets the review to open and records who reassigned it, to whom and when. It never changes the decision status.',
   confirmClaim: 'Confirms or rejects a proposed claim. Only a person assignment (role human or person) holding review may do so, and never the claim author; any other caller gets NOT_FOUND. Repeating the same verdict returns the revision already written. The claim value is returned only when the assignment also holds read for the scope.',
 };
 

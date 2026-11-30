@@ -68,6 +68,7 @@ function assertReviewMatchesDecision(decision: Readonly<Decision>, review: Revie
 
 function buildTriggerReason(decision: Decision, trigger: ReviewTrigger): string {
   if (!decision.condition) {
+    if (trigger.trustStatus === 'rejected') return 'A premise this decision cited was rejected and requires owner judgment';
     return 'Material change to qualitative dependency requires owner judgment';
   }
   const evaluation = trigger.evaluation;
@@ -126,7 +127,9 @@ export function reduceReviewLifecycle(
     };
   }
 
-  if (trigger.trustStatus !== 'confirmed') {
+  // Rejecting a premise that a qualitative decision cited is material. A structured condition never reads a rejected claim.
+  const citedPremiseRejected = trigger.trustStatus === 'rejected' && !decision.condition && Boolean(trigger.materialChange);
+  if (trigger.trustStatus !== 'confirmed' && !citedPremiseRejected) {
     const pendingPremise = trigger.trustStatus === 'proposed'
       && (trigger.evaluation ? trigger.evaluation.pendingPremises.length > 0 : Boolean(trigger.materialChange));
     return {
@@ -152,6 +155,7 @@ export function reduceReviewLifecycle(
           state: 'superseded',
           supersededBy: triggeringRevision,
           supersededReason,
+          supersededAt: trigger.recordedAt,
         });
         return {
           action: 'supersede',
