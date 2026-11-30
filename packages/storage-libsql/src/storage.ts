@@ -632,7 +632,7 @@ export class LibsqlStorage implements StorageProvider {
       return db.transaction(async () => {
         const previous = await db.get<Checkpoint>('consumer_checkpoints', scope, key, 1);
         if (previous?.state !== 'claimed' || previous.ownerId !== ownerId ||
-          previous.token !== lease.token || previous.expiresAt <= now) return false;
+          previous.token !== lease.token) return false;
         const next: Checkpoint = retryAt === undefined
           ? { consumer, eventId, state: 'processed' }
           : { consumer, eventId, state: 'waiting', expiresAt: retryAt };
@@ -640,8 +640,24 @@ export class LibsqlStorage implements StorageProvider {
         return true;
       });
     };
+    const renew = async (lease: OutboxLease, now: number, leaseMs: number): Promise<boolean> => {
+      validateTime(now);
+      validateTime(now + leaseMs);
+      if (!Number.isSafeInteger(leaseMs) || leaseMs <= 0) invalid();
+      if (scopeKey(lease.event.scope) !== scope) throw new MemoryError('NOT_FOUND');
+      const key = checkpointKey(lease.event.id);
+      const db = await this.open(company);
+      return db.transaction(async () => {
+        const previous = await db.get<Checkpoint>('consumer_checkpoints', scope, key, 1);
+        if (previous?.state !== 'claimed' || previous.ownerId !== ownerId || previous.token !== lease.token) return false;
+        await db.put('consumer_checkpoints', scope, key, 1,
+          { ...previous, expiresAt: Math.max(previous.expiresAt, now + leaseMs) }, true);
+        return true;
+      });
+    };
     return Object.freeze({
       claimCheckpoint,
+      renew,
       markProcessed: (lease: OutboxLease, now: number) => finish(lease, now),
       release: (lease: OutboxLease, now: number, retryAt: number) => finish(lease, now, retryAt),
     });

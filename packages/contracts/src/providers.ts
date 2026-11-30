@@ -293,6 +293,7 @@ export type OutboxClaim =
   | { state: 'claimed'; lease: OutboxLease };
 export interface DurableOutboxConsumer {
   claimCheckpoint(now: number, leaseMs: number): Promise<OutboxClaim>;
+  renew(lease: OutboxLease, now: number, leaseMs: number): Promise<boolean>;
   markProcessed(lease: OutboxLease, now: number): Promise<boolean>;
   release(lease: OutboxLease, now: number, retryAt: number): Promise<boolean>;
 }

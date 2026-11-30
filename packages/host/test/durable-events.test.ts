@@ -194,3 +194,24 @@ it('marks a successful handler processed when it settles during graceful close',
   expect(consumer.markProcessed).toHaveBeenCalledOnce();
   expect(consumer.release).not.toHaveBeenCalled();
 });
+
+it('renews a running handler beyond its initial lease and stops heartbeats after completion', async () => {
+  vi.useFakeTimers();
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const handle = vi.fn(() => gate);
+  const { dispatcher, consumer } = fakeDispatcher(handle);
+  const start = dispatcher.start();
+  try {
+    await vi.advanceTimersByTimeAsync(401);
+    expect(handle).toHaveBeenCalledOnce();
+    expect(consumer.renew.mock.calls.length).toBeGreaterThanOrEqual(3);
+    finish();
+    await start;
+    expect(consumer.markProcessed).toHaveBeenCalledOnce();
+    const count = consumer.renew.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(400);
+    expect(consumer.renew).toHaveBeenCalledTimes(count);
+    expect(handle).toHaveBeenCalledOnce();
+  } finally { finish(); await start; await dispatcher.close(); vi.useRealTimers(); }
+});

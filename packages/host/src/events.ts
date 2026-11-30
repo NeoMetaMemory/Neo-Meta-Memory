@@ -1,5 +1,5 @@
 import { eventSchema, idSchema, MemoryError, scopeSchema, voidResultSchema } from '@nmm/contracts';
-import type { DurableOutboxConsumer, Event, EventSubscriber, Scope, SubscriberCheckpoint } from '@nmm/contracts';
+import type { DurableOutboxConsumer, OutboxLease, Event, EventSubscriber, Scope, SubscriberCheckpoint } from '@nmm/contracts';
 import { ProviderRegistry, scopeKey } from './registry.js';
 
 function checkpointKey(subscriberId: string, eventId: string, scope: Scope): string {
@@ -132,6 +132,7 @@ export interface DurableDispatcherOptions {
 export class DurableEventDispatcher {
   private readonly subscriptions = new Map<string, DurableSubscription>();
   private readonly active = new Set<Promise<void>>();
+  private readonly heartbeats = new Set<() => void>();
   private readonly clock: () => number;
   private readonly leaseMs: number;
   private readonly pollMs: number;
@@ -210,7 +211,11 @@ export class DurableEventDispatcher {
         await Promise.race([
           Promise.all(this.active),
           new Promise<void>(resolve => {
-            deadline = setTimeout(() => { this.abandoned = true; resolve(); }, this.shutdownMs);
+            deadline = setTimeout(() => {
+              this.abandoned = true;
+              for (const stop of this.heartbeats) stop();
+              resolve();
+            }, this.shutdownMs);
           }),
         ]);
       } finally { clearTimeout(deadline); }
@@ -254,6 +259,28 @@ export class DurableEventDispatcher {
     return running;
   }
 
+  private heartbeat(consumer: DurableOutboxConsumer, lease: OutboxLease): () => void {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const stop = () => {
+      stopped = true;
+      clearTimeout(timer);
+      this.heartbeats.delete(stop);
+    };
+    const schedule = () => {
+      timer = setTimeout(async () => {
+        try {
+          if (!await consumer.renew(lease, this.clock(), this.leaseMs)) stop();
+        } catch { stop(); }
+        if (!stopped) schedule();
+      }, Math.max(1, Math.floor(this.leaseMs / 3)));
+      timer.unref();
+    };
+    this.heartbeats.add(stop);
+    schedule();
+    return stop;
+  }
+
   private async drain(key: string, subscription: DurableSubscription): Promise<number> {
     const { consumer, subscriber, scope, providerId } = subscription;
     const available = async () => this.current(key, subscription) &&
@@ -266,6 +293,8 @@ export class DurableEventDispatcher {
       }
       if (claim.state === 'blocked') return Math.max(1, Math.min(this.pollMs, claim.retryAt - this.clock()));
       const { lease } = claim;
+      if (this.abandoned) return this.pollMs;
+      const stop = this.heartbeat(consumer, lease);
       try {
         if (!await available()) throw new MemoryError('PROVIDER_UNAVAILABLE');
         const event = deepFreeze(eventSchema.parse(lease.event));
@@ -273,10 +302,12 @@ export class DurableEventDispatcher {
         if (subscriber.eventVersions[event.type]?.includes(event.version)) {
           voidResultSchema.parse(await subscriber.handle(event));
         }
+        stop();
         if (this.abandoned) return this.pollMs;
         if (!await consumer.markProcessed(lease, this.clock())) return this.backoff(subscription);
         subscription.failures = 0;
       } catch {
+        stop();
         if (this.abandoned) return this.pollMs;
         const delay = this.backoff(subscription);
         const now = this.clock();

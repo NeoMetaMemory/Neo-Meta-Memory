@@ -116,3 +116,62 @@ it('migrates a v1 database and retains a verified rollback snapshot readable by 
     } finally { await rollback.close(); }
   } finally { key.fill(0); cleanup(directory); cleanup(moduleDirectory); }
 });
+
+it('allows late completion without reclaim and fences stale tokens and owners independently', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'nmm-fence-'));
+  const storage = new LibsqlStorage(directory);
+  const ctx = context();
+  try {
+    await storage.initializeCompany(ctx.scope.companyId);
+    for (let i = 0; i < 2; i++) {
+      const entry = event(ctx.scope);
+      const payload = { value: i };
+      const source: SourceRevision = { ...entry.recordRef, scope: ctx.scope, payload, hash: sha256(JSON.stringify(payload)),
+        sourceKind: 'report', recordedAt: '2026-11-30T00:00:00Z',
+        author: { kind: 'person', subject: ctx.assignment.subject, assignmentId: ctx.assignment.id } };
+      await storage.capture(ctx, source, entry, randomUUID(), []);
+    }
+    const a = storage.createConsumer('subscriber', ctx.scope);
+    const b = storage.createConsumer('subscriber', ctx.scope);
+    const first = await a.claimCheckpoint(100, 10);
+    if (first.state !== 'claimed') throw new Error('Expected claim');
+    expect(await a.markProcessed(first.lease, 110)).toBe(true);
+    const old = await a.claimCheckpoint(120, 10);
+    const current = await a.claimCheckpoint(130, 10);
+    if (old.state !== 'claimed' || current.state !== 'claimed') throw new Error('Expected claims');
+    expect(await a.markProcessed(old.lease, 131)).toBe(false);
+    expect(await a.release(old.lease, 131, 140)).toBe(false);
+    // Same token presented by the wrong owner must independently fail.
+    expect(await b.markProcessed(current.lease, 131)).toBe(false);
+    expect(await b.release(current.lease, 131, 140)).toBe(false);
+    expect(await a.markProcessed(current.lease, 141)).toBe(true);
+    expect(await a.markProcessed(current.lease, 142)).toBe(false);
+  } finally { await storage.close(); cleanup(directory); }
+});
+
+it('renews only the current owner and token and extends the claim', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'nmm-renew-'));
+  const storage = new LibsqlStorage(directory);
+  const ctx = context();
+  try {
+    await storage.initializeCompany(ctx.scope.companyId);
+    const entry = event(ctx.scope);
+    const payload = { value: 1 };
+    const source: SourceRevision = { ...entry.recordRef, scope: ctx.scope, payload, hash: sha256(JSON.stringify(payload)),
+      sourceKind: 'report', recordedAt: '2026-11-30T00:00:00Z',
+      author: { kind: 'person', subject: ctx.assignment.subject, assignmentId: ctx.assignment.id } };
+    await storage.capture(ctx, source, entry, randomUUID(), []);
+    const a = storage.createConsumer('subscriber', ctx.scope);
+    const b = storage.createConsumer('subscriber', ctx.scope);
+    const first = await a.claimCheckpoint(100, 10);
+    if (first.state !== 'claimed') throw new Error('Expected claim');
+    expect(await a.renew(first.lease, 105, 10)).toBe(true);
+    expect(await b.claimCheckpoint(110, 10)).toEqual({ state: 'blocked', retryAt: 115 });
+    expect(await b.renew(first.lease, 110, 10)).toBe(false);
+    const next = await a.claimCheckpoint(115, 10);
+    if (next.state !== 'claimed') throw new Error('Expected reclaim');
+    expect(await a.renew(first.lease, 116, 10)).toBe(false);
+    expect(await a.markProcessed(first.lease, 116)).toBe(false);
+    expect(await a.markProcessed(next.lease, 116)).toBe(true);
+  } finally { await storage.close(); cleanup(directory); }
+});
