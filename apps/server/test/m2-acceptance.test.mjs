@@ -297,7 +297,11 @@ describe('T12 supersede and review lifecycle completion', () => {
       assert.equal(reassigned.json.owner, 'supervisor-bob');
       assert.equal(reassigned.json.state, 'open');
       const handover = reassigned.json.entries.at(-1);
-      assert.deepEqual(handover.reassignment, { from: owner, to: 'supervisor-bob', by: owner });
+      // The names are text a person typed, so they leave only inside the untrusted wrapper.
+      assertWrappedOnly(handover.reassignment.from, owner);
+      assertWrappedOnly(handover.reassignment.to, 'supervisor-bob');
+      assertWrappedOnly(handover.reassignment.by, owner);
+      assertWrappedOnly(handover.reason, 'supervisor-bob');
 
       const handoff = await post('/v1/handoff', ownerToken, {});
       assert.equal(handoff.json.decisions[0].revision, 1);
