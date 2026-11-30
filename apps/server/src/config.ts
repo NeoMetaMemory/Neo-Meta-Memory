@@ -7,7 +7,9 @@ import { parseSafeJson } from './errors.js';
 export const companyPolicySchema = z.object({
   sourceKinds: z.array(z.string().min(1)).default([]),
   ingestionRoles: z.array(z.string().min(1)).default([]),
-  sourcePrecedence: z.array(z.string().min(1)).default([]),
+  // Custom kinds are allowed; unlisted kinds rank after all listed kinds.
+  sourcePrecedence: z.array(z.string().min(1).refine(kind => kind === kind.trim()))
+    .refine(kinds => new Set(kinds).size === kinds.length).default([]),
 }).strict();
 
 export type CompanyPolicy = Readonly<{

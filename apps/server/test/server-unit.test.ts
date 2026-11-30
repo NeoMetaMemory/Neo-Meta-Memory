@@ -8,7 +8,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { wrapUntrustedContent } from '@nmm/capture';
 import { MemoryError } from '@nmm/contracts';
 import type { SourceRevision } from '@nmm/contracts';
-import { loadCompanyConfig } from '../src/config.js';
+import { companyPolicySchema, loadCompanyConfig } from '../src/config.js';
 import { HTTP_STATUS_BY_CODE, parseSafeJson, toPublicError } from '../src/errors.js';
 import { createMcpServer, MCP_TOOL_NAMES } from '../src/mcp.js';
 import { MemoryService, OPERATION_GRANTS } from '../src/service.js';
@@ -45,6 +45,15 @@ describe('apps/server unit tests', () => {
     writeFileSync(join(dir, 'bad.json'), '{"__proto__": {"admin": true}}');
     expect(() => loadCompanyConfig(dir, join(dir, 'bad.json'))).toThrow(MemoryError);
     expect(() => loadCompanyConfig(dir, join(dir, 'missing.json'))).toThrow(MemoryError);
+  });
+
+  it('validates ordered, extensible source precedence', () => {
+    for (const sourcePrecedence of [['system', 'system'], [' '], [''], [' system'], ['system ']]) {
+      expect(companyPolicySchema.safeParse({ sourcePrecedence }).success).toBe(false);
+    }
+    expect(companyPolicySchema.parse({}).sourcePrecedence).toEqual([]);
+    expect(companyPolicySchema.parse({ sourcePrecedence: [] }).sourcePrecedence).toEqual([]);
+    expect(companyPolicySchema.parse({ sourcePrecedence: ['custom-kind', 'system'] }).sourcePrecedence).toEqual(['custom-kind', 'system']);
   });
 
   it('maps MemoryError codes to HTTP statuses and sanitizes tokens, secrets, and paths', () => {
