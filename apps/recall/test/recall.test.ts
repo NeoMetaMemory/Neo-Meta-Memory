@@ -483,3 +483,30 @@ describe('NMM-7a re-review regressions', () => {
     }
   }, 120_000);
 });
+
+it('renders equal-scoring conflict groups identically under input reversal with exact full-response budgets', () => {
+  const group = claim(1);
+  const alternative = claim(2);
+  if (group.kind !== 'claim' || alternative.kind !== 'claim' || !('value' in group.claim) || !('value' in alternative.claim)) throw new Error('Invalid fixture');
+  group.claim.conflicted = true;
+  alternative.claim.conflicted = true;
+  alternative.claim.value = 43;
+  group.alternatives = [alternative.claim];
+  group.evidence = [...group.evidence, ...alternative.evidence];
+  const candidates = [group, claim(3), claim(4)];
+  const options = { budgetMode: 'full_response' as const };
+  const generous = renderMemoryRecall(rank(candidates), 4000, options)!;
+  expect(generous.context).toContain('Conflicting sources');
+  const tightBudget = renderMemoryRecall(rank([group]), 4000, options)!.tokensUsed + 100;
+  for (const budget of [4000, tightBudget]) {
+    const forward = renderMemoryRecall(rank(candidates), budget, options)!;
+    const reverse = renderMemoryRecall(rank([...candidates].reverse()), budget, options)!;
+    expect(forward).toEqual(reverse);
+    expect(forward.context).toContain('Conflicting sources');
+    const raw = countRecallTokens(JSON.stringify(forward), 'o200k_base');
+    expect(forward.budget.rawTokens).toBe(raw);
+    expect(forward.tokensUsed).toBe(Math.ceil(raw * 1.10));
+    expect(forward.tokensUsed).toBeLessThanOrEqual(budget);
+  }
+  expect(tightBudget).toBeLessThan(generous.tokensUsed);
+});

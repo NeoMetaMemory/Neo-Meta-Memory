@@ -96,6 +96,15 @@ function score(candidate: RecallCandidate, query: KeywordQuery): RankedMatch | u
   return { candidate, score: total, reason: reasons.join(', ') };
 }
 
+function compareRankedMatches(a: RankedMatch, b: RankedMatch): number {
+  const left = a.candidate.kind === 'card' ? a.candidate.page : a.candidate.claim;
+  const right = b.candidate.kind === 'card' ? b.candidate.page : b.candidate.claim;
+  const leftRevision = 'version' in left ? left.version : left.revision;
+  const rightRevision = 'version' in right ? right.version : right.revision;
+  return b.score - a.score || left.id.localeCompare(right.id) ||
+    rightRevision - leftRevision || a.candidate.kind.localeCompare(b.candidate.kind);
+}
+
 const constructToken = Symbol('ScopeFilteredRankedMatches');
 const authorizedMatches = new WeakMap<ScopeFilteredRankedMatches, RankedMatch[]>();
 
@@ -123,7 +132,7 @@ export class ScopeFilteredRankedMatches {
       const match = score(safe, query);
       if (match) matches.push(match);
     }
-    matches.sort((a, b) => b.score - a.score);
+    matches.sort(compareRankedMatches);
     return new ScopeFilteredRankedMatches(matches, constructToken);
   }
 
@@ -132,7 +141,7 @@ export class ScopeFilteredRankedMatches {
       if (!allowed(match.candidate, canRead)) return [];
       const candidate = normalized(match.candidate);
       return candidate ? [{ ...match, candidate }] : [];
-    }).sort((a, b) => b.score - a.score);
+    }).sort(compareRankedMatches);
     return new ScopeFilteredRankedMatches(matches, constructToken);
   }
 
