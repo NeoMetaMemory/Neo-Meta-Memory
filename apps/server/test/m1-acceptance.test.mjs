@@ -191,6 +191,32 @@ test('T9 uniform rejection across MCP and HTTP and valid narrowed grant', async 
     await reject(child, 'recall', { task, scope: { level: 'company', companyId: scope.companyId } });
     const readOnly = f.issue(scope, 'read-only', read);
     await reject(readOnly, 'capture', reportInput(reportA, 'denied-write'));
+
+    // confirmClaim is HTTP-only (never exposed in MCP) and shares the identical NOT_FOUND denial matrix.
+    const { tools } = await client.listTools();
+    assert.equal(tools.some(tool => tool.name.includes('confirm')), false);
+    const httpConfirm = async (token, payload) => {
+      const headers = { 'Content-Type': 'application/json' };
+      if (token !== undefined) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${running.http.baseUrl}/v1/confirm-claim`, {
+        method: 'POST', headers, body: JSON.stringify(payload),
+      });
+      return { status: res.status, text: await res.text() };
+    };
+    const missingClaim = await httpConfirm(a.token, { claimId: randomUUID(), verdict: 'confirm' });
+    assert.equal(missingClaim.status, 404);
+    assert.equal(missingClaim.text, denied.http);
+    for (const badToken of [undefined, 'nmm1.bad', expired, revoked.token, unknown, child, readOnly]) {
+      for (const payload of [
+        { claimId: randomUUID(), verdict: 'confirm' },
+        { claimId: 'not-a-uuid', verdict: 'bogus', scope },
+      ]) {
+        assert.deepEqual(await httpConfirm(badToken, payload), missingClaim);
+      }
+    }
+    const invalidConfirm = await httpConfirm(a.token, { claimId: 'not-a-uuid', verdict: 'bogus' });
+    assert.equal(invalidConfirm.status, 400);
+    assert.equal(JSON.parse(invalidConfirm.text).error.code, 'INVALID');
   } finally {
     await client.close();
     await mcp.close();

@@ -98,6 +98,9 @@ function makeReview(decisionId: string, overrides: Partial<Review> = {}): Review
     decisionId,
     condition: overrides.condition ?? baseCondition,
     state: overrides.state ?? 'open',
+    ...(overrides.outcome !== undefined ? { outcome: overrides.outcome } : {}),
+    ...(overrides.supersededBy !== undefined ? { supersededBy: overrides.supersededBy } : {}),
+    ...(overrides.supersededReason !== undefined ? { supersededReason: overrides.supersededReason } : {}),
     entries: overrides.entries ?? [{
       triggeringRevision: { id: sourceA, revision: 3 },
       reason: 'Condition violated (qualified_inquiries >= 10)',
@@ -1313,5 +1316,35 @@ describe('handoff re-check follow-ups (N1-N3)', () => {
     expect(changes).toHaveLength(2);
     expect(changes.find(call => call.provenance.id === sourceA)?.provenance.scope).toEqual(projectScope);
     expect(changes.find(call => call.provenance.id === sourceB)?.provenance.scope).toEqual(teamScope);
+  });
+
+  it('surfaces superseded reviews with their note in recentChanges and wraps them in plain text', () => {
+    const decisionId = id(970);
+    const superseded = makeReview(decisionId, {
+      id: id(971),
+      state: 'superseded',
+      supersededBy: { id: sourceA, revision: 4 },
+      supersededReason: 'Premise returned within condition',
+    });
+    const open = makeReview(decisionId, { id: id(972), state: 'open' });
+    const view = buildHandoff({
+      scopeFiltered: true,
+      projectScope,
+      decisions: [makeDecision({ id: decisionId })],
+      reviews: [superseded, open],
+    });
+
+    expect(view.openReviews.map(r => r.id)).toEqual([open.id]);
+    expect(view.recentChanges.map(r => r.id)).toEqual([superseded.id]);
+    expect(view.recentChanges[0]?.supersededReason).toBe('Premise returned within condition');
+    expect(view.stalePremises.map(p => p.reviewId)).toEqual([open.id]);
+
+    const result = handoffResultSchema.parse(toHandoffResult(view));
+    expect(result.recentChanges).toEqual([superseded]);
+
+    const rendered = renderHandoffPlainText(view, testUntrustedWrapper);
+    expect(rendered).toContain('## Recent Changes');
+    expect(rendered).toContain(`SupersededReview ${superseded.id}`);
+    expect(rendered).toContain('Premise returned within condition');
   });
 });

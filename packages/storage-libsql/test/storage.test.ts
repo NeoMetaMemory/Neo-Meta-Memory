@@ -955,6 +955,30 @@ describe('encrypted libSQL storage', () => {
     const finalReviews = await store.listReviews(ctx);
     expect(finalReviews).toEqual([r1Superseded, r2]);
     expect(await store.listReviews(ctx, { state: 'open' })).toEqual([r2]);
+    expect(await store.readHandoffReviews(ctx)).toEqual([r1Superseded, r2]);
+  });
+
+  it('confirmClaim writes immutable superseding revision, deduplicates queryClaims, and assigns claim sequence', async () => {
+    const agentCtx: OperationContext = { ...ctx, assignment: { ...ctx.assignment, role: 'worker' } };
+    const draft = record(agentCtx, 9);
+    const author = { kind: 'agent' as const, subject: agentCtx.assignment.subject, assignmentId: agentCtx.assignment.id };
+    const proposed: ActiveClaim = { ...draft.claim, author, trustStatus: 'proposed' };
+    const source: SourceRevision = { ...draft.source, author, sourceKind: 'agent-note' };
+    await store.capture(agentCtx, source, draft.event, 'k-prop', [proposed]);
+
+    const confirmed = await store.confirmClaim(ctx, proposed.id, 'confirm', now);
+    expect(confirmed.revision).toBe(2);
+    expect(confirmed.trustStatus).toBe('confirmed');
+    expect(confirmed.supersedes).toEqual({ id: proposed.id, revision: 1 });
+
+    // Current queryClaims returns only revision 2, while readClaimLineage keeps both immutable revisions.
+    expect(await store.queryClaims(ctx)).toEqual([confirmed]);
+    expect(await store.readClaimLineage(ctx)).toHaveLength(2);
+    expect(await store.readRevisionSequence(ctx, 'claim', { id: confirmed.id, revision: 2 })).toBeGreaterThan(0);
+
+    // Repeating confirmClaim on an already confirmed claim conflicts.
+    await expect(store.confirmClaim(ctx, proposed.id, 'reject', now)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(store.confirmClaim(ctx, randomUUID(), 'confirm', now)).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 
 });

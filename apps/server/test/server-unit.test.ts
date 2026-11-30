@@ -16,7 +16,7 @@ import { createEnvTokenSource } from '../src/token-source.js';
 import { countTokens, providerBudget, rawTokenCount } from '../src/tokens.js';
 import { isWrappedUntrustedContent } from '../src/untrusted.js';
 import {
-  MARK, baseAssignment, build, companyScope, contextWithRawTokens, expectMarkOnlyInsideWrapper, fakeHost, makeTempDir,
+  MARK, baseAssignment, build, claim, companyScope, contextWithRawTokens, expectMarkOnlyInsideWrapper, fakeHost, makeTempDir,
   otherProjectId, otherScope, ownScope, projectId, recallResult, source, wrapped,
 } from './support.js';
 
@@ -260,6 +260,68 @@ describe('F9: operation grants and named projects', () => {
     await expect(reviewer.service.listReviews('good-token', {})).resolves.toEqual([]);
     expect(reviewer.authorizer.verifyOwnScope).toHaveBeenCalledWith('good-token', 'review');
     expect(OPERATION_GRANTS.listReviews).toEqual(['review']);
+    expect(OPERATION_GRANTS.confirmClaim).toEqual(['review']);
+  });
+
+  it('(a2) confirmClaim requires review, checks auth before validation, and wraps string claim values', async () => {
+    const readOnly = build({ assignment: { operations: ['read'] } });
+    await expect(readOnly.service.confirmClaim('good-token', { claimId: 'bad', verdict: 'bogus' }))
+      .rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    await expect(readOnly.service.confirmClaim('bad-token', { claimId: 'bad', verdict: 'bogus' }))
+      .rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    expect(readOnly.host.confirmClaim).not.toHaveBeenCalled();
+
+    const confirmed = {
+      ...claim(),
+      metric: 'campaign_note',
+      subject: 'campaign-a',
+      revision: 2,
+      trustStatus: 'confirmed' as const,
+      value: MARK,
+    };
+    const reviewer = build({
+      assignment: { operations: ['review'] },
+      host: fakeHost({ confirmClaim: vi.fn(async () => confirmed) }),
+    });
+    await expect(reviewer.service.confirmClaim('good-token', { claimId: 'bad', verdict: 'bogus' }))
+      .rejects.toMatchObject({ code: 'INVALID' });
+    const result = await reviewer.service.confirmClaim('good-token', { claimId: confirmed.id, verdict: 'confirm' });
+    expect(result.trustStatus).toBe('confirmed');
+    expectMarkOnlyInsideWrapper(result);
+    expect(MCP_TOOL_NAMES.some(name => name.includes('confirm'))).toBe(false);
+  });
+
+  it('(a3) listReviews surfaces pendingPremises when includePendingPremises is set and in MCP', async () => {
+    const pending = {
+      scope: ownScope,
+      decisionId: randomUUID(),
+      claimRef: { id: randomUUID(), revision: 1 },
+      evidenceRef: { id: randomUUID(), revision: 1 },
+      value: MARK,
+      units: 'count',
+      reason: 'proposed_crosses_condition' as const,
+      recordedAt: '2026-05-01T00:00:00Z',
+    };
+    const host = fakeHost({ listPendingPremises: vi.fn(async () => [pending]) });
+    const { service } = build({ host, assignment: { operations: ['review'] } });
+    const queue = await service.listReviews('good-token', { includePendingPremises: true });
+    expect(queue.reviews).toEqual([]);
+    expect(queue.pendingPremises).toHaveLength(1);
+    expectMarkOnlyInsideWrapper(queue.pendingPremises[0]);
+
+    const mcp = createMcpServer(service, () => 'good-token');
+    const client = new Client({ name: 'pending-test', version: '1.0.0' }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcp.connect(st), client.connect(ct)]);
+    try {
+      const res = await client.callTool({ name: 'memory_list_reviews', arguments: {} });
+      expect(res.isError).not.toBe(true);
+      expect((res.structuredContent as { pendingPremises: unknown[] }).pendingPremises).toHaveLength(1);
+      expectMarkOnlyInsideWrapper(res.structuredContent);
+    } finally {
+      await client.close();
+      await mcp.close();
+    }
   });
 
   it('(b) a correction request needs `correct` only', async () => {
