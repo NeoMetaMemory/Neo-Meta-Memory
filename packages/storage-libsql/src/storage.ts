@@ -10,6 +10,7 @@ import {
 import type {
   AsOf, AuditEvent, CaptureInput, Claim, ClaimQuery, Condition, Decision, Event, EvidenceRef, OperationContext, RecordRef,
   Review, ReviewEntry, ReviewFilter, Scope, SourceRevision, StorageProvider, ValidPeriod, WorkLogEntry,
+  DurableOutboxConsumer, OutboxClaim, OutboxLease,
 } from '@nmm/contracts';
 import { Database, canonical, releaseNativeHandles, sha256, schemaVersion } from './database.js';
 import { KeyStore, companyId } from './keys.js';
@@ -53,9 +54,13 @@ interface CaptureReceipt { fingerprint: string; sourceHash: string; resultHash: 
 interface StoredReview { decisionId: string; conditionKey: string; review: Review; supersededReason?: 'redacted' }
 interface RedactionLineage { table: string; id: string; revision: number }
 interface PendingErasure { refs: RecordRef[] }
-interface Checkpoint { consumer: string; eventId: string }
+type Checkpoint = { consumer: string; eventId: string } & (
+  | { state: 'processed' }
+  | { state: 'claimed'; ownerId: string; token: string; expiresAt: number }
+  | { state: 'waiting'; expiresAt: number }
+);
 interface StoredEntry { reviewId: string; decisionId: string; conditionKey: string; entry: ReviewEntry; supersession?: true }
-export interface ConsumerCapability { claimCheckpoint(scope: Scope, eventId: string): Promise<boolean>; markProcessed(scope: Scope, eventId: string): Promise<void> }
+export type ConsumerCapability = DurableOutboxConsumer;
 export interface StorageOptions {
   /** Company policy supplied by the trusted composition root. */
   systemOfRecordKinds?: (companyId: string) => readonly string[];
@@ -67,7 +72,7 @@ export interface StorageOptions {
 export interface RedactionResult { record: SourceRevision | ClaimTombstone; physicalErasureStatus: PhysicalErasureStatus }
 export type PhysicalErasureStatus = 'completed' | 'pending physical erasure';
 export type { ClaimQuery } from '@nmm/contracts';
-export interface BackupManifest { companyId: string; schemaVersion: typeof schemaVersion; digest: string }
+export interface BackupManifest { companyId: string; schemaVersion: 1 | typeof schemaVersion; digest: string }
 export interface Redaction { reason: string; redactedBy: string; redactedAt: string }
 type ActiveClaim = Extract<Claim, { type: string }>;
 type ClaimTombstone = Exclude<Claim, ActiveClaim>;
@@ -561,33 +566,74 @@ export class LibsqlStorage implements StorageProvider {
     if (!consumer || !Number.isSafeInteger(limit) || limit < 1) invalid();
     const { db, scope } = await this.scoped(context);
     return db.run(async () => {
-      const processed = new Set((await db.list<Checkpoint>('consumer_checkpoints', scope)).filter(row => row.consumer === consumer).map(row => row.eventId));
+      const processed = new Set((await db.list<Checkpoint>('consumer_checkpoints', scope)).filter(row => row.consumer === consumer && row.state === 'processed').map(row => row.eventId));
       return (await db.list<Event>('outbox_events', scope)).filter(event => !processed.has(event.id)).slice(0, limit);
     });
   }
 
   async hasProcessed(context: OperationContext, consumer: string, eventId: string): Promise<boolean> {
     const { db, scope } = await this.scoped(context);
-    return db.run(async () => !!await db.get('consumer_checkpoints', scope, sha256(canonical([consumer,parse(idSchema, eventId)])), 1));
+    return db.run(async () => (await db.get<Checkpoint>('consumer_checkpoints', scope, sha256(canonical([consumer,parse(idSchema, eventId)])), 1))?.state === 'processed');
   }
 
-  createConsumer(consumer: string): ConsumerCapability {
+  /** Called by the trusted host, never exposed through StorageProvider or assignment RPCs. */
+  createConsumer(consumer: string, selected: Scope): ConsumerCapability {
     if (!consumer) invalid();
-    const claimCheckpoint = async (selected: Scope, eventId: string): Promise<boolean> => {
-      const scope = scopeKey(selected);
-      const db = await this.open(selected.companyId);
+    const scope = scopeKey(selected);
+    const company = parse(scopeSchema, selected).companyId;
+    const ownerId = randomUUID();
+    const checkpointKey = (eventId: string) => sha256(canonical([consumer, parse(idSchema, eventId)]));
+    const validateTime = (value: number) => {
+      if (!Number.isSafeInteger(value) || value < 0) invalid();
+    };
+    const claimCheckpoint = async (now: number, leaseMs: number): Promise<OutboxClaim> => {
+      validateTime(now);
+      validateTime(now + leaseMs);
+      if (!Number.isSafeInteger(leaseMs) || leaseMs <= 0) invalid();
+      const db = await this.open(company);
       return db.transaction(async () => {
-        eventId = parse(idSchema, eventId);
-        required(await db.get<Event>('outbox_events', scope, eventId, 1));
-        const key = sha256(canonical([consumer,eventId]));
-        if (await db.get('consumer_checkpoints', scope, key, 1)) return false;
-        await db.put('consumer_checkpoints', scope, key, 1, { consumer, eventId });
+        const checkpoints = new Map((await db.list<Checkpoint>('consumer_checkpoints', scope))
+          .filter(row => row.consumer === consumer).map(row => [row.eventId, row]));
+        for (const stored of await db.list<Event>('outbox_events', scope)) {
+          const event = parse(eventSchema, stored);
+          const previous = checkpoints.get(event.id);
+          if (previous?.state === 'processed') continue;
+          if (previous && previous.expiresAt > now) return { state: 'blocked', retryAt: previous.expiresAt };
+          const token = randomUUID();
+          const expiresAt = now + leaseMs;
+          const checkpoint: Checkpoint = { consumer, eventId: event.id, state: 'claimed', ownerId, token, expiresAt };
+          await db.put('consumer_checkpoints', scope, checkpointKey(event.id), 1, checkpoint, previous !== undefined);
+          return { state: 'claimed', lease: { event, token, expiresAt } };
+        }
+        return { state: 'empty' };
+      });
+    };
+    const finish = async (lease: OutboxLease, now: number, retryAt?: number): Promise<boolean> => {
+      validateTime(now);
+      if (retryAt !== undefined) {
+        validateTime(retryAt);
+        if (retryAt < now) invalid();
+      }
+      if (scopeKey(lease.event.scope) !== scope) throw new MemoryError('NOT_FOUND');
+      const eventId = parse(idSchema, lease.event.id);
+      const key = checkpointKey(eventId);
+      const db = await this.open(company);
+      return db.transaction(async () => {
+        const previous = await db.get<Checkpoint>('consumer_checkpoints', scope, key, 1);
+        if (previous?.state !== 'claimed' || previous.ownerId !== ownerId ||
+          previous.token !== lease.token || previous.expiresAt <= now) return false;
+        const next: Checkpoint = retryAt === undefined
+          ? { consumer, eventId, state: 'processed' }
+          : { consumer, eventId, state: 'waiting', expiresAt: retryAt };
+        await db.put('consumer_checkpoints', scope, key, 1, next, true);
         return true;
       });
     };
-    return Object.freeze({ claimCheckpoint, markProcessed: async (scope: Scope, eventId: string) => {
-      await claimCheckpoint(scope, eventId);
-    } });
+    return Object.freeze({
+      claimCheckpoint,
+      markProcessed: (lease: OutboxLease, now: number) => finish(lease, now),
+      release: (lease: OutboxLease, now: number, retryAt: number) => finish(lease, now, retryAt),
+    });
   }
 
   // Legacy assignment-based checkpoint mutations fail closed.
@@ -793,6 +839,7 @@ export class LibsqlStorage implements StorageProvider {
     this.requireAdmin(context);
     const id = companyId(context.scope.companyId);
     if (manifest.companyId !== id) invalid();
+    if (manifest.schemaVersion === 1) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Version 1 backup requires migration before restore');
     if (manifest.schemaVersion !== schemaVersion) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Unsupported backup schema version');
     const target = resolve(destination);
     if (existsSync(target)) conflict();

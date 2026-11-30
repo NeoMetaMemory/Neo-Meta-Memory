@@ -274,7 +274,27 @@ export interface SubscriberCheckpoint {
 export interface EventSubscriber {
   id: string;
   eventVersions: Record<string, readonly number[]>;
+  /** Persist effects idempotently by event ID. A crash or expired lease can
+   * cause concurrent or repeated delivery, including after an effect commits.
+   * Resolve only after durable effects have committed. */
   handle(event: Event): Promise<void>;
+}
+
+/** Trusted host-only capability bound to one consumer and one exact scope.
+ * A lease token fences stale completions, including repeated claims by one owner. */
+export interface OutboxLease {
+  event: Event;
+  token: string;
+  expiresAt: number;
+}
+export type OutboxClaim =
+  | { state: 'empty' }
+  | { state: 'blocked'; retryAt: number }
+  | { state: 'claimed'; lease: OutboxLease };
+export interface DurableOutboxConsumer {
+  claimCheckpoint(now: number, leaseMs: number): Promise<OutboxClaim>;
+  markProcessed(lease: OutboxLease, now: number): Promise<boolean>;
+  release(lease: OutboxLease, now: number, retryAt: number): Promise<boolean>;
 }
 
 /** Runtime result contracts for the in-process provider boundary. */

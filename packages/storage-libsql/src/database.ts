@@ -1,16 +1,16 @@
 import { createClient } from '@libsql/client';
 import type { Client, InValue, Row } from '@libsql/client';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
-import { existsSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, openSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MemoryError } from '@nmm/contracts';
 
 export const tables = ['source_heads', 'source_revisions', 'claims', 'decisions', 'conditions',
   'reviews', 'review_entries', 'work_log', 'outbox_events', 'consumer_checkpoints', 'capture_idempotency', 'revision_order', 'erasure_pending', 'redaction_lineage'] as const;
 export type Table = typeof tables[number] | 'audit_events';
-export const schemaVersion = 1 as const;
+export const schemaVersion = 2 as const;
 
 // A failed native BEGIN can retain a statement until GC. Coordinate local
 // connections to the same file; other processes still use bounded busy retry.
@@ -77,12 +77,13 @@ export class Database {
       await retry(() => client!.execute('SELECT count(*) FROM sqlite_master'));
       const version = Number((await db.sql('PRAGMA user_version'))[0]?.user_version);
       // Refuse unsupported existing files before changing their journal mode or schema.
-      if (version !== schemaVersion && !(initialize && !existed && version === 0)) throw unavailable();
+      if (version !== schemaVersion && !(initialize && (version === 1 || (!existed && version === 0)))) throw unavailable();
       if (initialize) {
         if (version === schemaVersion) await db.validateSchema();
         await retry(() => client!.execute('PRAGMA journal_mode = WAL'));
         await client.execute('PRAGMA synchronous = FULL');
         await client.execute('PRAGMA secure_delete = ON');
+        if (version === 1) await db.migrateV1(path);
         if (version === 0) await db.transaction(async () => {
           const current = Number((await db.sql('PRAGMA user_version'))[0]?.user_version);
           if (current === schemaVersion) return;
@@ -103,6 +104,39 @@ export class Database {
       await releaseNativeHandles();
       throw unavailable();
     }
+  }
+
+  private async migrateV1(path: string): Promise<void> {
+    await this.transaction(async () => {
+      const current = Number((await this.sql('PRAGMA user_version'))[0]?.user_version);
+      if (current === schemaVersion) return;
+      if (current !== 1) throw unavailable();
+      const expected = await this.digest(1);
+      // BEGIN IMMEDIATE excludes competing writers. A separate WAL reader can
+      // vacuum the committed v1 snapshot while the migration holds that lock.
+      const backup = path + '.v1-' + randomUUID() + '.backup';
+      const reader = createClient({ url: pathToFileURL(path).href, encryptionKey: this.#key.toString('hex') });
+      try {
+        await reader.execute('PRAGMA busy_timeout = 50');
+        await reader.execute('PRAGMA synchronous = FULL');
+        await reader.execute({ sql: 'VACUUM INTO ?', args: [backup] });
+      } finally { reader.close(); }
+      const snapshotClient = createClient({ url: pathToFileURL(backup).href, encryptionKey: this.#key.toString('hex') });
+      const snapshot = new Database(snapshotClient, Buffer.from(this.#key), this.audit, backup);
+      try {
+        if (await snapshot.digest(1) !== expected) throw unavailable();
+      } finally { await snapshot.close(false); }
+      const fd = openSync(backup, 'r+');
+      try { fsyncSync(fd); } finally { closeSync(fd); }
+      if (process.platform !== 'win32') {
+        const directory = openSync(resolve(backup, '..'), 'r');
+        try { fsyncSync(directory); } finally { closeSync(directory); }
+      }
+      // V1 recorded a claim as completion. It cannot distinguish success from
+      // a crashed claimant. Replay these events using the idempotency contract.
+      if (!this.audit) await this.sql('DELETE FROM consumer_checkpoints');
+      await this.sql('PRAGMA user_version = ' + schemaVersion);
+    });
   }
 
   async sql(sql: string, args: InValue[] = []): Promise<Row[]> {
@@ -189,8 +223,8 @@ export class Database {
     } else await this.sql('INSERT INTO ' + table + '(scope,id,rev,body,content_hash) VALUES(?,?,?,?,?)',args);
   }
 
-  async validateSchema(): Promise<void> {
-    if (Number((await this.sql('PRAGMA user_version'))[0]?.user_version) !== schemaVersion) throw unavailable();
+  async validateSchema(version: 1 | 2 = schemaVersion): Promise<void> {
+    if (Number((await this.sql('PRAGMA user_version'))[0]?.user_version) !== version) throw unavailable();
     const objects = await this.sql("SELECT name,type,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'");
     for (const table of this.audit ? ['audit_events'] as const : tables) {
       if (!objects.some(row => row.name === table && row.type === 'table')) throw unavailable();
@@ -232,8 +266,8 @@ export class Database {
     }
   }
 
-  async digest(): Promise<string> {
-    await this.validateSchema();
+  async digest(version: 1 | 2 = schemaVersion): Promise<string> {
+    await this.validateSchema(version);
     const contents: unknown[] = [];
     for (const table of this.audit ? ['audit_events'] as const : tables) {
       const rows = await this.sql('SELECT * FROM ' + table + ' ORDER BY scope,id,rev');
