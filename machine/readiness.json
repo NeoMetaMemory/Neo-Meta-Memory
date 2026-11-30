@@ -158,9 +158,7 @@
       "milestone": "M2",
       "title": "Review lifecycle completion: supersede notice, pending premises, confirmClaim, reassign",
       "status": "not_started",
-      "depends": [
-        "NMM-14"
-      ],
+      "depends": [],
       "acceptance": [
         "tsc -b",
         "pnpm exec vitest run packages/decision-review/test/lifecycle-m2.test.ts",
@@ -168,7 +166,7 @@
         "pnpm exec vitest run apps/server/test/openapi.test.ts  (new routes in the OpenAPI document)",
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
-      "note": "Supersede an unresolved review when the premise returns inside the condition, with a note and an owner notice on the pull queue. Show proposed claims that would cross a condition as pending premises on the review queue (they never open a review alone). Add confirmClaim (supervisor operation, HTTP route only, not an MCP tool) and the reassign action on updateReview. Only resolution changes a decision."
+      "note": "Supersede an unresolved review when the premise returns inside the condition, with a note and an owner notice on the pull queue. Show proposed claims that would cross a condition as pending premises on the review queue (they never open a review alone). Add confirmClaim (supervisor operation, HTTP route only, not an MCP tool) and the reassign action on updateReview. Only resolution changes a decision. PM 2026-11-30: started before NMM-14 to save time; it leaves the reconciliation trigger alone and NMM-14 moves it to the outbox."
     },
     {
       "id": "NMM-18",
@@ -213,7 +211,7 @@
         "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-acceptance.test.mjs --test-name-pattern \"pending update\"",
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
-      "note": "Cards, overviews and handoff pages become stored projections at the narrowest covering scope, each with a rebuild checkpoint, built by an outbox subscriber. A full rebuild from canonical records is byte-identical to the incremental result. While a projection lags, handoff returns a pending-update marker and resolves current facts from canonical records. Handoff shows stale premises and the owner of each decision and review."
+      "note": "Cards, overviews and handoff pages become stored projections at the narrowest covering scope, each with a rebuild checkpoint, built by an outbox subscriber. A full rebuild from canonical records is byte-identical to the incremental result. While a projection lags, handoff returns a pending-update marker and resolves current facts from canonical records. Handoff shows stale premises and the owner of each decision and review. PM 2026-11-30: also purge and rebuild saved pages when a revision is redacted (moved here from NMM-22). Schema tables arrive as version 3 through the NMM-13 migration framework."
     },
     {
       "id": "NMM-21",
@@ -235,15 +233,13 @@
       "milestone": "M2",
       "title": "Redaction and company purge operations (T13)",
       "status": "not_started",
-      "depends": [
-        "NMM-20"
-      ],
+      "depends": [],
       "acceptance": [
         "tsc -b",
         "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-acceptance.test.mjs --test-name-pattern \"T13\"  (scan store, projections, indexes and new backup for the synthetic secret; tombstone present; purged backup unreadable)",
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
-      "note": "Admin operations over HTTP (not MCP): redact(revisionRef, reason) replaces content with a tombstone, purges and rebuilds dependent projections and indexes, and is audited; purgeCompany(companyID, confirmation) needs admin plus a second confirmation and crypto-shreds the key so the live store and its backups become unreadable. A backup taken after redaction holds no redacted content."
+      "note": "Admin operations over HTTP (not MCP): redact(revisionRef, reason) replaces content with a tombstone, purges and rebuilds dependent projections and indexes, and is audited; purgeCompany(companyID, confirmation) needs admin plus a second confirmation and crypto-shreds the key so the live store and its backups become unreadable. A backup taken after redaction holds no redacted content. PM 2026-11-30: started before NMM-20; saved-page purging on redaction moved to NMM-20."
     },
     {
       "id": "NMM-23",
@@ -300,7 +296,7 @@
       "id": "NMM-26",
       "milestone": "M2",
       "title": "Test hygiene from M1 follow-ups",
-      "status": "not_started",
+      "status": "done",
       "depends": [],
       "acceptance": [
         "tsc -b",
@@ -308,7 +304,7 @@
         "The entities compile-time test passes 20 of 20 runs while another vitest run loads the machine",
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
-      "note": "Fix the flaky compile-time test in packages/contracts/test/entities.test.ts (ts.createProgram can pass the 5 s timeout under load): give it its own timeout or a shared program. Restore coverage in the two recall escaping tests for a malicious metric, subject and units under the tightened label and identifier schemas. Make test cleanups retry EBUSY on Windows instead of swallowing it, and fail if the directory is still there."
+      "note": "Fix the flaky compile-time test in packages/contracts/test/entities.test.ts (ts.createProgram can pass the 5 s timeout under load): give it its own timeout or a shared program. Restore coverage in the two recall escaping tests for a malicious metric, subject and units under the tightened label and identifier schemas. Make test cleanups retry EBUSY on Windows instead of swallowing it, and fail if the directory is still there. DONE: compile-time checks share one TypeScript program per file (beforeAll 60 s; fixtures keep @ts-expect-error, so a lost compile error fails the test, reviewer confirmed by mutation); entities test passed 20/20 under concurrent load. Recall escaping coverage restored for metric and subject with schema-valid paired-punctuation citations; both tests fail when escaping is disabled (helper and reviewer confirmed). Units cannot hold escapable characters under identifierSchema, so only secret-scan and untrusted-block coverage applies. Host, storage and decision-storage cleanups retry EBUSY with rm maxRetries 10 and then assert removal. Left as is: spikes/libsql-store cleanup (spike is outside the workspace and not runnable)."
     }
   ]
 }
