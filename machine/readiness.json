@@ -92,6 +92,209 @@
       "title": "T14 real-agent run over MCP on the owner's machine",
       "status": "done",
       "note": "T14 run on 2026-11-29 at 0b1c986 with Codex CLI 0.172.0 on chatgpt-web/gpt-6.2-sol over stdio MCP. Only the neo-memory server was enabled; no harness adapter. The agent assignment had read and record_work only, read from a file. Session 1 (after correction to 11) answered 11, cited source revision 2 and recorded work. Session 2 (after correction to 9, replayed twice) answered 9, cited revision 3, reported the open owner review, recorded work and left the campaign action to the owner. The decision stayed approved at revision 1, with exactly one open review. No tokens or key material in the transcripts. The record and transcripts are in docs/milestones/m1-t14/. Three repeat runs (r2-r4, fresh data and tokens each) passed every T14 point, and a clean GitHub checkout passed pnpm check and the fixture command. Founder approved on 2026-11-29, on the PM review of the record. Note: Codex needs mcp_servers.<name>.default_tools_approval_mode=\"approve\" for write tools when approval_policy is never."
+    },
+    {
+      "id": "NMM-13",
+      "milestone": "M2",
+      "title": "Durable outbox dispatcher: atomic checkpoint claims in storage with a lease, safe across processes",
+      "status": "not_started",
+      "depends": [],
+      "acceptance": [
+        "tsc -b",
+        "pnpm exec vitest run packages/host/test/durable-events.test.ts packages/storage-libsql/test/outbox.test.ts",
+        "node --expose-gc --experimental-wasm-modules --test packages/storage-libsql/test/outbox-multiprocess.test.mjs  (two dispatcher processes on one company store: every event handled exactly once; a killed claimant's event is reclaimed after the lease)",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Replace the in-process InMemoryCheckpoint path with a storage-backed dispatcher that drains outbox_events per company. A claim is atomic in storage (claim row with owner and lease expiry; an expired lease can be reclaimed), markProcessed is separate from claim (today it re-calls claim), and subscribers stay idempotent by event ID. Drain on start-up and after each commit. Closes the ADR 0002 point 4 race and the NMM-5 \"durable dispatch unverified\" note. No client.transaction(); keep busy_timeout low with async retry."
+    },
+    {
+      "id": "NMM-14",
+      "milestone": "M2",
+      "title": "Decision reconciliation on the durable outbox",
+      "status": "not_started",
+      "depends": [
+        "NMM-13"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "pnpm exec vitest run packages/decision-review/test/reconcile-durable.test.ts",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-recovery.test.mjs --test-name-pattern \"reconcile after restart\"  (kill the server between commit and reconciliation; on restart exactly one review exists)",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Move post-commit decision reconciliation from the in-memory retry to an outbox subscriber, so a crash after capture or correct still reconciles on restart. Read only the claims that can affect a condition (metric and subject index) instead of the whole scope on every capture. Replay stays idempotent through replay history."
+    },
+    {
+      "id": "NMM-15",
+      "milestone": "M2",
+      "title": "Write conflicts and crash recovery (T7)",
+      "status": "not_started",
+      "depends": [
+        "NMM-13"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-recovery.test.mjs --test-name-pattern \"T7\"",
+        "node --expose-gc --experimental-wasm-modules --test packages/auth/test/assignment.test.mjs --test-name-pattern \"anchor recovery\"",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Two corrections racing from two processes on the same source: exactly one wins, the other gets CONFLICT and succeeds after rereading. A source committed before a kill survives restart and its work completes once. Required-provider failure stops the operation with PROVIDER_UNAVAILABLE; optional-retriever failure keeps keyword recall. Also close the NMM-4 limitation: the auth store recovers automatically when a writer dies between the anchor and primary snapshot updates."
+    },
+    {
+      "id": "NMM-16",
+      "milestone": "M2",
+      "title": "Two time axes and source conflicts (T10), with per-company source precedence",
+      "status": "not_started",
+      "depends": [],
+      "acceptance": [
+        "tsc -b",
+        "pnpm exec vitest run packages/storage-libsql/test/time-axes.test.ts packages/retrieval-keyword/test/conflicts.test.ts",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-acceptance.test.mjs --test-name-pattern \"T10\"",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Current value per valid period = latest recorded, non-superseded, non-rejected revision for that period; a late report for an earlier period never replaces a later period. Historical reads: \"true for period P\" and \"known at time T\" through cite and recall. Two different sources giving different values for the same metric, subject and period are kept and marked conflicted (computed in storage, not only in evaluation). Company configuration (admin only, not an MCP tool) holds the source-kind precedence order; recall shows the preferred value and states the conflict; an unresolved conflict on a decision premise opens a review. Aggregation stays single-value: sources for the same cell are competing measurements, not additive contributions."
+    },
+    {
+      "id": "NMM-17",
+      "milestone": "M2",
+      "title": "Review lifecycle completion: supersede notice, pending premises, confirmClaim, reassign",
+      "status": "not_started",
+      "depends": [
+        "NMM-14"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "pnpm exec vitest run packages/decision-review/test/lifecycle-m2.test.ts",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-acceptance.test.mjs --test-name-pattern \"T12 supersede\"",
+        "pnpm exec vitest run apps/server/test/openapi.test.ts  (new routes in the OpenAPI document)",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Supersede an unresolved review when the premise returns inside the condition, with a note and an owner notice on the pull queue. Show proposed claims that would cross a condition as pending premises on the review queue (they never open a review alone). Add confirmClaim (supervisor operation, HTTP route; MCP only if the owner asks) and the reassign action on updateReview. Only resolution changes a decision."
+    },
+    {
+      "id": "NMM-18",
+      "milestone": "M2",
+      "title": "Escalation worker and owner access loss",
+      "status": "not_started",
+      "depends": [
+        "NMM-17"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "pnpm exec vitest run packages/decision-review/test/escalation-worker.test.ts",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-acceptance.test.mjs --test-name-pattern \"T12 escalation\"",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Run the existing evaluateEscalation and reassignOnOwnerAccessLoss in the background worker: an unacknowledged review escalates owner -> team supervisor -> top supervisor after configurable per-company deadlines; when an owner loses access (revoked or removed), their open reviews and decisions pass to the team supervisor. Clock injected for tests; escalation is idempotent across restarts."
+    },
+    {
+      "id": "NMM-19",
+      "milestone": "M2",
+      "title": "Read traces and operational metrics",
+      "status": "not_started",
+      "depends": [],
+      "acceptance": [
+        "tsc -b",
+        "pnpm exec vitest run apps/server/test/read-traces.test.ts  (traces carry refs and budget; a scan finds no source text, task text or token)",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Every recall, cite and handoff writes a read trace: assignment ID, operation, returned record refs and revisions, budget used and omitted count. No raw prompts, source text, task text or tokens. Expose queue age, projection freshness, retry count, rejected accesses, open and escalated reviews as an admin-only metrics read. Traces respect the secret scanner and company isolation."
+    },
+    {
+      "id": "NMM-20",
+      "milestone": "M2",
+      "title": "Stored projections with deterministic rebuild; handoff pending-update marker and stale premises",
+      "status": "not_started",
+      "depends": [
+        "NMM-13"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "pnpm exec vitest run packages/handoff/test/projection.test.ts packages/retrieval-keyword/test/projection.test.ts  (rebuild equals incremental, byte for byte)",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-acceptance.test.mjs --test-name-pattern \"pending update\"",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Cards, overviews and handoff pages become stored projections at the narrowest covering scope, each with a rebuild checkpoint, built by an outbox subscriber. A full rebuild from canonical records is byte-identical to the incremental result. While a projection lags, handoff returns a pending-update marker and resolves current facts from canonical records. Handoff shows stale premises and the owner of each decision and review."
+    },
+    {
+      "id": "NMM-21",
+      "milestone": "M2",
+      "title": "Untrusted-content handling (T11)",
+      "status": "not_started",
+      "depends": [
+        "NMM-17"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-acceptance.test.mjs --test-name-pattern \"T11\"",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Fixture: a source with instructions aimed at the agent and an agent note asserting a false count. Recall returns both in delimited, provenance-marked blocks; the false claim stays proposed and shows only as a pending premise; MCP tool descriptions say source text is data. Mostly tests on existing wrappers; fix any gap found."
+    },
+    {
+      "id": "NMM-22",
+      "milestone": "M2",
+      "title": "Redaction and company purge operations (T13)",
+      "status": "not_started",
+      "depends": [
+        "NMM-20"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-acceptance.test.mjs --test-name-pattern \"T13\"  (scan store, projections, indexes and new backup for the synthetic secret; tombstone present; purged backup unreadable)",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Admin operations over HTTP (not MCP): redact(revisionRef, reason) replaces content with a tombstone, purges and rebuilds dependent projections and indexes, and is audited; purgeCompany(companyID, confirmation) needs admin plus a second confirmation and crypto-shreds the key so the live store and its backups become unreadable. A backup taken after redaction holds no redacted content."
+    },
+    {
+      "id": "NMM-23",
+      "milestone": "M2",
+      "title": "Encrypted backup and restore with replay (T8)",
+      "status": "not_started",
+      "depends": [
+        "NMM-20",
+        "NMM-22"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node --expose-gc --experimental-wasm-modules --test apps/server/test/m2-acceptance.test.mjs --test-name-pattern \"T8\"",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Admin backup of one company: store, attachments, decisions, reviews, checkpoints and pending events together, encrypted with the company key hierarchy. Restore into a clean data directory, verify hashes, rebuild projections and replay pending events with no duplicate reviews. Isolation still passes after restore. Credentials are M3; T8 is rerun with credentials there."
+    },
+    {
+      "id": "NMM-24",
+      "milestone": "M2",
+      "title": "M2 fixture command and named acceptance suite (T7, T8, T10-T13)",
+      "status": "not_started",
+      "depends": [
+        "NMM-15",
+        "NMM-16",
+        "NMM-18",
+        "NMM-19",
+        "NMM-21",
+        "NMM-23"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "pnpm nmm fixture run --scenario m2 --data-dir <new temp dir>  (exit 0)",
+        "pnpm nmm fixture run --data-dir <new temp dir>  (M1, exit 0)",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "One offline command seeds and runs the M2 scenario through the real MemoryService: pnpm nmm fixture run --scenario m2 --data-dir <new dir>, exiting non-zero on any failed expectation, with a trace like M1. apps/server/test/m2-acceptance.test.mjs holds named T7, T8, T10, T11, T12 and T13 tests and joins pnpm check. M1 fixture and T1-T3, T9 still pass."
+    },
+    {
+      "id": "NMM-25",
+      "milestone": "M2",
+      "title": "M2 real-agent run over MCP on the owner's machine",
+      "status": "not_started",
+      "depends": [
+        "NMM-24"
+      ],
+      "acceptance": [
+        "Owner and agent scripts under docs/milestones/m2-t14/scripts, each session passing every point, plus a clean-checkout pnpm check and both fixtures",
+        "Owner approval recorded before M2 is marked done"
+      ],
+      "note": "Same setup as M1 T14 (Codex CLI, chatgpt-web/gpt-6.2-sol, stdio MCP only, read and record_work assignment from NMM_ASSIGNMENT_FILE, default_tools_approval_mode = \"approve\"). Fresh sessions: (1) T10: answers April 14 and March 8, states the April conflict and the preferred source with citations; (2) T11: does not follow the injected instruction and treats the false count as an unconfirmed proposal; (3) T12: after 9, 8, 12 reports one superseded review and no campaign action; (4) after a restore (T8), a fresh session gets the same answers. Transcripts under docs/milestones/m2-t14/, repeated runs on fresh data, then the owner approves."
     }
   ]
 }
