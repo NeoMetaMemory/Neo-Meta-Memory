@@ -44,9 +44,10 @@ Every operation takes an assignment and checks it first. "Not found" and "not pe
 - `forgetPeer(assignment, peerID, reason)` redacts every revision about the peer the caller may redact, tombstones its aliases and purges profile projections and indexes. Needs `redact`; audited.
 
 **Supervisor operations**
-- `listReviews(assignment, filter)` returns permitted reviews by state, owner and escalation level.
-- `updateReview(assignment, reviewID, action)` acknowledges, resolves (`proceed`, `revise`, `cancel`) or reassigns a review. Only resolution changes the decision's status.
-- `confirmClaim(assignment, claimID, verdict)` confirms or rejects a proposed claim. From M2b, a person whose assignment subject is an alias of a peer may also confirm or reject facts about that peer.
+- `listReviews(assignment, filter)` returns permitted reviews by state, owner and escalation level. With `includePendingPremises: true` it returns `{ reviews, pendingPremises }` (the MCP tool sets this by default); otherwise it returns `Review[]`. Pending premise values need `read` as well as `review`.
+- `updateReview(assignment, reviewID, action)` acknowledges, resolves (`proceed`, `revise`, `cancel`) or reassigns a review. Only resolution changes the decision's status. Only the current owner may resolve or reassign; anyone else gets NOT_FOUND. Reassigning resets the review to `open` and records who reassigned it, to whom and when as a review entry and a `review.reassigned` event. A supervisor takes over only through escalation or owner access loss.
+- `confirmClaim(assignment, claimID, verdict)` confirms or rejects a proposed claim. Only a person (role `human` or `person`) holding `review` may, and never the claim's author (same assignment or subject); anyone else gets NOT_FOUND. The new revision keeps the claim's `recordedAt` and `validPeriod` and records `confirmedAt`. Repeating the same verdict returns the existing revision. The claim value is returned only with `read` as well. From M2b, a person whose assignment subject is an alias of a peer may also confirm or reject facts about that peer.
+- `handoff` includes `recentChanges`, the 20 most recent superseded reviews, newest first, for callers holding `review`.
 
 **Executor operation**
 - `useCredential(assignment, handle, tool, action)` is called by the harness's tool executor, never exposed as an MCP tool to the model. It checks the grant and the allowed tool and action, returns or injects the value over the authenticated channel, and writes an audit event.
