@@ -39,7 +39,8 @@ describe('versioned HTTP OpenAPI contract', () => {
     expect(documented).toEqual(expected);
 
     // Exercise the actual request dispatcher with an isolated service, without opening any storage.
-    const service = Object.fromEntries(Object.keys(HTTP_ROUTES).map(operation => [operation, async () => ({ operation })])) as unknown as MemoryService;
+    const service = { ...Object.fromEntries(Object.keys(HTTP_ROUTES).map(operation => [operation, async () => ({ operation })])),
+      authenticates: async () => true } as unknown as MemoryService;
     const server = await startHttpServer(service, 0);
     try {
       for (const [path, methods] of Object.entries(documented)) {
