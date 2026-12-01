@@ -20,7 +20,7 @@ const assignment = await verifier.verify(token, requestedOperation, requestedSco
 
 The verifier returns an effective Assignment or rejects with `MemoryError('NOT_FOUND')`, message `Not found`. The internal audit sink receives only a fixed reason enum and an allow/deny boolean. Do not expose that sink through an agent-facing API. The host verifies each scope before access and enforces the signed recall budget. The executor-only credential boundary remains the responsibility of the host and executor.
 
-The issuer registry, revocation list and clock store have in-memory and JSON implementations. Use the persistent clock store for service deployments. The clock's high-water mark is observed on every verification. A rollback exceeding 5,000 ms (configurable) denies access with the internal clock_rollback reason. Within tolerance the verifier uses the high-water mark for expiry.
+The issuer registry, revocation list and clock store have in-memory and JSON implementations. Use the persistent clock store for service deployments. The clock's high-water mark is observed on every verification. A rollback exceeding 5,000 ms (configurable) denies access with the internal clock_rollback reason. Within tolerance the verifier uses the high-water mark for expiry. The JSON clock store persists the mark only when it advances by at least 1,000 ms; smaller advances stay in that process's memory, so each verification does not cost several fsync'd writes under the cross-process store lock. Another process may therefore see a stored mark up to 1,000 ms behind, well inside the rollback tolerance.
 
 ## Wire format and scope
 

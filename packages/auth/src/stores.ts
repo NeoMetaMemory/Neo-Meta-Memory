@@ -341,15 +341,24 @@ export class JsonRevocationStore implements RevocationStore {
   }
   revoke(id: string) { this.state.update(values => [...new Set([...values, revocationId(id)])]); }
 }
+/**
+ * Every verification observes the clock. Persisting each observation costs several fsync'd writes under the
+ * cross-process store lock, which under load starves other verifiers into the lock timeout. Advances smaller than
+ * this are therefore kept in memory only. Another process may see a stored high-water mark that lags by less than
+ * this, well inside the rollback tolerance; this process always uses its own exact high-water mark.
+ */
+const clockPersistGranularityMs = 1000;
 export class JsonClockStore implements ClockStore {
   private readonly state: JsonState<number>;
+  private latest = 0;
   constructor(directory: string) { this.state = new JsonState(directory, 'clock.json', validateTime); }
   observe(now: number, toleranceMs: number) {
     let effective: number | undefined;
     this.state.update(previous => {
-      effective = effectiveTime(previous, now, toleranceMs);
-      return effective ?? previous;
+      effective = effectiveTime(Math.max(previous, this.latest), now, toleranceMs);
+      return effective !== undefined && effective - previous >= clockPersistGranularityMs ? effective : previous;
     });
+    if (effective !== undefined) this.latest = effective;
     return effective;
   }
 }

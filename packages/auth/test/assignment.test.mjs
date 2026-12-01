@@ -391,6 +391,30 @@ test('clock does not rewrite unchanged high-water marks and dead or incomplete l
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('clock keeps sub-second advances in memory, persists larger ones, and still detects rollback', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-clock-granularity-'));
+  try {
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    const clock = new JsonClockStore(dir);
+    clock.observe(now, 5000);
+    const path = join(dir, 'clock.json');
+    const persisted = readFileSync(path);
+    // Each verification observes the clock; small advances must not rewrite the store.
+    for (let step = 1; step <= 50; step++) assert.equal(clock.observe(now + step * 10, 5000), now + step * 10);
+    assert.deepEqual(readFileSync(path), persisted);
+    // This process keeps its exact high-water mark, so a rollback is measured from now + 500.
+    assert.equal(clock.observe(now + 100, 5000), now + 500);
+    assert.equal(clock.observe(now - 4600, 5000), undefined);
+    // Another process sees the persisted mark, which lags by less than the granularity.
+    assert.equal(new JsonClockStore(dir).observe(now - 4000, 5000), now);
+    assert.equal(new JsonClockStore(dir).observe(now - 6000, 5000), undefined);
+    assert.equal(clock.observe(now + 1000, 5000), now + 1000);
+    assert.equal(JSON.parse(readFileSync(path)).generation, JSON.parse(persisted).generation + 1);
+    assert.equal(new JsonClockStore(dir).observe(now - 4500, 5000), undefined);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 for (const change of ['deleted', 'replaced']) {
   test('running verifier denies access when the persisted MAC key is ' + change, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'nmm-state-key-'));
