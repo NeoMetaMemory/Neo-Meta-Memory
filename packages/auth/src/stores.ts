@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync, renameSync, rmSync, writeFileSync, openSync, closeSync, fsyncSync, fstatSync, linkSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
+import { threadId } from 'node:worker_threads';
 import { idSchema, issuerSchema } from '@nmm/contracts';
 import type { Issuer } from '@nmm/contracts';
 import { normalizePublicKey } from './keys.js';
@@ -132,7 +133,11 @@ function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; }
   catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
 }
-type LockOwner = { nonce: string; pid: number; timestamp: number };
+type LockOwner = { nonce: string; pid: number; threadId: number; timestamp: number };
+// Locks this thread currently holds. Locking is synchronous, so a lock naming this process and thread that is not
+// held here was abandoned: its release failed, for example because a scanner kept the file open on Windows.
+// Without this, a long-running server would wait out the whole lease on its own leftover lock and deny every request.
+const heldLocks = new Set<string>();
 type LockSnapshot = { contents: string; stale: boolean };
 // Windows reports a lock file that another process is deleting or renaming
 // (delete pending) as EPERM, EACCES or EBUSY. Treat those as contention and retry.
@@ -142,7 +147,7 @@ function contended(error: unknown): boolean {
 }
 
 function newLockOwner(): LockOwner {
-  return { nonce: randomUUID(), pid: process.pid, timestamp: Date.now() };
+  return { nonce: randomUUID(), pid: process.pid, threadId, timestamp: Date.now() };
 }
 function readLock(filename: string): LockSnapshot | undefined {
   let fd: number;
@@ -159,7 +164,9 @@ function readLock(filename: string): LockSnapshot | undefined {
     if (owner && typeof owner.pid === 'number' && Number.isSafeInteger(owner.pid) && owner.pid > 0 &&
         typeof owner.timestamp === 'number' && Number.isFinite(owner.timestamp)) {
       // Also recognize legacy PID/timestamp locks left behind by older CLI versions.
-      return { contents, stale: age > lockLeaseMs ||
+      const abandonedHere = owner.pid === process.pid && owner.threadId === threadId &&
+        typeof owner.nonce === 'string' && !heldLocks.has(owner.nonce);
+      return { contents, stale: abandonedHere || age > lockLeaseMs ||
         Date.now() - owner.timestamp > lockLeaseMs || !pidAlive(owner.pid) };
     }
     return { contents, stale: age > lockLeaseMs };
@@ -173,9 +180,10 @@ function releaseLock(filename: string, owner: LockOwner): void {
       if (current?.contents === JSON.stringify(owner) && !current.stale) rmSync(filename, { force: true });
       return;
     } catch (error) {
-      // A lock left behind expires after the lease, so giving up here is safe.
-      if (!contended(error) || attempt >= 20) return;
-      Atomics.wait(waitCell, 0, 0, 5);
+      // A lock left behind is recovered by the next acquirer, so giving up here is safe. Retry for about a second
+      // first, since an on-access scanner can hold a just-written file for a while under load.
+      if (!contended(error) || attempt >= 100) return;
+      Atomics.wait(waitCell, 0, 0, 10);
     }
   }
 }
@@ -193,6 +201,7 @@ function recoverLock(filename: string, depth = 0): void {
     catch (inner) { if (!contended(inner)) throw inner; }
     return;
   }
+  heldLocks.add(owner.nonce);
   try {
     const candidate = readLock(filename);
     if (!candidate?.stale) return;
@@ -210,7 +219,10 @@ function recoverLock(filename: string, depth = 0): void {
       throw new Error('State lock changed during recovery');
     }
     rmSync(displaced);
-  } finally { releaseLock(gate, owner); }
+  } finally {
+    releaseLock(gate, owner);
+    heldLocks.delete(owner.nonce);
+  }
 }
 function withLock<T>(lock: string, action: (assertOwner: () => void) => T): T {
   const deadline = performance.now() + lockTimeoutMs;
@@ -237,13 +249,18 @@ function withLock<T>(lock: string, action: (assertOwner: () => void) => T): T {
         throw new Error('State lock lost; retry operation');
       }
     };
+    heldLocks.add(owner.nonce);
     try {
       assertOwner();
       const result = action(assertOwner);
       assertOwner();
       return result;
     }
-    finally { releaseLock(lock, owner); }
+    finally {
+      // Release while still marked as held, so the release does not mistake this lock for an abandoned one.
+      releaseLock(lock, owner);
+      heldLocks.delete(owner.nonce);
+    }
   }
 }
 

@@ -415,6 +415,43 @@ test('clock keeps sub-second advances in memory, persists larger ones, and still
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a lock this process failed to release is recovered at once instead of blocking its own next read', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-abandoned-lock-'));
+  try {
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    const moduleUrl = new URL('../dist/index.js', import.meta.url).href;
+    // On Windows an on-access scanner can keep a just-written lock file open, so every delete attempt fails.
+    const child = spawnSync(process.execPath, ['--experimental-wasm-modules', '--input-type=module', '-e', `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const { dir, moduleUrl } = JSON.parse(process.env.NMM_TEST_ABANDONED_LOCK);
+      const rm = fs.rmSync;
+      let failing = true;
+      fs.rmSync = (path, options) => {
+        if (failing && String(path).endsWith('revocations.json.lock')) {
+          throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        }
+        return rm(path, options);
+      };
+      syncBuiltinESMExports();
+      const auth = await import(moduleUrl);
+      const store = new auth.JsonRevocationStore(dir);
+      if (!fs.existsSync(dir + '/owner/revocations.json.lock')) throw new Error('lock was not left behind');
+      failing = false;
+      const started = performance.now();
+      store.hasAny(['${randomUUID()}']);
+      console.log(JSON.stringify({ ms: performance.now() - started }));
+    `], { env: { ...process.env, NMM_TEST_ABANDONED_LOCK: JSON.stringify({ dir, moduleUrl }) },
+      encoding: 'utf8', timeout: 30000, windowsHide: true });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    const { ms } = JSON.parse(child.stdout.trim().split('\n').at(-1));
+    assert.ok(ms < 5000, 'the read waited ' + Math.round(ms) + ' ms on its own abandoned lock');
+    assert.equal(existsSync(join(dir, 'owner', 'revocations.json.lock')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 for (const change of ['deleted', 'replaced']) {
   test('running verifier denies access when the persisted MAC key is ' + change, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'nmm-state-key-'));
