@@ -40,7 +40,7 @@ export interface ClaimQuery extends AsOf {
   subject?: string;
   history?: boolean;
 }
-export type WorkInput = Pick<WorkLogEntry, 'done' | 'open' | 'nextSessionNotes' | 'referencedRecords'>;
+export type WorkInput = Pick<WorkLogEntry, 'done' | 'open' | 'nextSessionNotes' | 'referencedRecords'> & { requestKey?: string | undefined };
 export interface DecisionInput {
   owner: string;
   evidenceRefs: RecordRef[];
@@ -73,6 +73,7 @@ export const retrievalQuerySchema = z.object({
 }).strict();
 
 export const workInputSchema = z.object({
+  requestKey: z.string().min(1).optional(),
   done: z.array(nonEmptyText),
   open: z.array(nonEmptyText),
   nextSessionNotes: z.array(nonEmptyText),
@@ -232,7 +233,7 @@ export interface StorageProvider extends Provider {
   createReview(context: OperationContext, review: Review): Promise<Review>;
   readReplayHistory(context: OperationContext, decisionId: string, condition?: Condition): Promise<RecordRef[]>;
   correct(context: OperationContext, expectedRevision: number, replacement: SourceRevision, event: Event, claims: readonly ActiveClaim[], requestKey?: string, attestation?: object, originalRequest?: CaptureInput): Promise<SourceRevision>;
-  recordWork(context: OperationContext, entry: WorkLogEntry): Promise<WorkLogEntry>;
+  recordWork(context: OperationContext, entry: WorkLogEntry, requestKey?: string): Promise<WorkLogEntry>;
   recordDecision(context: OperationContext, decision: Decision): Promise<Decision>;
   listReviews(context: OperationContext, filter: ReviewFilter): Promise<Review[]>;
   updateReview(context: OperationContext, review: Review, expectedState: Review['state']): Promise<Review>;

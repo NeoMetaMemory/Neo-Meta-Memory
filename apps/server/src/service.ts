@@ -402,6 +402,7 @@ export class MemoryService {
       this.initializer.ensureScope(scope);
       const projectId = parsed.data.projectId ?? assignment.projectId;
       const entry: WorkInput = {
+        ...(parsed.data.requestKey === undefined ? {} : { requestKey: parsed.data.requestKey }),
         done: parsed.data.done,
         open: parsed.data.open,
         nextSessionNotes: parsed.data.nextSessionNotes,

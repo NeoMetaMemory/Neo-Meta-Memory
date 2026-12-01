@@ -116,7 +116,7 @@ test('parallel CLI breakers recover one stale lease and serialize every revoke',
   try {
     const init = spawnSync(process.execPath, [cli, 'issuer', 'init', '--data-dir', dir], { stdio: 'ignore' });
     assert.equal(init.status, 0);
-    const lock = join(dir, 'revocations.json.lock');
+    const lock = join(dir, 'owner', 'revocations.json.lock');
     writeFileSync(lock, JSON.stringify({ nonce: randomUUID(), pid: process.pid, timestamp: Date.now() - 600_000 }));
     const ids = Array.from({ length: 8 }, () => randomUUID());
     await Promise.all(ids.map(id => new Promise((resolve, reject) => {

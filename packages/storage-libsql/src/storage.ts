@@ -394,13 +394,28 @@ export class LibsqlStorage implements StorageProvider {
     return db.run(() => db.list<StoredClaim>('claims', scope));
   }
 
-  async recordWork(context: OperationContext, input: WorkLogEntry): Promise<WorkLogEntry> {
+  async recordWork(context: OperationContext, input: WorkLogEntry, requestKey?: string): Promise<WorkLogEntry> {
     const entry = parse(workLogEntrySchema, input);
     sameScope(context.scope, entry.scope);
     if (entry.scope.level !== 'project' || entry.projectId !== entry.scope.projectId || entry.assignmentId !== context.assignment.id) invalid();
     const { db, scope } = await this.scoped(context, 'record_work');
+    if (requestKey !== undefined && (typeof requestKey !== 'string' || requestKey.length === 0)) invalid();
+    // Reuse the durable receipt table with a separate key domain. Record IDs stay
+    // random, and only a digest of the request key is persisted.
+    const key = requestKey === undefined ? undefined : sha256(canonical(['record_work', context.assignment.subject, requestKey]));
+    const fingerprint = sha256(canonical({ done: entry.done, open: entry.open,
+      nextSessionNotes: entry.nextSessionNotes, referencedRecords: entry.referencedRecords }));
     return db.transaction(async () => {
+      if (key !== undefined) {
+        const receipt = await db.get<{ fingerprint: string; ref: RecordRef }>('capture_idempotency', scope, key, 1);
+        if (receipt) {
+          if (receipt.fingerprint !== fingerprint) conflict();
+          return required(await db.get<WorkLogEntry>('work_log', scope, receipt.ref.id, receipt.ref.revision));
+        }
+      }
       await db.put('work_log', scope, entry.id, 1, entry);
+      if (key !== undefined) await db.put('capture_idempotency', scope, key, 1,
+        { fingerprint, ref: { id: entry.id, revision: 1 } });
       return entry;
     });
   }

@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFileSync, renameSync, rmSync, writeFileSync, openSync, closeSync, fsyncSync, fstatSync, linkSync } from 'node:fs';
+import { readFileSync, renameSync, rmSync, writeFileSync, openSync, closeSync, fsyncSync, fstatSync, linkSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { idSchema, issuerSchema } from '@nmm/contracts';
 import type { Issuer } from '@nmm/contracts';
@@ -93,14 +93,24 @@ function writeExclusive(filename: string, contents: string | Buffer): void {
   const fd = openSync(filename, 'wx', 0o600);
   try { writeFileSync(fd, contents); fsyncSync(fd); } finally { closeSync(fd); }
 }
-function atomicWrite(filename: string, contents: string): void {
+function atomicWrite(filename: string, contents: string, assertOwner: () => void): void {
   const temp = filename + '.' + randomUUID() + '.tmp';
   try {
     writeExclusive(temp, contents);
+    assertOwner();
     renameSync(temp, filename);
+    assertOwner();
   } finally { rmSync(temp, { force: true }); }
 }
+/** The owner directory and its key must be real entries, never a symlink or junction redirected elsewhere. */
+function assertTrustedOwner(directory: string): void {
+  const owner = lstatSync(join(directory, 'owner'));
+  if (owner.isSymbolicLink() || !owner.isDirectory()) throw new Error('Untrusted owner directory');
+  const key = lstatSync(join(directory, 'owner', 'state.key'));
+  if (key.isSymbolicLink() || !key.isFile()) throw new Error('Untrusted owner directory');
+}
 function stateKey(directory: string): Buffer {
+  assertTrustedOwner(directory);
   const key = readFileSync(join(directory, 'owner', 'state.key'));
   if (key.length !== 32) throw new Error('Invalid state key');
   return key;
@@ -202,8 +212,7 @@ function recoverLock(filename: string, depth = 0): void {
     rmSync(displaced);
   } finally { releaseLock(gate, owner); }
 }
-function withLock<T>(filename: string, action: () => T): T {
-  const lock = filename + '.lock';
+function withLock<T>(lock: string, action: (assertOwner: () => void) => T): T {
   const deadline = performance.now() + lockTimeoutMs;
   let delay = 5;
   for (;;) {
@@ -221,7 +230,19 @@ function withLock<T>(filename: string, action: () => T): T {
       delay = Math.min(delay * 2, 100);
       continue;
     }
-    try { return action(); }
+    const assertOwner = () => {
+      const current = readLock(lock);
+      if (current?.contents !== JSON.stringify(owner) || current.stale ||
+          Date.now() - owner.timestamp >= lockLeaseMs) {
+        throw new Error('State lock lost; retry operation');
+      }
+    };
+    try {
+      assertOwner();
+      const result = action(assertOwner);
+      assertOwner();
+      return result;
+    }
     finally { releaseLock(lock, owner); }
   }
 }
@@ -229,10 +250,14 @@ function withLock<T>(filename: string, action: () => T): T {
 class JsonState<T> {
   private readonly filename: string;
   private readonly anchor: string;
+  private readonly lock: string;
+  private readonly pending: string;
   private readonly key: Buffer;
   constructor(private readonly directory: string, private readonly name: string, private readonly parse: (value: unknown) => T) {
     this.filename = join(directory, name);
     this.anchor = join(directory, 'owner', name + '.anchor');
+    this.lock = join(directory, 'owner', name + '.lock');
+    this.pending = this.anchor + '.pending';
     this.key = stateKey(directory);
     this.read();
   }
@@ -246,28 +271,55 @@ class JsonState<T> {
     }
     return { generation: data.generation, value: this.parse(data.value), mac: data.mac };
   }
-  private checked(): Snapshot<T> {
+  private intentMatches(intent: string, generation: number, from: string, to: string): boolean {
+    // Only an intent sealed with the store key authorizes recovery. No released version wrote unsigned intents,
+    // so an unsigned one is never accepted and the store fails closed.
+    const expected = sealed(this.key, this.name + ':intent', generation, [from, to]);
+    return intent === JSON.stringify(expected);
+  }
+  private checked(assertOwner: () => void): Snapshot<T> {
     if (!timingSafeEqual(this.key, stateKey(this.directory))) throw new Error('State key changed');
     const state = this.snapshot(this.filename);
     const anchor = this.snapshot(this.anchor);
     if (state.generation !== anchor.generation || state.mac !== anchor.mac) {
-      throw new Error('State generation mismatch');
+      // Only a protected, outstanding write intent can explain a mismatch.
+      // An older authenticated primary alone is not evidence of an interrupted write.
+      let intent: string;
+      try { intent = readFileSync(this.pending, 'utf8'); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        throw new Error('State generation mismatch');
+      }
+      if (anchor.generation !== state.generation + 1 ||
+          !this.intentMatches(intent, anchor.generation, state.mac, anchor.mac)) throw new Error('State generation mismatch');
+      atomicWrite(this.filename, readFileSync(this.anchor, 'utf8'), assertOwner);
+      assertOwner();
+      rmSync(this.pending, { force: true });
+      return anchor;
     }
+    // A crash before advancing the anchor or after publishing the primary leaves
+    // matching snapshots. The outstanding intent is no longer needed.
+    assertOwner();
+    rmSync(this.pending, { force: true });
     return state;
   }
-  read(): T { return withLock(this.filename, () => this.checked().value); }
+  read(): T { return withLock(this.lock, assertOwner => this.checked(assertOwner).value); }
   update(transform: (value: T) => T): T {
-    return withLock(this.filename, () => {
-      const current = this.checked();
+    return withLock(this.lock, assertOwner => {
+      const current = this.checked(assertOwner);
       const next = this.parse(transform(current.value));
       if (JSON.stringify(next) === JSON.stringify(current.value)) return current.value;
       const generation = current.generation + 1;
       if (!Number.isSafeInteger(generation)) throw new Error('State generation exhausted');
       const state = sealed(this.key, this.name, generation, next);
       const contents = JSON.stringify(state) + '\n';
-      // Advance the protected anchor first. An interrupted pair of writes fails closed.
-      atomicWrite(this.anchor, contents);
-      atomicWrite(this.filename, contents);
+      // Record the exact transition in the protected directory before advancing
+      // the anchor. Recovery can then finish the same write under the store lock.
+      atomicWrite(this.pending, JSON.stringify(sealed(this.key, this.name + ':intent', generation, [current.mac, state.mac])), assertOwner);
+      atomicWrite(this.anchor, contents, assertOwner);
+      atomicWrite(this.filename, contents, assertOwner);
+      assertOwner();
+      rmSync(this.pending, { force: true });
       return next;
     });
   }
