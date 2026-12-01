@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, utimesSync, readdirSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, utimesSync, readdirSync, existsSync, renameSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -335,6 +335,10 @@ test('anchor recovery completes interrupted issuer, revocation and clock writes'
     tampered.mac = (tampered.mac[0] === '0' ? '1' : '0') + tampered.mac.slice(1);
     writeFileSync(pending, JSON.stringify(tampered));
     assert.throws(() => new JsonRevocationStore(dir), /State generation mismatch/);
+    // An unsigned pair of the same transition is never accepted, so the intent's authentication cannot be skipped.
+    writeFileSync(pending, JSON.stringify([JSON.parse(readFileSync(join(dir, 'revocations.json'))).mac,
+      JSON.parse(readFileSync(join(dir, 'owner', 'revocations.json.anchor'))).mac]));
+    assert.throws(() => new JsonRevocationStore(dir), /State generation mismatch/);
     writeFileSync(pending, intent);
     const revoked = new JsonRevocationStore(dir);
     assert.equal(revoked.hasAny([prior.id]), true);
@@ -596,6 +600,24 @@ test('protected auth locks serialize acknowledged writes despite old-directory l
       await exited;
     }
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('an owner directory or state key that is a link to somewhere else is refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-owner-link-'));
+  const elsewhere = mkdtempSync(join(tmpdir(), 'nmm-owner-target-'));
+  try {
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    assert.equal(new JsonRevocationStore(dir).hasAny([randomUUID()]), false);
+    // Move the real owner directory away and leave a junction (a directory link on Windows) in its place.
+    renameSync(join(dir, 'owner'), join(elsewhere, 'owner'));
+    symlinkSync(join(elsewhere, 'owner'), join(dir, 'owner'), 'junction');
+    assert.throws(() => new JsonRevocationStore(dir), /Untrusted owner directory/);
+  } finally {
+    rmSync(join(dir, 'owner'), { force: true, recursive: false });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    rmSync(elsewhere, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 

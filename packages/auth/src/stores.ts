@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFileSync, renameSync, rmSync, writeFileSync, openSync, closeSync, fsyncSync, fstatSync, linkSync } from 'node:fs';
+import { readFileSync, renameSync, rmSync, writeFileSync, openSync, closeSync, fsyncSync, fstatSync, linkSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { idSchema, issuerSchema } from '@nmm/contracts';
 import type { Issuer } from '@nmm/contracts';
@@ -102,7 +102,15 @@ function atomicWrite(filename: string, contents: string, assertOwner: () => void
     assertOwner();
   } finally { rmSync(temp, { force: true }); }
 }
+/** The owner directory and its key must be real entries, never a symlink or junction redirected elsewhere. */
+function assertTrustedOwner(directory: string): void {
+  const owner = lstatSync(join(directory, 'owner'));
+  if (owner.isSymbolicLink() || !owner.isDirectory()) throw new Error('Untrusted owner directory');
+  const key = lstatSync(join(directory, 'owner', 'state.key'));
+  if (key.isSymbolicLink() || !key.isFile()) throw new Error('Untrusted owner directory');
+}
 function stateKey(directory: string): Buffer {
+  assertTrustedOwner(directory);
   const key = readFileSync(join(directory, 'owner', 'state.key'));
   if (key.length !== 32) throw new Error('Invalid state key');
   return key;
@@ -264,9 +272,8 @@ class JsonState<T> {
     return { generation: data.generation, value: this.parse(data.value), mac: data.mac };
   }
   private intentMatches(intent: string, generation: number, from: string, to: string): boolean {
-    // The previous release wrote an unsigned pair only in the protected directory.
-    // Accept that exact legacy encoding for recovery during an offline upgrade.
-    if (intent === JSON.stringify([from, to])) return true;
+    // Only an intent sealed with the store key authorizes recovery. No released version wrote unsigned intents,
+    // so an unsigned one is never accepted and the store fails closed.
     const expected = sealed(this.key, this.name + ':intent', generation, [from, to]);
     return intent === JSON.stringify(expected);
   }
