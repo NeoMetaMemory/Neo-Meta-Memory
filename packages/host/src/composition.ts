@@ -62,7 +62,7 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
     resolveReview: (ctx, review, state, decision) => registry.runRequired(ctx.scope, 'storage', p => p.resolveReview(ctx, review, state, decision)),
     createReview: (ctx, review) => registry.runRequired(ctx.scope, 'storage', p => p.createReview(ctx, review)),
     readReplayHistory: (ctx, id, condition) => registry.runRequired(ctx.scope, 'storage', p => p.readReplayHistory(ctx, id, condition)),
-    recordWork: (ctx, entry) => registry.runRequired(ctx.scope, 'storage', p => p.recordWork(ctx, entry)),
+    recordWork: (ctx, entry, requestKey) => registry.runRequired(ctx.scope, 'storage', p => p.recordWork(ctx, entry, requestKey)),
     listWorkLog: ctx => registry.runRequired(ctx.scope, 'storage', p => p.listWorkLog(ctx)),
     readHandoffReviews: ctx => registry.runRequired(ctx.scope, 'storage', p => p.readHandoffReviews(ctx)),
   };

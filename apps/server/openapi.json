@@ -1481,6 +1481,10 @@
       "RecordWorkRequest": {
         "type": "object",
         "properties": {
+          "requestKey": {
+            "type": "string",
+            "minLength": 1
+          },
           "done": {
             "type": "array",
             "items": {

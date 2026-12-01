@@ -42,6 +42,14 @@ async function worker() {
       process.kill(process.pid, 'SIGKILL');
     };
   }
+  if (workerMode === 'work-crash') {
+    const recordWork = storage.recordWork.bind(storage);
+    storage.recordWork = async (...args) => {
+      const entry = await recordWork(...args);
+      writeFileSync(join(process.env.NMM_TEST_T7_DIR, 't7-work-committed'), entry.id);
+      process.kill(process.pid, 'SIGKILL');
+    };
+  }
   process.on('message', async message => {
     if (message.type === 'close') {
       await running.close();
@@ -163,7 +171,7 @@ if (workerMode) {
       assert.deepEqual(events.filter(event => event.type.startsWith('source.')).map(event => event.recordRef), [first.ref, ref]);
       await subscribe(host, ctx);
       assert.equal(seen.length, 2);
-      // NMM-14 owns automatic decision-review reconciliation. Until that lands,
+      // NMM-14 covers automatic review recovery in m2-reconcile.test.mjs ("reconcile after restart"). Until that lands,
       // replaying the committed receipt is the existing recovery path for reviews.
       for (let i = 0; i < 2; i++) assert.deepEqual((await service.correct(f.tokenA, input)).ref, ref);
       const reviews = await service.listReviews(f.tokenA, {});
@@ -177,6 +185,34 @@ if (workerMode) {
       assert.equal(seen.length, 2);
       assert.equal(readdirSync(f.dir).filter(name => name.startsWith('t7-delivery-')).length, 2);
       assert.equal((await service.listReviews(f.tokenA, {})).length, 1);
+    });
+  });
+
+  test('T7 killed after work-log commit preserves entry and replay is idempotent', { timeout: 90000 }, async t => {
+    const f = setup(t);
+    const input = { requestKey: 'work-crash-replay', done: ['Reviewed April results'],
+      open: [], nextSessionNotes: [], referencedRecords: [] };
+    const server = await child(f, 'work-crash');
+    try {
+      await assert.rejects(request(server, f, 'record-work', input), TypeError);
+      const [code, signal] = await server.exited;
+      assert.ok(signal === 'SIGKILL' || code === 1);
+    } finally { await server.close(); }
+    const committedId = readFileSync(join(f.dir, 't7-work-committed'), 'utf8');
+    await withRuntime(f, async ({ host, service }) => {
+      const ctx = await context(f);
+      const before = await host.storage.listWorkLog(ctx);
+      assert.equal(before.length, 1);
+      assert.equal(before[0].id, committedId);
+      for (let i = 0; i < 2; i++) {
+        assert.equal((await service.recordWork(f.tokenA, input)).id, committedId);
+      }
+      await assert.rejects(service.recordWork(f.tokenA, { ...input, done: ['Different work'] }), { code: 'CONFLICT' });
+      assert.deepEqual(await host.storage.listWorkLog(ctx), before);
+    });
+    await withRuntime(f, async ({ host, service }) => {
+      assert.equal((await service.recordWork(f.tokenA, input)).id, committedId);
+      assert.equal((await host.storage.listWorkLog(await context(f))).length, 1);
     });
   });
 

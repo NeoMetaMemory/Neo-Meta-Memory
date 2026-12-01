@@ -14,7 +14,7 @@ export const handoffManifest = manifestSchema.parse({
 export function createHandoffProvider(storage: MemoryViewStorage, scanner: WorkLogSecretScanner, wrap: UntrustedContentWrapper, pending: (decisions: Decision[], claims: Claim[]) => PendingPremiseInput[]): HandoffProvider {
   return {
     async recordWork(context, projectId, input) {
-      return storage.recordWork(context, validateWorkLogEntry({ ...input, projectId }, context.assignment, scanner));
+      return storage.recordWork(context, validateWorkLogEntry({ ...input, projectId }, context.assignment, scanner), input.requestKey);
     },
     async handoff(context, projectId) {
       if (context.scope.level !== 'project' || context.scope.projectId !== projectId) throw new MemoryError('NOT_FOUND');
