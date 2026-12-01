@@ -93,11 +93,13 @@ function writeExclusive(filename: string, contents: string | Buffer): void {
   const fd = openSync(filename, 'wx', 0o600);
   try { writeFileSync(fd, contents); fsyncSync(fd); } finally { closeSync(fd); }
 }
-function atomicWrite(filename: string, contents: string): void {
+function atomicWrite(filename: string, contents: string, assertOwner: () => void): void {
   const temp = filename + '.' + randomUUID() + '.tmp';
   try {
     writeExclusive(temp, contents);
+    assertOwner();
     renameSync(temp, filename);
+    assertOwner();
   } finally { rmSync(temp, { force: true }); }
 }
 function stateKey(directory: string): Buffer {
@@ -202,8 +204,7 @@ function recoverLock(filename: string, depth = 0): void {
     rmSync(displaced);
   } finally { releaseLock(gate, owner); }
 }
-function withLock<T>(filename: string, action: () => T): T {
-  const lock = filename + '.lock';
+function withLock<T>(lock: string, action: (assertOwner: () => void) => T): T {
   const deadline = performance.now() + lockTimeoutMs;
   let delay = 5;
   for (;;) {
@@ -221,7 +222,19 @@ function withLock<T>(filename: string, action: () => T): T {
       delay = Math.min(delay * 2, 100);
       continue;
     }
-    try { return action(); }
+    const assertOwner = () => {
+      const current = readLock(lock);
+      if (current?.contents !== JSON.stringify(owner) || current.stale ||
+          Date.now() - owner.timestamp >= lockLeaseMs) {
+        throw new Error('State lock lost; retry operation');
+      }
+    };
+    try {
+      assertOwner();
+      const result = action(assertOwner);
+      assertOwner();
+      return result;
+    }
     finally { releaseLock(lock, owner); }
   }
 }
@@ -229,11 +242,13 @@ function withLock<T>(filename: string, action: () => T): T {
 class JsonState<T> {
   private readonly filename: string;
   private readonly anchor: string;
+  private readonly lock: string;
   private readonly pending: string;
   private readonly key: Buffer;
   constructor(private readonly directory: string, private readonly name: string, private readonly parse: (value: unknown) => T) {
     this.filename = join(directory, name);
     this.anchor = join(directory, 'owner', name + '.anchor');
+    this.lock = join(directory, 'owner', name + '.lock');
     this.pending = this.anchor + '.pending';
     this.key = stateKey(directory);
     this.read();
@@ -248,7 +263,14 @@ class JsonState<T> {
     }
     return { generation: data.generation, value: this.parse(data.value), mac: data.mac };
   }
-  private checked(): Snapshot<T> {
+  private intentMatches(intent: string, generation: number, from: string, to: string): boolean {
+    // The previous release wrote an unsigned pair only in the protected directory.
+    // Accept that exact legacy encoding for recovery during an offline upgrade.
+    if (intent === JSON.stringify([from, to])) return true;
+    const expected = sealed(this.key, this.name + ':intent', generation, [from, to]);
+    return intent === JSON.stringify(expected);
+  }
+  private checked(assertOwner: () => void): Snapshot<T> {
     if (!timingSafeEqual(this.key, stateKey(this.directory))) throw new Error('State key changed');
     const state = this.snapshot(this.filename);
     const anchor = this.snapshot(this.anchor);
@@ -262,20 +284,22 @@ class JsonState<T> {
         throw new Error('State generation mismatch');
       }
       if (anchor.generation !== state.generation + 1 ||
-          intent !== JSON.stringify([state.mac, anchor.mac])) throw new Error('State generation mismatch');
-      atomicWrite(this.filename, readFileSync(this.anchor, 'utf8'));
+          !this.intentMatches(intent, anchor.generation, state.mac, anchor.mac)) throw new Error('State generation mismatch');
+      atomicWrite(this.filename, readFileSync(this.anchor, 'utf8'), assertOwner);
+      assertOwner();
       rmSync(this.pending, { force: true });
       return anchor;
     }
     // A crash before advancing the anchor or after publishing the primary leaves
     // matching snapshots. The outstanding intent is no longer needed.
+    assertOwner();
     rmSync(this.pending, { force: true });
     return state;
   }
-  read(): T { return withLock(this.filename, () => this.checked().value); }
+  read(): T { return withLock(this.lock, assertOwner => this.checked(assertOwner).value); }
   update(transform: (value: T) => T): T {
-    return withLock(this.filename, () => {
-      const current = this.checked();
+    return withLock(this.lock, assertOwner => {
+      const current = this.checked(assertOwner);
       const next = this.parse(transform(current.value));
       if (JSON.stringify(next) === JSON.stringify(current.value)) return current.value;
       const generation = current.generation + 1;
@@ -284,9 +308,10 @@ class JsonState<T> {
       const contents = JSON.stringify(state) + '\n';
       // Record the exact transition in the protected directory before advancing
       // the anchor. Recovery can then finish the same write under the store lock.
-      atomicWrite(this.pending, JSON.stringify([current.mac, state.mac]));
-      atomicWrite(this.anchor, contents);
-      atomicWrite(this.filename, contents);
+      atomicWrite(this.pending, JSON.stringify(sealed(this.key, this.name + ':intent', generation, [current.mac, state.mac])), assertOwner);
+      atomicWrite(this.anchor, contents, assertOwner);
+      atomicWrite(this.filename, contents, assertOwner);
+      assertOwner();
       rmSync(this.pending, { force: true });
       return next;
     });

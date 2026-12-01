@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, utimesSync, readdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -326,6 +328,14 @@ test('anchor recovery completes interrupted issuer, revocation and clock writes'
     assert.deepEqual(registry.get(issuerId), issuer);
     repaired();
     repaired = crash('revocations.json', 'revoke', interrupted.id);
+    const pending = join(dir, 'owner', 'revocations.json.anchor.pending');
+    const intent = readFileSync(pending, 'utf8');
+    const tampered = JSON.parse(intent);
+    assert.match(tampered.mac, /^[a-f0-9]{64}$/);
+    tampered.mac = (tampered.mac[0] === '0' ? '1' : '0') + tampered.mac.slice(1);
+    writeFileSync(pending, JSON.stringify(tampered));
+    assert.throws(() => new JsonRevocationStore(dir), /State generation mismatch/);
+    writeFileSync(pending, intent);
     const revoked = new JsonRevocationStore(dir);
     assert.equal(revoked.hasAny([prior.id]), true);
     assert.equal(revoked.hasAny([interrupted.id]), true);
@@ -360,7 +370,7 @@ test('clock does not rewrite unchanged high-water marks and dead or incomplete l
     assert.deepEqual(readFileSync(path), original);
     const dead = spawnSync(process.execPath, ['-e', '']);
     assert.equal(dead.status, 0);
-    const lock = join(dir, 'revocations.json.lock');
+    const lock = join(dir, 'owner', 'revocations.json.lock');
     writeFileSync(lock, JSON.stringify({ pid: dead.pid, timestamp: Date.now() }));
     writeFileSync(lock + '.recovery', JSON.stringify({ pid: dead.pid, timestamp: Date.now() }));
     const revoked = new JsonRevocationStore(dir);
@@ -415,7 +425,7 @@ test('an expired lease recovers a lock naming a live unrelated PID', () => {
     mkdirSync(join(dir, 'owner'));
     initializeJsonStores(dir);
     const revoked = new JsonRevocationStore(dir);
-    const lock = join(dir, 'revocations.json.lock');
+    const lock = join(dir, 'owner', 'revocations.json.lock');
     writeFileSync(lock, JSON.stringify({ nonce: randomUUID(), pid: process.pid, timestamp: Date.now() - 600_000 }));
     const id = randomUUID();
     revoked.revoke(id);
@@ -431,7 +441,7 @@ test('a fresh live lock blocks until the acquisition deadline without disturbing
     mkdirSync(join(dir, 'owner'));
     initializeJsonStores(dir);
     const revoked = new JsonRevocationStore(dir);
-    const lock = join(dir, 'revocations.json.lock');
+    const lock = join(dir, 'owner', 'revocations.json.lock');
     const owner = JSON.stringify({ nonce: randomUUID(), pid: process.pid, timestamp: Date.now() });
     writeFileSync(lock, owner);
     const start = performance.now();
@@ -499,4 +509,145 @@ test('F3: verifyOwnScope denies expired, revoked and foreign-issuer tokens with 
   assert.equal(foreign.audits.at(-1).reason, 'issuer_company_denied');
   // Garbage never yields a scope.
   await assert.rejects(verifier.verifyOwnScope('nmm1.not.a.token', 'read'), uniform);
+});
+
+test('protected auth locks serialize acknowledged writes despite old-directory lock replacement', { timeout: 60000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-protected-lock-'));
+  const children = [];
+  try {
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    const moduleUrl = new URL('../dist/index.js', import.meta.url).href;
+    const script = `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { join } from 'node:path';
+      const { dir, moduleUrl, file, value, label, pause } = JSON.parse(process.env.NMM_TEST_PROTECTED_LOCK);
+      const marker = name => join(dir, label + '-' + name);
+      const wait = name => {
+        const deadline = Date.now() + 15000;
+        while (!fs.existsSync(marker(name))) {
+          if (Date.now() >= deadline) throw new Error('Test barrier expired');
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        }
+      };
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (pause && to === join(dir, 'owner', file + '.anchor.pending')) {
+          fs.writeFileSync(marker('paused'), '');
+          wait('release');
+        }
+        rename(from, to);
+      };
+      syncBuiltinESMExports();
+      const auth = await import(moduleUrl);
+      const store = file === 'issuers.json' ? new auth.JsonIssuerRegistry(dir) : new auth.JsonRevocationStore(dir);
+      fs.writeFileSync(marker('ready'), '');
+      wait('start');
+      if (file === 'issuers.json') store.register(value);
+      else store.revoke(value);
+      fs.writeFileSync(marker('ack'), '');
+    `;
+    async function until(path) {
+      const deadline = Date.now() + 15000;
+      while (!existsSync(path)) {
+        assert.ok(Date.now() < deadline, 'Test barrier expired: ' + path);
+        await delay(15);
+      }
+    }
+    for (const file of ['revocations.json', 'issuers.json']) {
+      const values = file === 'issuers.json'
+        ? Array.from({ length: 2 }, () => ({ ...issuer, id: randomUUID(), publicKey: generateIssuerKey().publicKey }))
+        : [assignment().id, assignment().id];
+      const labels = ['a', 'b'].map(label => file + '-' + label);
+      const marker = (i, name) => join(dir, labels[i] + '-' + name);
+      const writers = values.map((value, i) => {
+        const proc = spawn(process.execPath, ['--experimental-wasm-modules', '--input-type=module', '-e', script], {
+          env: { ...process.env, NMM_TEST_PROTECTED_LOCK: JSON.stringify({ dir, moduleUrl, file, value, label: labels[i], pause: i === 0 }) },
+          stdio: 'ignore', windowsHide: true,
+        });
+        children.push(proc);
+        return once(proc, 'exit');
+      });
+      await Promise.all(labels.map((_, i) => until(marker(i, 'ready'))));
+      writeFileSync(marker(0, 'start'), '');
+      await until(marker(0, 'paused'));
+      const oldLock = join(dir, file + '.lock');
+      rmSync(oldLock, { force: true });
+      writeFileSync(oldLock, JSON.stringify({ nonce: randomUUID(), pid: process.pid, timestamp: 0 }));
+      writeFileSync(marker(1, 'start'), '');
+      // A vulnerable second writer finishes while the first is paused.
+      await Promise.race([writers[1], delay(1200)]);
+      writeFileSync(marker(0, 'release'), '');
+      for (const result of await Promise.all(writers)) assert.equal(result[0], 0);
+      assert.ok(labels.every((_, i) => existsSync(marker(i, 'ack'))));
+      if (file === 'issuers.json') {
+        const registry = new JsonIssuerRegistry(dir);
+        for (const value of values) assert.deepEqual(registry.get(value.id), value);
+      } else {
+        const revoked = new JsonRevocationStore(dir);
+        for (const value of values) assert.equal(revoked.hasAny([value]), true);
+      }
+    }
+  } finally {
+    for (const proc of children) if (proc.exitCode === null && proc.signalCode === null) {
+      const exited = once(proc, 'exit');
+      proc.kill();
+      await exited;
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('old primary-directory locks and intents do not block or authorize recovery', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-legacy-lock-'));
+  try {
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    const lock = join(dir, 'revocations.json.lock');
+    writeFileSync(lock, JSON.stringify({ nonce: randomUUID(), pid: process.pid, timestamp: Date.now() }));
+    const id = randomUUID();
+    const store = new JsonRevocationStore(dir);
+    const before = readFileSync(join(dir, 'revocations.json'));
+    store.revoke(id);
+    const after = readFileSync(join(dir, 'revocations.json'));
+    writeFileSync(join(dir, 'revocations.json.pending'), JSON.stringify([JSON.parse(before).mac, JSON.parse(after).mac]));
+    writeFileSync(join(dir, 'revocations.json'), before);
+    assert.throws(() => new JsonRevocationStore(dir), /State generation mismatch/);
+    writeFileSync(join(dir, 'revocations.json'), after);
+    assert.equal(new JsonRevocationStore(dir).hasAny([id]), true);
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('writer losing its protected lease before anchor publication fails and can retry', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nmm-lost-lease-'));
+  try {
+    mkdirSync(join(dir, 'owner'));
+    initializeJsonStores(dir);
+    const id = randomUUID();
+    const child = spawnSync(process.execPath, ['--experimental-wasm-modules', '--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { join } from 'node:path';
+      const { dir, id, moduleUrl } = JSON.parse(process.env.NMM_TEST_LOST_LEASE);
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        rename(from, to);
+        if (to === join(dir, 'owner', 'revocations.json.anchor.pending')) {
+          fs.rmSync(join(dir, 'owner', 'revocations.json.lock'), { force: true });
+        }
+      };
+      syncBuiltinESMExports();
+      const { JsonRevocationStore } = await import(moduleUrl);
+      assert.throws(() => new JsonRevocationStore(dir).revoke(id), /State lock lost; retry operation/);
+    `], { env: { ...process.env, NMM_TEST_LOST_LEASE: JSON.stringify({ dir, id, moduleUrl: new URL('../dist/index.js', import.meta.url).href }) },
+      encoding: 'utf8', timeout: 15000, windowsHide: true });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    const store = new JsonRevocationStore(dir);
+    assert.equal(store.hasAny([id]), false);
+    store.revoke(id);
+    assert.equal(store.hasAny([id]), true);
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
