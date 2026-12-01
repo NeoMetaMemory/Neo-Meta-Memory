@@ -35,7 +35,7 @@
       "milestone": "M0",
       "title": "auth package and local issuer command from the NMM-2 spike",
       "status": "done",
-      "note": "Two security reviews (5 CLI fixes, then 2 store fixes: live MAC-key check and a 30 s lock lease) plus a Windows delete-pending lock retry. PM rerun: 113 vitest, 21 auth and 4 CLI node tests; CLI tests passed 30 of 30 repeated runs from Git Bash. Known limitation: a writer killed between the anchor and primary snapshot updates needs manual reconciliation."
+      "note": "Two security reviews (5 CLI fixes, then 2 store fixes: live MAC-key check and a 30 s lock lease) plus a Windows delete-pending lock retry. PM rerun: 113 vitest, 21 auth and 4 CLI node tests; CLI tests passed 30 of 30 repeated runs from Git Bash. Update 2026-12-01 (NMM-15): auth stores automatically recover interrupted anchor and primary snapshot publications using authenticated write intents and protected owner-directory locks. Known limit: the lease and the rename are separate steps, so a writer suspended past the 30 s lease can cause a fail-closed generation mismatch (NMM-34)."
     },
     {
       "id": "NMM-5",
@@ -111,7 +111,7 @@
       "id": "NMM-14",
       "milestone": "M2",
       "title": "Decision reconciliation on the durable outbox",
-      "status": "not_started",
+      "status": "review",
       "depends": [
         "NMM-13"
       ],
@@ -127,7 +127,7 @@
       "id": "NMM-15",
       "milestone": "M2",
       "title": "Write conflicts and crash recovery (T7)",
-      "status": "not_started",
+      "status": "done",
       "depends": [
         "NMM-13"
       ],
@@ -137,7 +137,7 @@
         "node --expose-gc --experimental-wasm-modules --test packages/auth/test/assignment.test.mjs --test-name-pattern \"anchor recovery\"",
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
-      "note": "Two corrections racing from two processes on the same source: exactly one wins, the other gets CONFLICT and succeeds after rereading. A source committed before a kill survives restart and its work completes once. Required-provider failure stops the operation with PROVIDER_UNAVAILABLE; optional-retriever failure keeps keyword recall. Also close the NMM-4 limitation: the auth store recovers automatically when a writer dies between the anchor and primary snapshot updates."
+      "note": "Two corrections racing from two processes on the same source: exactly one wins, the other gets CONFLICT and succeeds after rereading. A source committed before a kill survives restart and its work completes once. Required-provider failure stops the operation with PROVIDER_UNAVAILABLE; optional-retriever failure keeps keyword recall. Also close the NMM-4 limitation: the auth store recovers automatically when a writer dies between the anchor and primary snapshot updates. DONE 2026-12-01: two server processes racing corrections give one winner and one CONFLICT that succeeds after rereading; a source or work-log entry committed before a kill survives restart and its outbox work is delivered once; work-log entries take an optional requestKey (a replay returns the same entry, a different body is CONFLICT); a throwing required scanner leaves every database table unchanged; a failing optional retriever keeps keyword recall. Auth stores now complete an interrupted anchor/primary publication automatically, but only from a write intent sealed with the store key, kept with the locks in the protected owner directory; an owner directory or state key that is a link is refused. Three review rounds; PM fixed round 3 (unsigned intents, linked owner directory). PM full check after merge exposed two pre-existing load failures that denied valid tokens, both fixed with regression tests: the clock store is persisted only on advances of 1 s or more (every verification wrote it with several fsyncs under the cross-process lock: 8-process stress went from 10 lock timeouts in 1600 to 0), and a lock this thread failed to release (Windows on-access scanning) is recovered at once instead of blocking its own next read for the 10 s deadline. Full check exit 0 (22 vitest files, 60 node tests)."
     },
     {
       "id": "NMM-16",
@@ -172,7 +172,7 @@
       "id": "NMM-18",
       "milestone": "M2",
       "title": "Escalation worker and owner access loss",
-      "status": "not_started",
+      "status": "review",
       "depends": [
         "NMM-17"
       ],
@@ -188,7 +188,7 @@
       "id": "NMM-19",
       "milestone": "M2",
       "title": "Read traces and operational metrics",
-      "status": "not_started",
+      "status": "review",
       "depends": [],
       "acceptance": [
         "tsc -b",
@@ -201,7 +201,7 @@
       "id": "NMM-20",
       "milestone": "M2",
       "title": "Stored projections with deterministic rebuild; handoff pending-update marker and stale premises",
-      "status": "not_started",
+      "status": "review",
       "depends": [
         "NMM-13"
       ],
@@ -217,7 +217,7 @@
       "id": "NMM-21",
       "milestone": "M2",
       "title": "Untrusted-content handling (T11)",
-      "status": "not_started",
+      "status": "review",
       "depends": [
         "NMM-17"
       ],
@@ -232,7 +232,7 @@
       "id": "NMM-22",
       "milestone": "M2",
       "title": "Redaction and company purge operations (T13)",
-      "status": "not_started",
+      "status": "review",
       "depends": [],
       "acceptance": [
         "tsc -b",
@@ -310,7 +310,7 @@
       "id": "NMM-27",
       "milestone": "M2b",
       "title": "Peer and alias core records, schema migration and resolvePeer",
-      "status": "not_started",
+      "status": "review",
       "depends": [
         "NMM-13"
       ],
@@ -327,7 +327,7 @@
       "id": "NMM-28",
       "milestone": "M2b",
       "title": "observePeer facts and self-confirmation by the peer",
-      "status": "not_started",
+      "status": "in_progress",
       "depends": [
         "NMM-27",
         "NMM-17"
@@ -345,7 +345,7 @@
       "id": "NMM-29",
       "milestone": "M2b",
       "title": "peer-profile provider: profile, perspectives and askAboutPeer",
-      "status": "not_started",
+      "status": "in_progress",
       "depends": [
         "NMM-28"
       ],
@@ -362,7 +362,7 @@
       "id": "NMM-30",
       "milestone": "M2b",
       "title": "Peer merge proposed and confirmed by review",
-      "status": "not_started",
+      "status": "in_progress",
       "depends": [
         "NMM-27",
         "NMM-17"
@@ -429,6 +429,38 @@
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
       "note": "T14-style gate for M2b. Real agent, live model, real server on the owner's PC; no fakes."
+    },
+    {
+      "id": "NMM-34",
+      "milestone": "M2",
+      "title": "OS-backed auth-store writer lock",
+      "status": "not_started",
+      "depends": [
+        "NMM-15"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node --expose-gc --experimental-wasm-modules --test packages/auth/test/assignment.test.mjs",
+        "node --expose-gc --experimental-wasm-modules --test apps/cli/test/cli.test.mjs",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Replace the lease-file lock with an operating-system lock held for the whole publication, so a writer suspended past the 30 s lease can no longer interleave with a recoverer (today that fails closed with a generation mismatch). No new dependency unless the owner approves one."
+    },
+    {
+      "id": "NMM-35",
+      "milestone": "M2",
+      "title": "Auth-store reads without the exclusive lock",
+      "status": "not_started",
+      "depends": [
+        "NMM-15"
+      ],
+      "acceptance": [
+        "tsc -b",
+        "node --expose-gc --experimental-wasm-modules --test packages/auth/test/assignment.test.mjs",
+        "A multi-process verification stress test shows no lock timeouts",
+        "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
+      ],
+      "note": "Every verification reads the issuer and revocation stores under the same exclusive cross-process lock as writes. Under heavy load this still costs seconds per verification (worst case 6.5 s with 8 processes after the clock fix). Read authenticated, matching primary and anchor snapshots without the lock, and fall back to the locked path only on a mismatch."
     }
   ]
 }
