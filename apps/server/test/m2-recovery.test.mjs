@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { scopeKey } from '@nmm/host';
 import { createMemoryRuntime, startServer } from '../dist/index.js';
 import { reportA, reportInput, task, owner, condition, outcomeRef } from '../../cli/dist/fixture.js';
 import { setupDataDir, cleanupDir, assertWrappedOnly } from './helpers.mjs';
@@ -216,19 +217,44 @@ if (workerMode) {
     });
   });
 
-  test('T7 required scanner failure leaves no partial source, claim or outbox', async t => {
+  test('T7 throwing required scanner leaves every database table unchanged', async t => {
     const f = setup(t);
     const input = reportInput(reportA, 'seed');
     const first = await withRuntime(f, async ({ host, service }) => {
       const saved = await service.capture(f.tokenA, input);
-      const ctx = await context(f);
-      const snapshot = async () => ({ sources: await host.storage.listSources(ctx),
-        claims: await host.storage.queryClaims(ctx, { history: true }),
-        outbox: await host.storage.readOutbox(ctx, 't7-required-observer') });
+      // Inspect all persisted columns, including receipt, revision and checkpoint state.
+      // Audit is stored in a separate encrypted database.
+      const snapshot = async () => {
+        const databases = {};
+        for (const name of [scope.companyId, 'audit']) {
+          const db = await host.storage.open(name);
+          databases[name] = await db.run(async () => {
+            const tables = await db.sql("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name");
+            const contents = {};
+            for (const { name: table } of tables) {
+              const quoted = '"' + table.replaceAll('"', '""') + '"';
+              contents[table] = (await db.sql(`SELECT * FROM ${quoted}`)).map(row => JSON.stringify(row)).sort();
+            }
+            return contents;
+          });
+        }
+        return databases;
+      };
       const before = await snapshot();
-      host.registry.disable(scope, 'capture-secret-scanner');
+      const registration = host.registry.scopes.get(scopeKey(scope)).get('capture-secret-scanner');
+      const original = registration.providers.secretScanner;
+      let scans = 0;
+      registration.providers.secretScanner = { ...original, async scan(...args) {
+        scans++;
+        // Allow metadata scanning, then fail during source scanning.
+        if (scans % 2 === 0) throw new Error('Test scanner unavailable');
+        return original.scan(...args);
+      } };
       await assert.rejects(service.capture(f.tokenA, reportInput(reportA, 'failed-capture')), { code: 'PROVIDER_UNAVAILABLE' });
+      assert.equal(scans, 2);
+      assert.deepEqual(await snapshot(), before);
       await assert.rejects(service.correct(f.tokenA, reportInput(correction(11), 'failed-correction', saved.ref)), { code: 'PROVIDER_UNAVAILABLE' });
+      assert.equal(scans, 4);
       assert.deepEqual(await snapshot(), before);
       return saved;
     });
