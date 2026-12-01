@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { wrapUntrustedContent } from '@nmm/capture';
-import { MemoryError } from '@nmm/contracts';
+import { MemoryError, reviewedClaimViewSchema } from '@nmm/contracts';
 import type { SourceRevision } from '@nmm/contracts';
 import { companyPolicySchema, loadCompanyConfig } from '../src/config.js';
 import { HTTP_STATUS_BY_CODE, parseSafeJson, toPublicError } from '../src/errors.js';
@@ -16,7 +16,7 @@ import { createEnvTokenSource } from '../src/token-source.js';
 import { countTokens, providerBudget, rawTokenCount } from '../src/tokens.js';
 import { isWrappedUntrustedContent } from '../src/untrusted.js';
 import {
-  MARK, baseAssignment, build, companyScope, contextWithRawTokens, expectMarkOnlyInsideWrapper, fakeHost, makeTempDir,
+  MARK, baseAssignment, build, claim, companyScope, contextWithRawTokens, expectMarkOnlyInsideWrapper, fakeHost, makeTempDir,
   otherProjectId, otherScope, ownScope, projectId, recallResult, source, wrapped,
 } from './support.js';
 
@@ -269,6 +269,133 @@ describe('F9: operation grants and named projects', () => {
     await expect(reviewer.service.listReviews('good-token', {})).resolves.toEqual([]);
     expect(reviewer.authorizer.verifyOwnScope).toHaveBeenCalledWith('good-token', 'review');
     expect(OPERATION_GRANTS.listReviews).toEqual(['review']);
+    expect(OPERATION_GRANTS.confirmClaim).toEqual(['review']);
+  });
+
+  it('(a2) confirmClaim requires review, checks auth before validation, and wraps string claim values', async () => {
+    const readOnly = build({ assignment: { operations: ['read'] } });
+    await expect(readOnly.service.confirmClaim('good-token', { claimId: 'bad', verdict: 'bogus' }))
+      .rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    await expect(readOnly.service.confirmClaim('bad-token', { claimId: 'bad', verdict: 'bogus' }))
+      .rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+    expect(readOnly.host.confirmClaim).not.toHaveBeenCalled();
+
+    const confirmed = {
+      ...claim(),
+      metric: 'campaign_note',
+      subject: 'campaign-a',
+      revision: 2,
+      trustStatus: 'confirmed' as const,
+      value: MARK,
+    };
+    // `review` plus `read`: the value is returned, inside the untrusted wrapper.
+    const reader = build({
+      assignment: { operations: ['read', 'review'], role: 'human' },
+      host: fakeHost({ confirmClaim: vi.fn(async () => confirmed) }),
+    });
+    await expect(reader.service.confirmClaim('good-token', { claimId: 'bad', verdict: 'bogus' }))
+      .rejects.toMatchObject({ code: 'INVALID' });
+    const result = await reader.service.confirmClaim('good-token', { claimId: confirmed.id, verdict: 'confirm' });
+    expect(result.trustStatus).toBe('confirmed');
+    expectMarkOnlyInsideWrapper(result);
+    expect(MCP_TOOL_NAMES.some(name => name.includes('confirm'))).toBe(false);
+
+    // `review` alone: refs, ids and trust status only. No value, and nothing derived from source text.
+    const reviewer = build({
+      assignment: { operations: ['review'], role: 'human' },
+      host: fakeHost({ confirmClaim: vi.fn(async () => confirmed) }),
+    });
+    const withoutValue = await reviewer.service.confirmClaim('good-token', { claimId: confirmed.id, verdict: 'confirm' });
+    expect(withoutValue).not.toHaveProperty('value');
+    expect(withoutValue).toMatchObject({ id: confirmed.id, revision: 2, trustStatus: 'confirmed' });
+  });
+
+  it('(a2b) the person check runs before the body is validated: an agent sees one answer for a malformed and a valid body', async () => {
+    const claimId = randomUUID();
+    const bodies = [{ claimId, verdict: 'confirm' }, { claimId: 'bad', verdict: 'bogus' }, {}, { claimId, verdict: 'confirm', scope: { level: 'galaxy' } }, 'nope', null];
+    for (const role of ['worker', 'ingestion', 'supervisor']) {
+      const agent = build({ assignment: { operations: ['read', 'review'], role }, host: fakeHost({ confirmClaim: vi.fn(async () => claim()) }) });
+      for (const body of bodies) {
+        await expect(agent.service.confirmClaim('good-token', body)).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'Not found' });
+      }
+      expect(agent.host.confirmClaim).not.toHaveBeenCalled();
+      expect(await agent.service.authenticates('good-token', 'confirmClaim')).toBe(false);
+      expect(await agent.service.authenticates('good-token', 'listReviews')).toBe(true);
+    }
+    // A person is told what is wrong with the body.
+    const person = build({ assignment: { operations: ['review'], role: 'human' } });
+    expect(await person.service.authenticates('good-token', 'confirmClaim')).toBe(true);
+    await expect(person.service.confirmClaim('good-token', { claimId: 'bad', verdict: 'bogus' })).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(person.service.confirmClaim('good-token', { claimId, verdict: 'confirm', scope: { level: 'galaxy' } })).rejects.toMatchObject({ code: 'INVALID' });
+  });
+
+  it('(a2c) metric, subject and locator stay wrapped in both confirmClaim views, and reassignment names stay wrapped', async () => {
+    const crafted = { ...claim(), trustStatus: 'confirmed' as const, revision: 2, value: 12, metric: MARK + ' metric', subject: MARK + ' subject',
+      evidence: { id: randomUUID(), revision: 1, locator: MARK + ' locator' } };
+    for (const operations of [['review'], ['read', 'review']] as const) {
+      const { service } = build({ assignment: { operations: [...operations], role: 'human' }, host: fakeHost({ confirmClaim: vi.fn(async () => crafted) }) });
+      const view = await service.confirmClaim('good-token', { claimId: crafted.id, verdict: 'confirm' });
+      expectMarkOnlyInsideWrapper(view);
+      for (const text of [view.metric, view.subject, view.evidence.locator]) expect(isWrappedUntrustedContent(text)).toBe(true);
+      // The wrapped view still satisfies the published response schema.
+      expect(reviewedClaimViewSchema.safeParse(view).success).toBe(true);
+    }
+    const review = {
+      id: randomUUID(), scope: ownScope, decisionId: randomUUID(), state: 'open' as const, owner: 'owner-b', escalationLevel: 0,
+      deadline: '2026-05-02T00:00:00Z',
+      entries: [{ triggeringRevision: { id: randomUUID(), revision: 1 }, reason: 'Reassigned', recordedAt: '2026-05-01T00:00:00Z',
+        reassignment: { from: MARK + ' from', to: MARK + ' to', by: MARK + ' by' } }],
+    };
+    const { service } = build({ assignment: { operations: ['review'] }, host: fakeHost({ listReviews: vi.fn(async () => [review]) }) });
+    const [listed] = await service.listReviews('good-token', {});
+    expectMarkOnlyInsideWrapper(listed!.entries);
+    const { from, to, by } = listed!.entries[0]!.reassignment!;
+    for (const text of [from, to, by]) expect(isWrappedUntrustedContent(text)).toBe(true);
+    // The reassignment points at its own review, not a source, so it carries no review_trigger provenance.
+    expect(JSON.stringify(listed!.entries[0])).not.toContain('review_trigger');
+  });
+
+  it('(a3) listReviews surfaces pendingPremises when includePendingPremises is set and in MCP', async () => {
+    const pending = {
+      scope: ownScope,
+      decisionId: randomUUID(),
+      claimRef: { id: randomUUID(), revision: 1 },
+      evidenceRef: { id: randomUUID(), revision: 1 },
+      value: MARK,
+      units: 'count',
+      reason: 'proposed_crosses_condition' as const,
+      recordedAt: '2026-05-01T00:00:00Z',
+    };
+    const host = fakeHost({ listPendingPremises: vi.fn(async () => [pending]) });
+    // `review` alone lists the premise by refs and ids, without its value.
+    const reviewOnly = build({ host, assignment: { operations: ['review'] } });
+    const bare = await reviewOnly.service.listReviews('good-token', { includePendingPremises: true });
+    expect(bare.pendingPremises).toHaveLength(1);
+    expect(bare.pendingPremises[0]).not.toHaveProperty('value');
+    expect(bare.pendingPremises[0]).toMatchObject({ decisionId: pending.decisionId, claimRef: pending.claimRef, reason: pending.reason });
+    expect(JSON.stringify(bare)).not.toContain(MARK);
+
+    // `review` plus `read` also gets the value, wrapped as untrusted.
+    const { service } = build({ host, assignment: { operations: ['read', 'review'] } });
+    const queue = await service.listReviews('good-token', { includePendingPremises: true });
+    expect(queue.reviews).toEqual([]);
+    expect(queue.pendingPremises).toHaveLength(1);
+    expect(queue.pendingPremises[0]).toHaveProperty('value');
+    expectMarkOnlyInsideWrapper(queue.pendingPremises[0]);
+
+    const mcp = createMcpServer(service, () => 'good-token');
+    const client = new Client({ name: 'pending-test', version: '1.0.0' }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcp.connect(st), client.connect(ct)]);
+    try {
+      const res = await client.callTool({ name: 'memory_list_reviews', arguments: {} });
+      expect(res.isError).not.toBe(true);
+      expect((res.structuredContent as { pendingPremises: unknown[] }).pendingPremises).toHaveLength(1);
+      expectMarkOnlyInsideWrapper(res.structuredContent);
+    } finally {
+      await client.close();
+      await mcp.close();
+    }
   });
 
   it('(b) a correction request needs `correct` only', async () => {

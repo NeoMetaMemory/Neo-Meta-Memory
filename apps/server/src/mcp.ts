@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
   captureRequestSchema, captureResultSchema, citeRequestSchema, correctRequestSchema, decisionSchema,
-  handoffRequestSchema, handoffResultSchema, listReviewsRequestSchema, recallRequestSchema,
+  handoffRequestSchema, handoffResultSchema, listedPendingPremiseSchema, listReviewsRequestSchema, recallRequestSchema,
   recordDecisionRequestSchema, recordWorkRequestSchema, reviewSchema, MemoryError,
   updateReviewRequestSchema, workLogEntrySchema,
 } from '@nmm/contracts';
@@ -30,6 +30,7 @@ export const MCP_TOOL_NAMES = [
 
 const listReviewsOutputSchema = z.object({
   reviews: z.array(unwrapZodObject(reviewSchema)),
+  pendingPremises: z.array(unwrapZodObject(listedPendingPremiseSchema)).optional(),
 }).strict();
 
 function unwrapZodObject(schema: z.ZodTypeAny): z.ZodTypeAny {
@@ -179,19 +180,25 @@ export function createMcpServer(service: MemoryService, getToken: TokenSource): 
     'memory_list_reviews',
     {
       title: 'List reviews',
-      description: `List permitted decision reviews filtered by state, owner, or escalation level. ${UNTRUSTED_DATA_NOTICE}`,
+      description: `List permitted decision reviews and pending premises filtered by state, owner, or escalation level. The MCP default is includePendingPremises: true, so the result is { reviews, pendingPremises }; pending premise values appear only when the assignment also holds read. ${UNTRUSTED_DATA_NOTICE}`,
       inputSchema: listReviewsRequestSchema,
       outputSchema: listReviewsOutputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
-    async args => runTool(async () => ({ reviews: await service.listReviews(getToken(), args) })),
+    async args => runTool(async () => {
+      const request = args !== null && typeof args === 'object' && !Array.isArray(args)
+        ? { includePendingPremises: true, ...(args as Record<string, unknown>) }
+        : args;
+      const result = await service.listReviews(getToken(), request);
+      return Array.isArray(result) ? { reviews: result } : result;
+    }),
   );
 
   registerTool(
     'memory_update_review',
     {
       title: 'Update review',
-      description: `Acknowledge, resolve, or reassign a decision review. ${UNTRUSTED_DATA_NOTICE}`,
+      description: `Acknowledge, resolve, or reassign a decision review. Only the review's current owner may do any of these; anyone else gets NOT_FOUND. ${UNTRUSTED_DATA_NOTICE}`,
       inputSchema: updateReviewRequestSchema,
       outputSchema: unwrapZodObject(reviewSchema),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },

@@ -699,6 +699,7 @@
     "/v1/list-reviews": {
       "post": {
         "operationId": "listReviews",
+        "description": "Lists decision reviews. The default response is a Review[] array. With includePendingPremises: true the response is an object { reviews, pendingPremises } instead. Pending premise values are returned only when the assignment also holds read for the scope; with review alone only refs, ids and units are returned.",
         "requestBody": {
           "required": true,
           "content": {
@@ -796,6 +797,7 @@
     "/v1/update-review": {
       "post": {
         "operationId": "updateReview",
+        "description": "Acknowledges, resolves or reassigns a review. Only the current owner may acknowledge, resolve or reassign it; any other caller gets NOT_FOUND, exactly as for a missing review. A reassignment resets the review to open and records who reassigned it, to whom and when. It never changes the decision status.",
         "requestBody": {
           "required": true,
           "content": {
@@ -813,6 +815,104 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Review"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_CONFLICT"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large (INVALID)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INVALID"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "BUDGET_EXCEEDED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_BUDGET_EXCEEDED"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "INTERNAL_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_INTERNAL_ERROR"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PROVIDER_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error_PROVIDER_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/confirm-claim": {
+      "post": {
+        "operationId": "confirmClaim",
+        "description": "Confirms or rejects a proposed claim. Only a person assignment (role human or person) holding review may do so, and never the claim author; any other caller gets NOT_FOUND. The same person repeating the same verdict gets the revision already written; anyone else gets CONFLICT. Metric, subject and evidence locator come back wrapped as untrusted source text. The claim value is returned only when the assignment also holds read for the scope.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmClaimRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Claim"
                 }
               }
             }
@@ -1830,6 +1930,12 @@
               ]
             }
           },
+          "recentChanges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Review"
+            }
+          },
           "openQuestions": {
             "type": "array",
             "items": {
@@ -1882,6 +1988,9 @@
             "type": "integer",
             "minimum": 0
           },
+          "includePendingPremises": {
+            "type": "boolean"
+          },
           "scope": {
             "$ref": "#/components/schemas/CaptureRequest/properties/scope"
           }
@@ -1889,10 +1998,73 @@
         "additionalProperties": false
       },
       "ReviewList": {
-        "type": "array",
-        "items": {
-          "$ref": "#/components/schemas/Review"
-        }
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Review"
+            }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "reviews": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Review"
+                }
+              },
+              "pendingPremises": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "scope": {
+                      "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+                    },
+                    "decisionId": {
+                      "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+                    },
+                    "claimRef": {
+                      "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+                    },
+                    "evidenceRef": {
+                      "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+                    },
+                    "units": {
+                      "$ref": "#/components/schemas/RecordDecisionRequest/properties/owner"
+                    },
+                    "reason": {
+                      "type": "string",
+                      "const": "proposed_crosses_condition"
+                    },
+                    "recordedAt": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    }
+                  },
+                  "required": [
+                    "scope",
+                    "decisionId",
+                    "claimRef",
+                    "evidenceRef",
+                    "units",
+                    "reason",
+                    "recordedAt"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "reviews",
+              "pendingPremises"
+            ],
+            "additionalProperties": false
+          }
+        ]
       },
       "UpdateReviewRequest": {
         "type": "object",
@@ -1993,6 +2165,9 @@
           "supersededReason": {
             "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
           },
+          "supersededAt": {
+            "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
+          },
           "entries": {
             "type": "array",
             "items": {
@@ -2006,6 +2181,26 @@
                 },
                 "recordedAt": {
                   "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
+                },
+                "reassignment": {
+                  "type": "object",
+                  "properties": {
+                    "from": {
+                      "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                    },
+                    "to": {
+                      "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                    },
+                    "by": {
+                      "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+                    }
+                  },
+                  "required": [
+                    "from",
+                    "to",
+                    "by"
+                  ],
+                  "additionalProperties": false
                 }
               },
               "required": [
@@ -2036,6 +2231,147 @@
           "owner",
           "escalationLevel",
           "deadline"
+        ],
+        "additionalProperties": false
+      },
+      "ConfirmClaimRequest": {
+        "type": "object",
+        "properties": {
+          "claimId": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "confirm",
+              "reject"
+            ]
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          }
+        },
+        "required": [
+          "claimId",
+          "verdict"
+        ],
+        "additionalProperties": false
+      },
+      "Claim": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/scope"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/revision"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "action",
+              "outcome",
+              "interpretation"
+            ]
+          },
+          "units": {
+            "$ref": "#/components/schemas/RecordDecisionRequest/properties/owner"
+          },
+          "validPeriod": {
+            "$ref": "#/components/schemas/CiteRequest/properties/asOf/properties/validPeriod"
+          },
+          "recordedAt": {
+            "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
+          },
+          "confirmedAt": {
+            "$ref": "#/components/schemas/RecallOutput/properties/credentials/items/properties/rotationDate"
+          },
+          "author": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "agent",
+                  "person",
+                  "system"
+                ]
+              },
+              "subject": {
+                "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items/properties/locator"
+              },
+              "assignmentId": {
+                "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+              }
+            },
+            "required": [
+              "kind",
+              "subject",
+              "assignmentId"
+            ],
+            "additionalProperties": false
+          },
+          "trustStatus": {
+            "type": "string",
+            "enum": [
+              "proposed",
+              "confirmed",
+              "rejected"
+            ]
+          },
+          "conflicted": {
+            "type": "boolean"
+          },
+          "supersedes": {
+            "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+          },
+          "metric": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+              },
+              "revision": {
+                "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/revision"
+              },
+              "locator": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "revision",
+              "locator"
+            ],
+            "additionalProperties": false
+          },
+          "value": {
+            "$ref": "#/components/schemas/JsonValue"
+          }
+        },
+        "required": [
+          "id",
+          "scope",
+          "revision",
+          "type",
+          "units",
+          "validPeriod",
+          "recordedAt",
+          "author",
+          "trustStatus",
+          "conflicted",
+          "metric",
+          "subject",
+          "evidence"
         ],
         "additionalProperties": false
       }

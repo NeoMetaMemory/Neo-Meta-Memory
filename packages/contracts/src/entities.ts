@@ -122,7 +122,10 @@ export const activeClaimSchema = z.object({
   value: jsonValueSchema,
   units: identifierSchema,
   validPeriod: validPeriodSchema,
+  /** When memory learned the fact. A confirm or reject revision keeps the original value. */
   recordedAt: timestamp,
+  /** When a person confirmed or rejected the claim. Absent on claims nobody has reviewed. */
+  confirmedAt: timestamp.optional(),
   author: authorSchema,
   trustStatus: trustStatusSchema,
   conflicted: z.boolean(),
@@ -130,6 +133,15 @@ export const activeClaimSchema = z.object({
   supersedes: recordRefSchema.optional(),
 }).strict();
 export type ActiveClaim = z.infer<typeof activeClaimSchema>;
+/** A claim as returned to a caller who holds `review` but not `read`: refs, ids and trust status, no value. */
+// Metric, subject and locator come back wrapped as untrusted source text, so they are plain strings here, not canonical labels.
+export const reviewedClaimViewSchema = activeClaimSchema.omit({ value: true, metric: true, subject: true, evidence: true }).extend({
+  metric: z.string(),
+  subject: z.string(),
+  evidence: recordRefSchema.extend({ locator: z.string() }),
+  value: jsonValueSchema.optional(),
+}).strict();
+export type ReviewedClaimView = z.infer<typeof reviewedClaimViewSchema>;
 export const redactedClaimSchema = tombstoneSchema.extend({
   id: idSchema,
   scope: scopeSchema,
@@ -188,9 +200,12 @@ export type Decision = z.infer<typeof decisionSchema>;
 export const reviewStateSchema = z.enum(['open', 'acknowledged', 'resolved', 'superseded']);
 export const reviewOutcomeSchema = z.enum(['proceed', 'revise', 'cancel']);
 export const reviewEntrySchema = z.object({
+  /** For a reassign entry this is `{ id: reviewId, revision: n }`, the n-th reassignment of the review. */
   triggeringRevision: recordRefSchema,
   reason: text,
   recordedAt: timestamp,
+  /** Present only on a reassign entry: who handed the review to whom. */
+  reassignment: z.object({ from: text, to: text, by: text }).strict().optional(),
 }).strict();
 export const reviewSchema = z.object({
   id: idSchema,
@@ -201,12 +216,14 @@ export const reviewSchema = z.object({
   outcome: reviewOutcomeSchema.optional(),
   supersededBy: recordRefSchema.optional(),
   supersededReason: text.optional(),
+  /** When the superseding revision took effect; handoff orders recent changes by it. Absent on reviews superseded before it was recorded. */
+  supersededAt: timestamp.optional(),
   entries: z.array(reviewEntrySchema),
   owner: identifierSchema,
   escalationLevel: z.number().int().nonnegative(),
   deadline: timestamp,
 }).strict().refine(review => (review.state === 'resolved') === (review.outcome !== undefined), 'Only resolved reviews have an outcome')
-  .refine(review => review.state === 'superseded' || (review.supersededBy === undefined && review.supersededReason === undefined), 'Only superseded reviews carry supersession metadata')
+  .refine(review => review.state === 'superseded' || (review.supersededBy === undefined && review.supersededReason === undefined && review.supersededAt === undefined), 'Only superseded reviews carry supersession metadata')
   .refine(review => new Set(review.entries.map(entry => JSON.stringify([
     entry.triggeringRevision.id, entry.triggeringRevision.revision,
   ]))).size === review.entries.length, 'Duplicate triggering revision');

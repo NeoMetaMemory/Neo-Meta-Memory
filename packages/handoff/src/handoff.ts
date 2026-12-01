@@ -105,6 +105,7 @@ export interface HandoffView {
   readonly decisions: readonly HandoffDecisionItem[];
   readonly currentClaims: readonly HandoffCanonicalClaim[];
   readonly openReviews: readonly Review[];
+  readonly recentChanges: readonly Review[];
   readonly stalePremises: readonly HandoffPremiseChange[];
   readonly openQuestions: readonly HandoffTextItem[];
   readonly openWork: readonly HandoffTextItem[];
@@ -130,6 +131,8 @@ export interface UntrustedSourceProvenance {
 export type UntrustedContentWrapper = (text: string, provenance: UntrustedSourceProvenance) => string;
 
 const DEFAULT_RECENT_WORK_LIMIT = 20;
+/** Superseded reviews shown under recentChanges, newest first. */
+export const RECENT_CHANGES_LIMIT = 20;
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const PENDING_UPDATE_KEYS = new Set(['pending', 'staleRecordRefs', 'reason']);
 const PENDING_PREMISE_KEYS = new Set([
@@ -445,9 +448,22 @@ function parseAndSelectClaims(rawClaims: readonly unknown[]): {
   return { allClaims: uniqueClaims, currentClaims: surviving, redactedClaimKeys };
 }
 
+function sortReviewsDeterministically(reviews: readonly Review[]): Review[] {
+  return [...reviews].sort((left, right) => {
+    const leftLatest = left.entries.at(-1)?.recordedAt ?? left.deadline;
+    const rightLatest = right.entries.at(-1)?.recordedAt ?? right.deadline;
+    const timeCmp = compareTimestamps(rightLatest, leftLatest);
+    if (timeCmp !== 0) return timeCmp;
+    const deadlineCmp = compareTimestamps(right.deadline, left.deadline);
+    if (deadlineCmp !== 0) return deadlineCmp;
+    return compareStringsLex(left.id, right.id);
+  });
+}
+
 function parseAndSelectReviews(rawReviews: readonly unknown[]): {
   readonly allReviews: Review[];
   readonly openReviews: Review[];
+  readonly supersededReviews: Review[];
 } {
   const byId = new Map<string, Review>();
   for (const raw of rawReviews) {
@@ -470,19 +486,19 @@ function parseAndSelectReviews(rawReviews: readonly unknown[]): {
   }
 
   const allReviews = [...byId.values()];
-  const openReviews = allReviews
-    .filter(review => review.state === 'open' || review.state === 'acknowledged')
-    .sort((left, right) => {
-      const leftLatest = left.entries.at(-1)?.recordedAt ?? left.deadline;
-      const rightLatest = right.entries.at(-1)?.recordedAt ?? right.deadline;
-      const timeCmp = compareTimestamps(rightLatest, leftLatest);
-      if (timeCmp !== 0) return timeCmp;
-      const deadlineCmp = compareTimestamps(right.deadline, left.deadline);
-      if (deadlineCmp !== 0) return deadlineCmp;
-      return compareStringsLex(left.id, right.id);
-    });
+  const openReviews = sortReviewsDeterministically(
+    allReviews.filter(review => review.state === 'open' || review.state === 'acknowledged'),
+  );
+  // Recent changes are ordered by when each review was superseded, not by when it was last triggered.
+  const supersededReviews = [...allReviews.filter(review => review.state === 'superseded')].sort((left, right) => {
+    const timeCmp = compareTimestamps(
+      right.supersededAt ?? right.entries.at(-1)?.recordedAt ?? right.deadline,
+      left.supersededAt ?? left.entries.at(-1)?.recordedAt ?? left.deadline,
+    );
+    return timeCmp !== 0 ? timeCmp : compareStringsLex(left.id, right.id);
+  });
 
-  return { allReviews, openReviews };
+  return { allReviews, openReviews, supersededReviews };
 }
 
 function parsePendingPremises(rawPendingPremises: readonly unknown[]): PendingPremiseInput[] {
@@ -557,6 +573,7 @@ function buildStalePremises(
   const items = new Map<string, HandoffPremiseChange>();
   for (const review of openReviews) {
     for (const entry of review.entries) {
+      if (entry.reassignment) continue;
       const key = `open_review:${review.id}:${entry.triggeringRevision.id}:${entry.triggeringRevision.revision}`;
       const next: HandoffPremiseChange = {
         source: 'open_review',
@@ -772,7 +789,7 @@ export function buildHandoff(
 
   const { allDecisions, currentDecisions } = parseAndSelectDecisions(expectArray(input.decisions, 'decisions'));
   const { allClaims, currentClaims, redactedClaimKeys } = parseAndSelectClaims(expectArray(input.claims, 'claims'));
-  const { allReviews, openReviews } = parseAndSelectReviews(expectArray(input.reviews, 'reviews'));
+  const { allReviews, openReviews, supersededReviews } = parseAndSelectReviews(expectArray(input.reviews, 'reviews'));
   const allPendingPremises = parsePendingPremises(expectArray(input.pendingPremises, 'pendingPremises'));
   const explicitQuestions = normalizeTextItems(expectArray(input.openQuestions, 'openQuestions'));
   const explicitOpenWork = normalizeTextItems(expectArray(input.openWork, 'openWork'));
@@ -808,6 +825,7 @@ export function buildHandoff(
     ...currentDecisions.map(item => item.decision.scope),
     ...currentClaims.map(item => item.claim.scope),
     ...openReviews.map(review => review.scope),
+    ...supersededReviews.map(review => review.scope),
     ...survivingPendingPremises.map(premise => premise.scope),
     ...explicitQuestions.map(q => q.scope),
     ...explicitOpenWork.map(w => w.scope),
@@ -851,6 +869,7 @@ export function buildHandoff(
     decisions: currentDecisions,
     currentClaims,
     openReviews,
+    recentChanges: supersededReviews.slice(0, RECENT_CHANGES_LIMIT),
     stalePremises,
     openQuestions,
     openWork,
@@ -890,10 +909,12 @@ export function toHandoffResult(view: HandoffView): HandoffResult {
     }
     return (item as { text: unknown }).text;
   });
+  const recentChanges = expectArray(view.recentChanges, 'view.recentChanges');
   const workLog = expectArray(view.workLog, 'view.workLog');
   const parsed = handoffResultSchema.safeParse({
     decisions,
     openReviews: view.openReviews,
+    ...(recentChanges.length > 0 ? { recentChanges } : {}),
     stalePremises: normalizeAndSortRecordRefs(stalePremiseRefs),
     openQuestions,
     openWork,
@@ -903,7 +924,11 @@ export function toHandoffResult(view: HandoffView): HandoffResult {
   if (!parsed.success) {
     throw new MemoryError('INVALID', parsed.error.issues[0]?.message ?? 'Invalid HandoffView');
   }
-  return parsed.data;
+  const { recentChanges: parsedRecentChanges, ...rest } = parsed.data;
+  return {
+    ...rest,
+    ...(parsedRecentChanges !== undefined ? { recentChanges: parsedRecentChanges } : {}),
+  };
 }
 
 function renderClaimLines(claims: readonly HandoffCanonicalClaim[], heading: string, wrapUntrustedContent: UntrustedContentWrapper): string {
@@ -959,6 +984,7 @@ export function renderHandoffPlainText(
   const decisions = expectArray(view.decisions, 'view.decisions') as readonly HandoffDecisionItem[];
   const currentClaims = expectArray(view.currentClaims, 'view.currentClaims') as readonly HandoffCanonicalClaim[];
   const openReviews = expectArray(view.openReviews, 'view.openReviews') as readonly Review[];
+  const recentChanges = expectArray(view.recentChanges, 'view.recentChanges') as readonly Review[];
   const stalePremises = expectArray(view.stalePremises, 'view.stalePremises') as readonly HandoffPremiseChange[];
   const openQuestions = expectArray(view.openQuestions, 'view.openQuestions') as readonly HandoffTextItem[];
   const openWork = expectArray(view.openWork, 'view.openWork') as readonly HandoffTextItem[];
@@ -1031,6 +1057,33 @@ export function renderHandoffPlainText(
       // Review in @nmm/contracts has no revision field; revision 1 denotes the single stored row.
       lines.push(wrapUntrustedContent(
         safeJsonStringify({ owner: review.owner, entries: review.entries }),
+        {
+          id: review.id,
+          revision: 1,
+          scope: review.scope,
+          sourceKind: 'review',
+          ...(recordedAt !== undefined ? { recordedAt } : {}),
+        },
+      ));
+    }
+    sections.push(lines.join('\n'));
+  }
+
+  if (recentChanges.length > 0) {
+    const lines = ['## Recent Changes'];
+    for (const review of recentChanges) {
+      if (!review || typeof review !== 'object' || !Array.isArray(review.entries)) {
+        throw new MemoryError('INVALID', 'Invalid recent change review in HandoffView');
+      }
+      const sup = review.supersededBy ? ` supersededBy=${review.supersededBy.id}@${review.supersededBy.revision}` : '';
+      lines.push(`SupersededReview ${review.id} decision=${review.decisionId} state=${review.state}${sup}`);
+      const recordedAt = review.entries.at(-1)?.recordedAt;
+      lines.push(wrapUntrustedContent(
+        safeJsonStringify({
+          owner: review.owner,
+          ...(review.supersededReason !== undefined ? { supersededReason: review.supersededReason } : {}),
+          entries: review.entries,
+        }),
         {
           id: review.id,
           revision: 1,
