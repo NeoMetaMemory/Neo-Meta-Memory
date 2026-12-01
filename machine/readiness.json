@@ -157,7 +157,7 @@
       "id": "NMM-17",
       "milestone": "M2",
       "title": "Review lifecycle completion: supersede notice, pending premises, confirmClaim, reassign",
-      "status": "not_started",
+      "status": "done",
       "depends": [],
       "acceptance": [
         "tsc -b",
@@ -166,7 +166,7 @@
         "pnpm exec vitest run apps/server/test/openapi.test.ts  (new routes in the OpenAPI document)",
         "PM only: pnpm check > check.log 2>&1; echo $? (expect 0)"
       ],
-      "note": "Supersede an unresolved review when the premise returns inside the condition, with a note and an owner notice on the pull queue. Show proposed claims that would cross a condition as pending premises on the review queue (they never open a review alone). Add confirmClaim (supervisor operation, HTTP route only, not an MCP tool) and the reassign action on updateReview. Only resolution changes a decision. PM 2026-11-30: started before NMM-14 to save time; it leaves the reconciliation trigger alone and NMM-14 moves it to the outbox."
+      "note": "Supersede an unresolved review when the premise returns inside the condition, with a note and an owner notice on the pull queue. Show proposed claims that would cross a condition as pending premises on the review queue (they never open a review alone). Add confirmClaim (supervisor operation, HTTP route only, not an MCP tool) and the reassign action on updateReview. Only resolution changes a decision. PM 2026-11-30: started before NMM-14 to save time; it leaves the reconciliation trigger alone and NMM-14 moves it to the outbox. DONE 2026-12-01: confirmClaim (HTTP only) lets a person holding review, never an agent and never the claim author, confirm or reject; the revision keeps recordedAt and validPeriod and adds confirmedAt; a repeat by the same person returns the existing revision, another person gets CONFLICT. Acknowledge, reassign and resolve are owner-only (escalation and access loss are NMM-18). A confirmation-triggered review clock starts at confirmedAt. Confirming a cited claim with an unchanged value opens no review; rejecting one does (for decisions without a structured condition; conditioned decisions that lose their premise are NMM-14 premise_removed). Pending premises need read and review. handoff recentChanges is capped at 20 and ordered by supersededAt. Authorization runs before parsing at the HTTP, service, registry and storage layers. Reassignment names and the claim view metric, subject and locator are wrapped as untrusted, and the published claim view schema describes the wrapped strings. Outbox events claim.confirmed, claim.rejected and review.reassigned notify after commit. Three review rounds (Sonnet, Sonnet, GPT-web), each fix with a regression test that fails without it; PM fixed the round-3 findings. PM full check on main d811290: exit 0 (403 vitest, 48 node pass, 1 skip); M2 acceptance exit 0. Vitest test and hook timeouts raised to 30 s because encrypted-storage tests exceeded 5 s under parallel helper load (first run: 4 timeouts, no assertion failures)."
     },
     {
       "id": "NMM-18",
