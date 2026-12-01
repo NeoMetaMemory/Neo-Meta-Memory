@@ -125,10 +125,21 @@ test('F4: with a verifying token a malformed body is a 400, without one it is th
         assert.equal(res.status, 404, name);
         assert.equal(res.text, unauthenticated.text, `${name} must look like any other denial`);
       }
-      // tokenB verifies, but holds no `review` grant, so it is not an authenticated caller of this route.
-      const lacking = await post(tokenB, body, { path: '/v1/list-reviews' });
-      assert.equal(lacking.status, 404, name);
-      assert.equal(lacking.text, unauthenticated.text);
+      // tokenB verifies, but holds no `review` grant, so it is not an authenticated caller of review routes.
+      for (const reviewPath of ['/v1/list-reviews', '/v1/confirm-claim']) {
+        const lacking = await post(tokenB, body, { path: reviewPath });
+        assert.equal(lacking.status, 404, `${reviewPath}: ${name}`);
+        assert.equal(lacking.text, unauthenticated.text);
+        const reviewAuthed = await post(tokenA, body, { path: reviewPath });
+        if (reviewPath === '/v1/confirm-claim') {
+          // tokenA is an agent role. Only a person may confirm, so an agent is not told its body is malformed.
+          assert.equal(reviewAuthed.status, 404, `${reviewPath}: ${name}`);
+          assert.equal(reviewAuthed.text, unauthenticated.text);
+          continue;
+        }
+        assert.equal(reviewAuthed.status, 400, `${reviewPath}: ${name}`);
+        assert.equal(JSON.parse(reviewAuthed.text).error.code, 'INVALID');
+      }
       const authed = await post(tokenA, body);
       assert.equal(authed.status, 400, name);
       assert.equal(JSON.parse(authed.text).error.code, 'INVALID');

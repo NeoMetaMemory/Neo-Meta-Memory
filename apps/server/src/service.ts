@@ -1,11 +1,11 @@
 import {
-  captureRequestSchema, citeRequestSchema, correctRequestSchema, handoffRequestSchema, idSchema, listReviewsRequestSchema,
+  captureRequestSchema, citeRequestSchema, confirmClaimRequestSchema, correctRequestSchema, handoffRequestSchema, idSchema, listReviewsRequestSchema,
   MemoryError, recallRequestSchema, recordDecisionRequestSchema, recordWorkRequestSchema, scopeSchema,
   updateReviewRequestSchema,
 } from '@nmm/contracts';
 import type {
-  AsOf, Assignment, Condition, CaptureInput, CaptureResult, Decision, DecisionInput, EvidenceRef, HandoffResult,
-  OperationContext, RecallResult, RetrievalQuery, Review, ReviewAction, ReviewFilter, Scope, SourceRevision,
+  ActiveClaim, AsOf, Assignment, ClaimVerdict, Condition, CaptureInput, CaptureResult, Decision, DecisionInput, EvidenceRef, HandoffResult,
+  JsonValue, ListedPendingPremise, ListReviewsResult, OperationContext, PendingPremiseNotice, RecallResult, RetrievalQuery, Review, ReviewAction, ReviewedClaimView, ReviewFilter, Scope, SourceRevision,
   WorkInput, WorkLogEntry,
 } from '@nmm/contracts';
 import type { CiteOutput, RecallOutput } from './outputs.js';
@@ -20,7 +20,8 @@ export type ServerOperationName =
   | 'recordDecision'
   | 'handoff'
   | 'listReviews'
-  | 'updateReview';
+  | 'updateReview'
+  | 'confirmClaim';
 
 type AuthOperation = Assignment['operations'][number];
 
@@ -35,6 +36,7 @@ export const OPERATION_GRANTS: Readonly<Record<ServerOperationName, readonly Aut
   handoff: ['read'],
   listReviews: ['review'],
   updateReview: ['review'],
+  confirmClaim: ['review'],
 });
 
 export interface MemoryHost {
@@ -45,7 +47,9 @@ export interface MemoryHost {
   handoff(context: OperationContext, projectId: string): Promise<HandoffResult>;
   recordDecision(context: OperationContext, decision: DecisionInput): Promise<Decision>;
   listReviews(context: OperationContext, filter?: ReviewFilter): Promise<Review[]>;
+  listPendingPremises(context: OperationContext, filter?: ReviewFilter): Promise<PendingPremiseNotice[]>;
   updateReview(context: OperationContext, reviewId: string, action: ReviewAction): Promise<Review>;
+  confirmClaim(context: OperationContext, claimId: string, verdict: ClaimVerdict): Promise<ActiveClaim>;
 }
 
 export interface TokenAuthorizer {
@@ -65,6 +69,10 @@ export type UntrustedSource = Pick<SourceRevision, 'id' | 'scope' | 'sourceKind'
 export type UntrustedFormatter = (text: string, source: UntrustedSource) => string;
 /** True if the text is empty or consists solely of blocks produced by the untrusted formatter. */
 export type WrappedContextCheck = (text: string) => boolean;
+
+/** Roles that confer a person's authorship; the same set storage uses to decide who may confirm a claim. */
+const PERSON_ROLES: readonly string[] = ['human', 'person'];
+const PERSON_ONLY_OPERATIONS: ReadonlySet<ServerOperationName> = new Set(['confirmClaim']);
 
 function rawScopeOf(input: unknown): unknown {
   if (input && typeof input === 'object' && !Array.isArray(input) && 'scope' in input) {
@@ -117,7 +125,8 @@ export class MemoryService {
     if (this.closed || typeof token !== 'string' || !token.trim()) return false;
     for (const grant of OPERATION_GRANTS[operation]) {
       try {
-        await this.authorizer.verifyOwnScope(token.trim(), grant);
+        const { assignment } = await this.authorizer.verifyOwnScope(token.trim(), grant);
+        if (PERSON_ONLY_OPERATIONS.has(operation) && !PERSON_ROLES.includes(assignment.role)) continue;
         return true;
       } catch {
         // Try the next grant; every failure is the same answer.
@@ -167,6 +176,14 @@ export class MemoryService {
     if (!target) throw new MemoryError('NOT_FOUND');
     const assignment = await this.authorizer.verify(bearer, operation, target);
     return { assignment, scope: target };
+  }
+
+  /** Grant and person check, before anything in the request body is read. Every failure is the same answer. */
+  private async requirePerson(token: string | undefined): Promise<void> {
+    if (this.closed) throw new MemoryError('PROVIDER_UNAVAILABLE', 'Server is shutting down');
+    if (typeof token !== 'string' || !token.trim()) throw new MemoryError('NOT_FOUND');
+    const { assignment } = await this.authorizer.verifyOwnScope(token.trim(), 'review');
+    if (!PERSON_ROLES.includes(assignment.role)) throw new MemoryError('NOT_FOUND');
   }
 
   private parseProjectId(value: unknown): string {
@@ -244,11 +261,57 @@ export class MemoryService {
 
   private renderReview(review: Review): Review {
     const wrap = (text: string) => this.formatUntrusted(text, { id: review.id, scope: review.scope, sourceKind: 'review' });
-    return { ...review, entries: review.entries.map(entry => ({ ...entry,
-      reason: this.formatUntrusted(entry.reason, { ...entry.triggeringRevision, scope: review.scope,
-        sourceKind: 'review_trigger', recordedAt: entry.recordedAt }) })),
+    // A reassignment points at its own review, not at a source, so it carries no source provenance of its own.
+    return { ...review, entries: review.entries.map(entry => entry.reassignment
+      ? { ...entry, reason: wrap(entry.reason),
+        reassignment: { from: wrap(entry.reassignment.from), to: wrap(entry.reassignment.to), by: wrap(entry.reassignment.by) } }
+      : { ...entry,
+        reason: this.formatUntrusted(entry.reason, { ...entry.triggeringRevision, scope: review.scope,
+          sourceKind: 'review_trigger', recordedAt: entry.recordedAt }) }),
       ...(review.condition ? { condition: this.renderCondition(review.condition, wrap) } : {}),
       ...(review.supersededReason !== undefined ? { supersededReason: wrap(review.supersededReason) } : {}) };
+  }
+
+  private renderJsonStrings(value: JsonValue, wrap: (text: string) => string): JsonValue {
+    if (typeof value === 'string') return wrap(value);
+    if (Array.isArray(value)) return value.map(item => this.renderJsonStrings(item, wrap));
+    if (value !== null && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, this.renderJsonStrings(v, wrap)]));
+    }
+    return value;
+  }
+
+  /** Values are source-derived, so they leave only for a caller who also holds `read` for the scope. */
+  private async canReadValues(token: string | undefined, scope: Scope): Promise<boolean> {
+    if (typeof token !== 'string' || !token.trim()) return false;
+    try {
+      await this.authorizer.verify(token.trim(), 'read', scope);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private renderPendingPremise(premise: PendingPremiseNotice, withValue: boolean): ListedPendingPremise {
+    const { value, ...refs } = premise;
+    if (!withValue) return refs;
+    const wrap = (text: string) => this.formatUntrusted(text, {
+      ...premise.claimRef, scope: premise.scope, sourceKind: 'pending_premise', recordedAt: premise.recordedAt,
+    });
+    return { ...refs, value: this.renderJsonStrings(value, wrap) };
+  }
+
+  private renderClaim(claim: ActiveClaim, withValue: boolean): ReviewedClaimView {
+    const { value, ...rest } = claim;
+    const wrap = (text: string) => this.formatUntrusted(text, {
+      id: claim.evidence.id, revision: claim.evidence.revision, scope: claim.scope,
+      sourceKind: 'claim', recordedAt: claim.recordedAt,
+    });
+    // The metric, subject and locator come from the source, so they are wrapped whether or not the value is shown.
+    const refs = { ...rest, metric: wrap(claim.metric), subject: wrap(claim.subject),
+      evidence: { ...claim.evidence, locator: wrap(claim.evidence.locator) } };
+    if (!withValue) return refs;
+    return { ...refs, value: this.renderJsonStrings(value, wrap) };
   }
 
   private renderWork(entry: WorkLogEntry): WorkLogEntry {
@@ -363,6 +426,7 @@ export class MemoryService {
       }
       return { ...result, decisions: result.decisions.map(decision => this.renderDecision(decision)),
         openReviews: result.openReviews.map(review => 'entries' in review ? this.renderReview(review) : review),
+        ...(result.recentChanges !== undefined ? { recentChanges: result.recentChanges.map(review => this.renderReview(review)) } : {}),
         workLog: result.workLog.map(entry => this.renderWork(entry)) };
     })());
   }
@@ -385,7 +449,9 @@ export class MemoryService {
     })());
   }
 
-  async listReviews(token: string | undefined, rawInput: unknown): Promise<Review[]> {
+  async listReviews(token: string | undefined, rawInput: { includePendingPremises: true; [key: string]: unknown }): Promise<ListReviewsResult>;
+  async listReviews(token: string | undefined, rawInput?: unknown): Promise<Review[]>;
+  async listReviews(token: string | undefined, rawInput: unknown): Promise<Review[] | ListReviewsResult> {
     return this.track((async () => {
       const { assignment, scope } = await this.authorize(token, 'review', rawInput);
       const parsed = listReviewsRequestSchema.safeParse(rawInput);
@@ -397,6 +463,17 @@ export class MemoryService {
         ...(parsed.data.owner !== undefined ? { owner: parsed.data.owner } : {}),
         ...(parsed.data.escalationLevel !== undefined ? { escalationLevel: parsed.data.escalationLevel } : {}),
       };
+      if (parsed.data.includePendingPremises) {
+        const [reviews, pendingPremises, withValue] = await Promise.all([
+          this.host.listReviews({ assignment, scope }, filter),
+          this.host.listPendingPremises({ assignment, scope }, filter),
+          this.canReadValues(token, scope),
+        ]);
+        return {
+          reviews: reviews.map(review => this.renderReview(review)),
+          pendingPremises: pendingPremises.map(premise => this.renderPendingPremise(premise, withValue)),
+        };
+      }
       return (await this.host.listReviews({ assignment, scope }, filter)).map(review => this.renderReview(review));
     })());
   }
@@ -409,6 +486,20 @@ export class MemoryService {
       await this.initializer.ensureCompany(scope.companyId);
       this.initializer.ensureScope(scope);
       return this.renderReview(await this.host.updateReview({ assignment, scope }, parsed.data.reviewId, parsed.data.action));
+    })());
+  }
+
+  async confirmClaim(token: string | undefined, rawInput: unknown): Promise<ReviewedClaimView> {
+    return this.track((async () => {
+      // Only a person may confirm, so a caller who is not one learns nothing about the body, valid or not.
+      await this.requirePerson(token);
+      const { assignment, scope } = await this.authorize(token, 'review', rawInput);
+      const parsed = confirmClaimRequestSchema.safeParse(rawInput);
+      if (!parsed.success) throw new MemoryError('INVALID', 'Invalid confirmClaim request');
+      await this.initializer.ensureCompany(scope.companyId);
+      this.initializer.ensureScope(scope);
+      const claim = await this.host.confirmClaim({ assignment, scope }, parsed.data.claimId, parsed.data.verdict);
+      return this.renderClaim(claim, await this.canReadValues(token, scope));
     })());
   }
 }

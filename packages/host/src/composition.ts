@@ -28,15 +28,16 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
     reviewQueues.set(key, next);
     try { return await next; } finally { if (reviewQueues.get(key) === next) reviewQueues.delete(key); }
   }
-  // Only a successful host capture can enter this internal, capture-scoped review path.
+  // Only a successful host capture or claim confirmation can enter this internal, scoped review path.
+  const reconcile = async (context: OperationContext, ref: RecordRef): Promise<void> => {
+    if (!await registry.subscriptionAvailable(context.scope, decisionReviewManifest.id)) return;
+    const internal: OperationContext = { scope: context.scope, assignment: {
+      ...context.assignment, operations: ['read', 'review'], readScopes: [],
+    } };
+    await reviewCapture(viewStorage, internal, ref, sourcePrecedence(context.scope.companyId));
+  };
   const afterCapture = (context: OperationContext, ref: RecordRef): Promise<void> =>
-    serializeReview(context.scope, async () => {
-      if (!await registry.subscriptionAvailable(context.scope, decisionReviewManifest.id)) return;
-      const internal: OperationContext = { scope: context.scope, assignment: {
-        ...context.assignment, operations: ['read', 'review'], readScopes: [],
-      } };
-      await reviewCapture(viewStorage, internal, ref, sourcePrecedence(context.scope.companyId));
-    });
+    serializeReview(context.scope, () => reconcile(context, ref));
   const registry = new ProviderRegistry({
     [storageManifest.id]: '@nmm/storage-libsql',
     [captureManifest.id]: '@nmm/capture',
@@ -62,6 +63,7 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
     resolveReview: (ctx, review, state, decision) => registry.runRequired(ctx.scope, 'storage', p => p.resolveReview(ctx, review, state, decision)),
     createReview: (ctx, review) => registry.runRequired(ctx.scope, 'storage', p => p.createReview(ctx, review)),
     readReplayHistory: (ctx, id, condition) => registry.runRequired(ctx.scope, 'storage', p => p.readReplayHistory(ctx, id, condition)),
+    confirmClaim: (ctx, claimId, verdict, recordedAt) => registry.runRequired(ctx.scope, 'storage', p => p.confirmClaim(ctx, claimId, verdict, recordedAt)),
     recordWork: (ctx, entry, requestKey) => registry.runRequired(ctx.scope, 'storage', p => p.recordWork(ctx, entry, requestKey)),
     listWorkLog: ctx => registry.runRequired(ctx.scope, 'storage', p => p.listWorkLog(ctx)),
     readHandoffReviews: ctx => registry.runRequired(ctx.scope, 'storage', p => p.readHandoffReviews(ctx)),
@@ -73,7 +75,22 @@ export function createCaptureHost(directory: string, companySystemOfRecord: Read
   }, now);
   const decisionReview: typeof reviewProvider = {
     ...reviewProvider,
+    listPendingPremises: (ctx, filter) => reviewProvider.listPendingPremises({
+      scope: ctx.scope,
+      assignment: { ...ctx.assignment, operations: ['read', 'review'], readScopes: [] },
+    }, filter),
     updateReview: (ctx, id, action) => serializeReview(ctx.scope, () => reviewProvider.updateReview(ctx, id, action)),
+    confirmClaim: (ctx, claimId, verdict) => serializeReview(ctx.scope, async () => {
+      const updated = await reviewProvider.confirmClaim(ctx, claimId, verdict);
+      // The verdict is already committed. Like a capture, a failed reconciliation does not fail the caller:
+      // it is logged without content, and a repeat of the same verdict reconciles again.
+      try {
+        await reconcile(ctx, updated.evidence);
+      } catch {
+        console.error('Post-confirmation review reconciliation failed; retry pending');
+      }
+      return updated;
+    }),
   };
   const handoff = createHandoffProvider(viewStorage, scanSecrets, wrapUntrustedContent, (decisions, claims) =>
     decisions.filter(decision => decision.condition && !decisions.some(other => other.id === decision.id && other.revision > decision.revision))

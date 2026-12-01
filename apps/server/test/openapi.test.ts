@@ -39,7 +39,8 @@ describe('versioned HTTP OpenAPI contract', () => {
     expect(documented).toEqual(expected);
 
     // Exercise the actual request dispatcher with an isolated service, without opening any storage.
-    const service = Object.fromEntries(Object.keys(HTTP_ROUTES).map(operation => [operation, async () => ({ operation })])) as unknown as MemoryService;
+    const service = { ...Object.fromEntries(Object.keys(HTTP_ROUTES).map(operation => [operation, async () => ({ operation })])),
+      authenticates: async () => true } as unknown as MemoryService;
     const server = await startHttpServer(service, 0);
     try {
       for (const [path, methods] of Object.entries(documented)) {
@@ -95,7 +96,12 @@ describe('versioned HTTP OpenAPI contract', () => {
       }
     }
     const response = (operation: keyof typeof HTTP_ROUTES) => resolveSchema(document.paths[HTTP_ROUTES[operation]][HTTP_METHOD.toLowerCase()].responses[200].content['application/json'].schema);
-    expect(response('listReviews').type).toBe('array');
+    expect(response('listReviews').anyOf).toHaveLength(2);
+    expect(response('listReviews').anyOf.some((variant: any) => resolveSchema(variant).type === 'array')).toBe(true);
+    const queueVariant = response('listReviews').anyOf.map(resolveSchema).find((variant: any) => variant.type === 'object');
+    expect(queueVariant.properties).toHaveProperty('reviews');
+    expect(queueVariant.properties).toHaveProperty('pendingPremises');
+    expect(response('confirmClaim').properties).toHaveProperty('trustStatus');
     expect(response('recall').properties).toHaveProperty('text');
     expect(response('recall').properties).not.toHaveProperty('context');
     expect(response('cite').properties).toHaveProperty('contentKind');
