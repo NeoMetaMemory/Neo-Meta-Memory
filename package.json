@@ -8,7 +8,7 @@
   },
   "packageManager": "pnpm@12.9.1",
   "scripts": {
-    "check": "tsc -b && vitest run && node --expose-gc --experimental-wasm-modules --test packages/auth/test/assignment.test.mjs apps/cli/test/cli.test.mjs apps/server/test/server.test.mjs apps/server/test/server-security.test.mjs apps/server/test/server-http.test.mjs apps/server/test/m1-acceptance.test.mjs && node scripts/check-readiness.mjs && node scripts/check-deps.mjs",
+    "check": "tsc -b && vitest run && node --expose-gc --experimental-wasm-modules --test packages/auth/test/assignment.test.mjs apps/cli/test/cli.test.mjs apps/server/test/server.test.mjs apps/server/test/server-security.test.mjs apps/server/test/server-http.test.mjs apps/server/test/m1-acceptance.test.mjs apps/server/test/m2-recovery.test.mjs && node scripts/check-readiness.mjs && node scripts/check-deps.mjs",
     "nmm": "node apps/cli/nmm.cjs"
   },
   "devDependencies": {
