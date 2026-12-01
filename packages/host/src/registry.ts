@@ -749,6 +749,8 @@ export class ProviderRegistry {
 
   async confirmClaim(context: OperationContext, claimId: string, verdict: ClaimVerdict): Promise<ActiveClaim> {
     const { scope, requestContext } = authorizeContext(context, 'review', false);
+    // Only a person confirms; anyone else gets the missing-claim answer before the input is looked at.
+    if (!['human', 'person'].includes(context.assignment.role)) throw new MemoryError('NOT_FOUND');
     const parsedId = idSchema.safeParse(claimId);
     const parsedVerdict = claimVerdictSchema.safeParse(verdict);
     if (!parsedId.success || !parsedVerdict.success) throw new MemoryError('INVALID', 'Invalid claim confirmation');

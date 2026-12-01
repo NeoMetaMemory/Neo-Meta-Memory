@@ -40,6 +40,8 @@ export const HTTP_ROUTES: Readonly<Record<ServerOperationName, string>> = Object
 const ROUTE_TO_OPERATION = new Map<string, ServerOperationName>(
   Object.entries(HTTP_ROUTES).map(([operation, route]) => [route, operation as ServerOperationName]),
 );
+/** Operations only a person may call. Their caller is checked before the request body is parsed. */
+const PERSON_ONLY_OPERATIONS: ReadonlySet<ServerOperationName> = new Set<ServerOperationName>(['confirmClaim']);
 
 function extractBearerToken(header: string | string[] | undefined): string | undefined {
   if (typeof header !== 'string') return undefined;
@@ -209,6 +211,8 @@ export async function startHttpServer(
         throw new MemoryError('NOT_FOUND');
       }
 
+      // A person-only operation checks the caller before the body is read at all.
+      if (PERSON_ONLY_OPERATIONS.has(operation) && !await service.authenticates(token, operation)) throw new MemoryError('NOT_FOUND');
       // Whatever is wrong with the request, only a caller whose token verifies may be told about it.
       if (body.kind === 'too-large') {
         if (!await service.authenticates(token, operation)) throw new MemoryError('NOT_FOUND');

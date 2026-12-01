@@ -439,9 +439,19 @@ describe('operation grants and scope assertions on the M1 dispatchers', () => {
     listReviews: () => registry.listReviews(ctx, {}),
     listPendingPremises: () => registry.listPendingPremises(ctx, {}),
     updateReview: () => registry.updateReview(ctx, randomUUID(), { type: 'acknowledge' }),
-    confirmClaim: () => registry.confirmClaim(ctx, randomUUID(), 'confirm'),
+    confirmClaim: () => registry.confirmClaim({ ...ctx, assignment: { ...ctx.assignment, role: 'person' } }, randomUUID(), 'confirm'),
   });
   const all = as(['read', 'record_work', 'decide', 'review']);
+
+  it('answers a non-person confirmClaim as a missing claim before validating its input', async () => {
+    const { registry } = build();
+    const worker = as(['read', 'review']);
+    const person: OperationContext = { ...worker, assignment: { ...worker.assignment, role: 'person' } };
+    for (const [id, verdict] of [['not-an-id', 'bogus'], [randomUUID(), 'confirm']] as const) {
+      await expect(registry.confirmClaim(worker, id, verdict as 'confirm')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    }
+    await expect(registry.confirmClaim(person, 'not-an-id', 'bogus' as 'confirm')).rejects.toMatchObject({ code: 'INVALID' });
+  });
 
   it('passes records inside the verified scope', async () => {
     const { registry } = build();

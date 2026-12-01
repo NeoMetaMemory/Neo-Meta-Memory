@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { wrapUntrustedContent } from '@nmm/capture';
-import { MemoryError } from '@nmm/contracts';
+import { MemoryError, reviewedClaimViewSchema } from '@nmm/contracts';
 import type { SourceRevision } from '@nmm/contracts';
 import { companyPolicySchema, loadCompanyConfig } from '../src/config.js';
 import { HTTP_STATUS_BY_CODE, parseSafeJson, toPublicError } from '../src/errors.js';
@@ -337,6 +337,8 @@ describe('F9: operation grants and named projects', () => {
       const view = await service.confirmClaim('good-token', { claimId: crafted.id, verdict: 'confirm' });
       expectMarkOnlyInsideWrapper(view);
       for (const text of [view.metric, view.subject, view.evidence.locator]) expect(isWrappedUntrustedContent(text)).toBe(true);
+      // The wrapped view still satisfies the published response schema.
+      expect(reviewedClaimViewSchema.safeParse(view).success).toBe(true);
     }
     const review = {
       id: randomUUID(), scope: ownScope, decisionId: randomUUID(), state: 'open' as const, owner: 'owner-b', escalationLevel: 0,

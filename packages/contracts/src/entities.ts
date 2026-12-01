@@ -134,7 +134,13 @@ export const activeClaimSchema = z.object({
 }).strict();
 export type ActiveClaim = z.infer<typeof activeClaimSchema>;
 /** A claim as returned to a caller who holds `review` but not `read`: refs, ids and trust status, no value. */
-export const reviewedClaimViewSchema = activeClaimSchema.omit({ value: true }).extend({ value: jsonValueSchema.optional() });
+// Metric, subject and locator come back wrapped as untrusted source text, so they are plain strings here, not canonical labels.
+export const reviewedClaimViewSchema = activeClaimSchema.omit({ value: true, metric: true, subject: true, evidence: true }).extend({
+  metric: z.string(),
+  subject: z.string(),
+  evidence: recordRefSchema.extend({ locator: z.string() }),
+  value: jsonValueSchema.optional(),
+}).strict();
 export type ReviewedClaimView = z.infer<typeof reviewedClaimViewSchema>;
 export const redactedClaimSchema = tombstoneSchema.extend({
   id: idSchema,

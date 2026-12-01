@@ -895,7 +895,7 @@
     "/v1/confirm-claim": {
       "post": {
         "operationId": "confirmClaim",
-        "description": "Confirms or rejects a proposed claim. Only a person assignment (role human or person) holding review may do so, and never the claim author; any other caller gets NOT_FOUND. Repeating the same verdict returns the revision already written. The claim value is returned only when the assignment also holds read for the scope.",
+        "description": "Confirms or rejects a proposed claim. Only a person assignment (role human or person) holding review may do so, and never the claim author; any other caller gets NOT_FOUND. The same person repeating the same verdict gets the revision already written; anyone else gets CONFLICT. Metric, subject and evidence locator come back wrapped as untrusted source text. The claim value is returned only when the assignment also holds read for the scope.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2277,12 +2277,6 @@
               "interpretation"
             ]
           },
-          "metric": {
-            "$ref": "#/components/schemas/RecordDecisionRequest/properties/condition/properties/metric"
-          },
-          "subject": {
-            "$ref": "#/components/schemas/RecordDecisionRequest/properties/condition/properties/metric"
-          },
           "units": {
             "$ref": "#/components/schemas/RecordDecisionRequest/properties/owner"
           },
@@ -2331,11 +2325,34 @@
           "conflicted": {
             "type": "boolean"
           },
-          "evidence": {
-            "$ref": "#/components/schemas/RecallOutput/properties/cards/items/properties/evidenceRefs/items"
-          },
           "supersedes": {
             "$ref": "#/components/schemas/CaptureRequest/properties/previous"
+          },
+          "metric": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/id"
+              },
+              "revision": {
+                "$ref": "#/components/schemas/CaptureRequest/properties/previous/properties/revision"
+              },
+              "locator": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "revision",
+              "locator"
+            ],
+            "additionalProperties": false
           },
           "value": {
             "$ref": "#/components/schemas/JsonValue"
@@ -2346,14 +2363,14 @@
           "scope",
           "revision",
           "type",
-          "metric",
-          "subject",
           "units",
           "validPeriod",
           "recordedAt",
           "author",
           "trustStatus",
           "conflicted",
+          "metric",
+          "subject",
           "evidence"
         ],
         "additionalProperties": false

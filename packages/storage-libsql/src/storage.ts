@@ -554,12 +554,12 @@ export class LibsqlStorage implements StorageProvider {
 
   async confirmClaim(context: OperationContext, claimId: string, verdict: ClaimVerdict, recordedAt: string): Promise<ActiveClaim> {
     const { db, scope } = await this.scoped(context, 'review');
+    // Only a person confirms or rejects. Agents and system roles get the same answer as a missing claim, before any input is parsed.
+    const reviewer = assignmentAuthor(context.assignment);
+    if (reviewer.kind !== 'person') throw new MemoryError('NOT_FOUND');
     const normalizedId = parse(idSchema, claimId);
     const parsedVerdict = parse(claimVerdictSchema, verdict);
     if (!isValidTimestamp(recordedAt)) invalid();
-    // Only a person confirms or rejects. Agents and system roles get the same answer as a missing claim.
-    const reviewer = assignmentAuthor(context.assignment);
-    if (reviewer.kind !== 'person') throw new MemoryError('NOT_FOUND');
     const trustStatus = parsedVerdict === 'confirm' ? 'confirmed' : 'rejected';
     let written: Event | undefined;
     const confirmed = await db.transaction(async () => {
@@ -641,11 +641,12 @@ export class LibsqlStorage implements StorageProvider {
     let written: Event | undefined;
     const persisted = await db.transaction(async () => {
       const existing = required(await db.get<StoredReview>('reviews', scope, review.id, 1));
-      if (existing.review.state !== expectedState) conflict();
-      // Only the owner acknowledges. The reconcile path updates open reviews as a non-owner, but never moves them to acknowledged.
-      if (expectedState === 'open' && review.state === 'acknowledged' && existing.review.owner !== context.assignment.subject) {
+      // Only the owner acknowledges. The reconcile path updates reviews as a non-owner, but never moves one to acknowledged.
+      // Checked before the state, so a non-owner learns nothing about the review's current state.
+      if (review.state === 'acknowledged' && expectedState !== 'acknowledged' && existing.review.owner !== context.assignment.subject) {
         throw new MemoryError('NOT_FOUND');
       }
+      if (existing.review.state !== expectedState) conflict();
       if (existing.decisionId !== review.decisionId || conditionIdentity(existing.review.condition) !== conditionIdentity(review.condition)) invalid();
       if (['resolved','superseded'].includes(expectedState)) conflict();
       // Only a reassignment may reset an acknowledged review, and only the current owner may reassign.

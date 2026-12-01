@@ -1012,6 +1012,11 @@ describe('encrypted libSQL storage', () => {
         expect(denied).toMatchObject({ code: 'NOT_FOUND', message: missing.message });
       }
       expect(await store.listReviews(ctx)).toEqual([review]);
+      // A stale expected state tells a non-owner nothing either: the same answer as a missing review, not a conflict.
+      for (const expected of ['resolved', 'superseded'] as const) {
+        const stale = await store.updateReview(asOwner('mallory'), { ...review, state: 'acknowledged' }, expected as 'open').catch(error => error);
+        expect(stale).toMatchObject({ code: 'NOT_FOUND', message: missing.message });
+      }
 
       // The reconcile path updates an open review as a non-owner. It appends and never acknowledges.
       const second = await capture(8);
@@ -1067,6 +1072,14 @@ describe('encrypted libSQL storage', () => {
       try { await action(); } catch (error) { return error as { code: string; message: string }; }
       throw new Error('expected a denial');
     };
+
+    it('answers an agent as for a missing claim before parsing its input', async () => {
+      const missing = await denial(() => store.confirmClaim(reviewerCtx(), randomUUID(), 'confirm', confirmedAt));
+      for (const [id, verdict, at] of [['not-an-id', 'bogus', 'not-a-time'], [randomUUID(), 'confirm', confirmedAt]] as const) {
+        expect(await denial(() => store.confirmClaim(agentCtx(), id, verdict as 'confirm', at))).toMatchObject({ code: 'NOT_FOUND', message: missing.message });
+      }
+      expect(await denial(() => store.confirmClaim(reviewerCtx(), 'not-an-id', 'confirm', confirmedAt))).toMatchObject({ code: 'INVALID' });
+    });
 
     it('writes an immutable superseding revision that keeps the observation time, and assigns a claim sequence', async () => {
       const agent = agentCtx();
